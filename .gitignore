@@ -1,0 +1,16 @@
+# Built files: the .exe goes out as a GitHub release, not in the repository
+dist/
+dist-new/
+build/
+.build-venv/
+*.spec.bak
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Local to this PC
+*.lnk
+.claude/
+*.key
+notes.md

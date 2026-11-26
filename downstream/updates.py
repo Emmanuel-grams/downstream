@@ -1,0 +1,338 @@
+"""Updates: new versions of Downstream come from its GitHub releases.
+
+A release carries Downstream.exe and Downstream-update.json, which says the version, the exe's size and
+SHA-256, signed with Downstream's release key (Ed25519, see tools/release.py). An update is installed only
+if that signature checks out against the public key below, and the exe matches it byte for byte: so an
+update can't come from anyone else, even someone who got into the GitHub account, or be an older
+version passed off as new.
+
+Installing: the running exe is renamed to Downstream.exe.old (Windows allows that), the new one takes its
+place, and it's started with --after-update; it waits for this copy to quit, then carries on as usual and
+deletes the old file.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import APP_NAME, VERSION, ed25519, winapi
+from .engine.errors import DownloadError
+from .engine.http import TransportOptions, open_stream
+
+log = logging.getLogger(__name__)
+
+REPO = "Emmanuel-grams/downstream"
+# The release key's public half (tools/release.py keeps the secret half, on the releaser's PC only).
+PUBLIC_KEY = bytes.fromhex("ed5c0f08e153eb7756310b2b787ce2278aac58ababd33716b1ef2368cf26644f")
+API = "https://api.github.com/repos/{repo}/releases/latest"
+PAGE = "https://github.com/{repo}/releases/latest"
+EXE = "Downstream.exe"
+MANIFEST = "Downstream-update.json"
+CHECK_EVERY = 24 * 3600  # seconds between automatic checks
+MAX_JSON = 1024 * 1024
+MAX_EXE = 300 * 1024 * 1024
+CHUNK = 256 * 1024
+
+
+class UpdateError(Exception):
+    """Something to tell the person, in a sentence."""
+
+
+@dataclass
+class Release:
+    version: str
+    page: str
+    notes: str
+    published: str  # ISO date and time, from GitHub
+    exe_url: str = ""
+    exe_size: int = 0
+    manifest_url: str = ""
+
+    @property
+    def is_newer(self) -> bool:
+        return is_newer(self.version, VERSION)
+
+
+# --------------------------------------------------------------------------- versions
+
+def parse_version(text: str) -> tuple[int, ...] | None:
+    m = re.fullmatch(r"\s*v?(\d{1,6}(?:\.\d{1,6}){0,3})\s*", text or "")
+    if not m:
+        return None
+    parts = tuple(int(p) for p in m.group(1).split("."))
+    return parts + (0,) * (4 - len(parts))
+
+
+def is_newer(candidate: str, current: str) -> bool:
+    new, old = parse_version(candidate), parse_version(current)
+    return new is not None and old is not None and new > old
+
+
+def page_url(repo: str = "") -> str:
+    return PAGE.format(repo=repo or REPO)
+
+
+# --------------------------------------------------------------------------- the signed description
+
+def signed_text(version: str, size: int, sha256: str) -> bytes:
+    """What the release key signs: exactly these lines, so nothing else in the file counts."""
+    return f"{APP_NAME} update\nversion {version}\nfile {EXE}\nsize {size}\nsha256 {sha256.lower()}\n".encode()
+
+
+def make_manifest(secret: bytes, version: str, size: int, sha256: str) -> dict:
+    signature = ed25519.sign(secret, signed_text(version, size, sha256))
+    return {"version": version, "file": EXE, "size": size, "sha256": sha256.lower(),
+            "signature": base64.b64encode(signature).decode("ascii")}
+
+
+def check_manifest(manifest, release_version: str, public: bytes | None = None) -> tuple[int, str]:
+    """The exe's size and SHA-256, once the manifest's signature is shown to be the release key's."""
+    if not isinstance(manifest, dict):
+        raise UpdateError("The update's description can't be read.")
+    version, size, digest = manifest.get("version"), manifest.get("size"), manifest.get("sha256")
+    if (not isinstance(version, str) or not isinstance(size, int) or isinstance(size, bool)
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)
+            or manifest.get("file") != EXE or not 0 < size <= MAX_EXE):
+        raise UpdateError("The update's description can't be read.")
+    try:
+        signature = base64.b64decode(manifest.get("signature") or "", validate=True)
+    except (ValueError, TypeError):
+        signature = b""
+    if not ed25519.verify(public or PUBLIC_KEY, signed_text(version, size, digest), signature):
+        raise UpdateError("The update isn't signed with Downstream's release key, so it wasn't installed.")
+    if parse_version(version) != parse_version(release_version):
+        raise UpdateError(f"The update is signed as version {version}, but the release says {release_version}.")
+    return size, digest.lower()
+
+
+# --------------------------------------------------------------------------- talking to GitHub
+
+def options(base: TransportOptions | None = None) -> TransportOptions:
+    """The proxy as set for downloads, but certificates always checked."""
+    base = base or TransportOptions()
+    return TransportOptions(timeout=min(base.timeout, 30.0), proxy_mode=base.proxy_mode, proxy=base.proxy,
+                            verify_tls=True)
+
+
+def _headers(accept: str) -> dict[str, str]:
+    return {"User-Agent": f"{APP_NAME}/{VERSION}", "Accept": accept}
+
+
+def _fetch(url: str, opts: TransportOptions, limit: int, accept: str) -> bytes:
+    stream = open_stream(url, _headers(accept), opts)
+    try:
+        data = bytearray()
+        while True:
+            piece = stream.read(CHUNK)
+            if not piece:
+                return bytes(data)
+            data += piece
+            if len(data) > limit:
+                raise UpdateError("GitHub's answer was far too long.")
+    finally:
+        stream.close()
+
+
+def latest(opts: TransportOptions, repo: str = "", api: str = "") -> Release:
+    """The newest published release (not drafts or pre-releases)."""
+    url = api or API.format(repo=repo or REPO)
+    try:
+        body = _fetch(url, opts, MAX_JSON, "application/vnd.github+json")
+    except DownloadError as e:
+        status = getattr(e, "status", None)
+        if status == 404:
+            raise UpdateError("No release has been published yet.") from None
+        if status in (403, 429):
+            raise UpdateError("GitHub is limiting checks from this network for now. Try again in an hour.") from None
+        raise UpdateError(f"Couldn't reach GitHub: {e}") from None
+    try:
+        data = json.loads(body.decode("utf-8"))
+        version = parse_version(data["tag_name"]) and data["tag_name"].strip().lstrip("v")
+        assets = {a["name"]: a for a in data.get("assets") or [] if isinstance(a, dict) and "name" in a}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise UpdateError("GitHub's answer can't be read.") from None
+    if not version:
+        raise UpdateError(f"The latest release's tag ({data.get('tag_name')!r}) isn't a version number.")
+    exe, manifest = assets.get(EXE) or {}, assets.get(MANIFEST) or {}
+    return Release(version=version, page=str(data.get("html_url") or page_url(repo)),
+                   notes=str(data.get("body") or "").strip(), published=str(data.get("published_at") or ""),
+                   exe_url=str(exe.get("browser_download_url") or ""),
+                   exe_size=exe.get("size") if isinstance(exe.get("size"), int) else 0,
+                   manifest_url=str(manifest.get("browser_download_url") or ""))
+
+
+def download(release: Release, folder: Path, opts: TransportOptions, progress=None,
+             stop: threading.Event | None = None, public: bytes | None = None) -> Path:
+    """Fetch and check the release's exe. Returns its path (Downstream.exe.new in folder)."""
+    if not release.exe_url or not release.manifest_url:
+        raise UpdateError(f"Version {release.version} has no signed {EXE} to install. Get it from the release page.")
+    try:
+        manifest = json.loads(_fetch(release.manifest_url, opts, 64 * 1024, "application/octet-stream"))
+    except DownloadError as e:
+        raise UpdateError(f"Couldn't download the update: {e}") from None
+    except ValueError:
+        raise UpdateError("The update's description can't be read.") from None
+    size, digest = check_manifest(manifest, release.version, public)
+    if release.exe_size and release.exe_size != size:
+        raise UpdateError("The update on GitHub isn't the size its signature says.")
+    part = folder / (EXE + ".download")
+    done = folder / (EXE + ".new")
+    sha = hashlib.sha256()
+    got = 0
+    try:
+        stream = open_stream(release.exe_url, _headers("application/octet-stream"), opts)
+        try:
+            with open(part, "wb") as f:
+                while True:
+                    if stop is not None and stop.is_set():
+                        raise UpdateError("Stopped.")
+                    piece = stream.read(CHUNK)
+                    if not piece:
+                        break
+                    got += len(piece)
+                    if got > size:
+                        raise UpdateError("The update is bigger than its signature says.")
+                    sha.update(piece)
+                    f.write(piece)
+                    if progress is not None:
+                        progress(got, size)
+                f.flush()
+                os.fsync(f.fileno())
+        finally:
+            stream.close()
+        if got != size:
+            raise UpdateError("The update's download was cut short. Try again.")
+        if sha.hexdigest() != digest:
+            raise UpdateError("The downloaded update doesn't match its signature, so it wasn't installed.")
+        found = winapi.file_version(str(part))
+        if winapi.IS_WINDOWS and found is not None and found != parse_version(release.version):
+            raise UpdateError("The update's file is a different version from the one it's signed as.")
+        os.replace(part, done)
+    except DownloadError as e:
+        _remove(part)
+        raise UpdateError(f"Couldn't download the update: {e}") from None
+    except OSError as e:
+        _remove(part)
+        raise UpdateError(f"Couldn't save the update: {e.strerror or e}") from None
+    except BaseException:
+        _remove(part)
+        raise
+    return done
+
+
+# --------------------------------------------------------------------------- installing
+
+def running_exe() -> Path | None:
+    """This copy's Downstream.exe, if it runs as one (not from the source code)."""
+    return Path(sys.executable) if getattr(sys, "frozen", False) else None
+
+
+def can_install() -> bool:
+    exe = running_exe()
+    return exe is not None and os.access(exe.parent, os.W_OK)
+
+
+def install(new: Path, exe: Path | None = None, launch=True) -> None:
+    """Put the downloaded exe in place of this one and start it. The caller then quits."""
+    exe = exe or running_exe()
+    if exe is None:
+        raise UpdateError("Downstream is running from its source code: get the update with git pull.")
+    old = exe.with_name(exe.name + ".old")
+    _remove(old)
+    try:
+        os.replace(exe, old)  # a running program's file can be renamed, not overwritten
+    except OSError as e:
+        raise UpdateError(f"Couldn't replace {exe.name}: {e.strerror or e}") from None
+    try:
+        os.replace(new, exe)
+    except OSError as e:
+        os.replace(old, exe)
+        raise UpdateError(f"Couldn't put the update in place: {e.strerror or e}") from None
+    if not launch:
+        return
+    env = dict(os.environ)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # a new, separate copy, not a child of this one
+    flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if winapi.IS_WINDOWS else 0
+    try:
+        subprocess.Popen([str(exe), "--after-update", str(os.getpid()), "--updated-from", VERSION], env=env,
+                         close_fds=True, creationflags=flags, cwd=str(exe.parent))
+    except OSError as e:
+        try:  # put this version back, so Downstream still starts next time
+            os.replace(exe, new)
+            os.replace(old, exe)
+        except OSError:
+            pass
+        raise UpdateError(f"Couldn't start the new version: {e.strerror or e}") from None
+    log.info("Installed the update; started %s", exe)
+
+
+def after_update(pid: int) -> None:
+    """In the new copy, started by install(): let the old one finish quitting first."""
+    if not winapi.wait_for_process(pid, 60.0):
+        log.warning("The previous copy (process %d) hadn't quit after a minute", pid)
+
+
+def tidy(exe: Path | None = None, tries: int = 10) -> threading.Thread | None:
+    """Delete what an update leaves next to the exe. The old copy may still be closing: try for a while."""
+    exe = exe or running_exe()
+    if exe is None:
+        return None
+
+    def work():
+        for name in (exe.name + ".download", exe.name + ".new"):
+            _remove(exe.with_name(name))
+        old = exe.with_name(exe.name + ".old")
+        for _ in range(tries):
+            if not old.exists() or _remove(old):
+                return
+            time.sleep(1.0)
+
+    thread = threading.Thread(target=work, daemon=True, name="ds-update-tidy")
+    thread.start()
+    return thread
+
+
+def _remove(path: Path) -> bool:
+    try:
+        path.unlink()
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+# --------------------------------------------------------------------------- the daily check
+
+def check_due(settings, now: float | None = None) -> bool:
+    """Whether to look for an update now, on its own: once a day, from the exe only."""
+    if not settings.check_updates or running_exe() is None:
+        return False
+    now = time.time() if now is None else now
+    return not 0 <= now - settings.update_checked < CHECK_EVERY
+
+
+def notes_preview(notes: str, limit: int = 600) -> str:
+    """A release's notes as plain lines, for the window: Markdown's marks taken off, and cut short."""
+    lines = []
+    for line in notes.replace("\r\n", "\n").split("\n"):
+        line = re.sub(r"^#+\s*", "", line.strip())
+        line = re.sub(r"^[-*]\s+", "• ", line)
+        line = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda m: m.group(1) or m.group(2), line)
+        line = re.sub(r"`([^`]*)`", r"\1", line)
+        line = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", line)
+        if line or (lines and lines[-1]):
+            lines.append(line)
+    text = "\n".join(lines).strip()
+    return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + "…"

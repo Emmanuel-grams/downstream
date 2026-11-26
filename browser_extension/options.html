@@ -1,0 +1,51 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Downstream options</title>
+  <style>
+    :root { color-scheme: light dark; --accent: #4c8dff; }
+    body { font: 14px "Segoe UI", system-ui, sans-serif; max-width: 560px; margin: 32px auto; padding: 0 16px; }
+    h1 { font-size: 20px; }
+    .field { margin: 18px 0; }
+    .field > label { display: block; font-weight: 600; margin-bottom: 4px; }
+    .hint { color: GrayText; font-size: 12px; margin-top: 4px; }
+    input[type=number], input[type=text] { font: inherit; padding: 6px 8px; width: 220px; }
+    .check { display: flex; gap: 8px; align-items: flex-start; font-weight: 400 !important; }
+    button { padding: 8px 18px; border: 0; border-radius: 6px; background: var(--accent); color: #fff; font: inherit;
+             font-weight: 600; cursor: pointer; }
+    #saved { margin-left: 10px; color: #2f9e44; }
+  </style>
+</head>
+<body>
+  <h1>Downstream options</h1>
+  <div class="field">
+    <label class="check"><input type="checkbox" id="intercept"><span>Send browser downloads to Downstream</span></label>
+    <div class="hint">Only while Downstream is running; otherwise the browser downloads as usual. Downloads that
+      come from a form submission can't be repeated by another program; if one fails, turn this off for it.</div>
+  </div>
+  <div class="field">
+    <label for="minSizeKB">Leave downloads smaller than (KB) in the browser</label>
+    <input type="number" id="minSizeKB" min="0" step="1">
+    <div class="hint">0 sends everything. The size is only known when the server reports it.</div>
+  </div>
+  <div class="field">
+    <label for="skipExts">File types to leave in the browser</label>
+    <input type="text" id="skipExts" placeholder="e.g. html json ics">
+  </div>
+  <div class="field">
+    <label class="check"><input type="checkbox" id="sendCookies"><span>Send the site's cookies with each link</span></label>
+    <div class="hint">Keeps downloads working on sites where you are signed in. Cookies go only to Downstream on
+      this computer (127.0.0.1).</div>
+  </div>
+  <div class="field">
+    <label for="port">Downstream's port</label>
+    <input type="number" id="port" min="1024" max="65535">
+    <div class="hint">Must match Settings &gt; Browser in Downstream (default 7311).</div>
+  </div>
+  <button id="save">Save</button><span id="saved"></span>
+  <script src="key.js"></script>
+  <script src="common.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

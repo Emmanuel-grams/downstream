@@ -1,0 +1,2842 @@
+"""Add download, batch add, settings (with the About page), properties, file hashes and countdown dialogs."""
+
+from __future__ import annotations
+
+import datetime
+import os
+import platform
+import queue
+import re
+import shutil
+import sys
+import threading
+import time
+import tkinter as tk
+import webbrowser
+from pathlib import Path
+from tkinter import filedialog, ttk
+from typing import TYPE_CHECKING
+
+from .. import APP_NAME, VERSION, browsers, clock, grabber, i18n, shortcuts, updates, winapi
+from ..categories import CATEGORY_NAMES, category_for
+from ..config import Settings, data_dir, site_of
+from ..engine import http
+from ..engine.errors import DownloadError
+from ..engine.task import CHECKSUM_TYPES, WHEN_DONE, Status, compute_checksum
+from ..hashes import NAMES as HASH_NAMES
+from ..hashes import Cancelled, compute_hashes, parse_hash
+from ..integration import BROWSER_EXTENSION
+from ..util import (
+    existing_ancestor,
+    expand_pattern,
+    format_header_lines,
+    format_timestamp,
+    guess_filename,
+    human_duration,
+    human_size,
+    human_speed,
+    is_url,
+    parse_header_lines,
+    parse_size,
+    sanitize_filename,
+)
+from ..winapi import protect_secret, unprotect_secret
+from . import fx
+from .widgets import Dialog, ask_yes_no, make_button, make_notebook, show_message
+
+if TYPE_CHECKING:
+    from .main_window import App
+
+SPEED_PRESETS = ["Unlimited", "128 KB/s", "256 KB/s", "512 KB/s", "1 MB/s", "2 MB/s", "5 MB/s", "10 MB/s", "25 MB/s"]
+CHECKSUM_LABELS = ["None", "MD5", "SHA-1", "SHA-256", "SHA-512"]
+_CHECKSUM_TO_KIND = {"None": "", "MD5": "md5", "SHA-1": "sha1", "SHA-256": "sha256", "SHA-512": "sha512"}
+_KIND_TO_CHECKSUM = {v: k for k, v in _CHECKSUM_TO_KIND.items()}
+_CHECKSUM_LENGTHS = {"md5": 32, "sha1": 40, "sha256": 64, "sha512": 128}
+
+
+def speed_label(bps: int) -> str:
+    return "Unlimited" if not bps else human_speed(bps)
+
+
+def parse_speed(text: str) -> int:
+    return parse_size(text.replace("/s", "").replace("ps", ""))
+
+
+def release_date(iso: str) -> str:
+    """GitHub's "2026-11-26T12:00:00Z" as "November 26, 2026" on this PC's calendar ("" if it can't be read)."""
+    try:
+        when = datetime.datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone()
+    except (ValueError, AttributeError, OSError):
+        return ""
+    return f"{when:%B} {when.day}, {when.year}"
+
+
+def int_value(var: tk.Variable, lo: int, hi: int, default: int) -> int:
+    try:
+        return max(lo, min(hi, int(float(var.get()))))
+    except (tk.TclError, ValueError):
+        return default
+
+
+def http_only(url: str) -> bool:
+    return is_url(url) and url.lower().startswith(("http://", "https://"))
+
+
+def downloadable(url: str) -> bool:
+    """A link Downstream can download: http(s), or ftp(s)."""
+    return is_url(url) and url.lower().startswith(("http://", "https://", "ftp://", "ftps://"))
+
+
+def request_parts(settings: Settings, url: str, referer: str, cookies: str, user: str, password: str, extra: dict,
+                  browser_cookies: list | None = None) -> tuple[dict, http.Credentials]:
+    """Public headers, and the credentials that only the right server gets (see engine.http)."""
+    h = {"User-Agent": settings.user_agent, "Accept": "*/*"}
+    if referer:
+        h["Referer"] = referer
+    return h, http.Credentials.build(url, cookies, browser_cookies, user, password, extra)
+
+
+def validate_checksum(kind: str, value: str) -> str | None:
+    value = value.strip().lower()
+    if not value:
+        return None
+    if not kind:
+        return "Choose the checksum type for the value you entered."
+    if not re.fullmatch(r"[0-9a-f]+", value) or len(value) != _CHECKSUM_LENGTHS[kind]:
+        return f"A {kind.upper()} checksum is {_CHECKSUM_LENGTHS[kind]} hexadecimal characters."
+    return None
+
+
+class _ScrolledText(ttk.Frame):
+    def __init__(self, master, theme, height=6, width=60, mono=False, readonly=False):
+        super().__init__(master)
+        self.text = tk.Text(self, height=height, width=width, wrap="none" if mono else "word", undo=True)
+        theme.style_text(self.text)
+        if mono:
+            self.text.configure(font=theme.fonts["mono"])
+        sb = ttk.Scrollbar(self, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=sb.set)
+        self.text.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+        self.readonly = readonly
+        if readonly:
+            self.text.configure(state="disabled")
+
+    def get(self) -> str:
+        return self.text.get("1.0", "end-1c")
+
+    def set(self, value: str):
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", value)
+        if self.readonly:
+            self.text.configure(state="disabled")
+
+
+class _QueueChoice:
+    """Which queue a download goes in. Shown only once there's more than the main queue; laid out on a grid
+    row (`row`), or packed into a frame (`row` None)."""
+
+    def __init__(self, app: "App", parent, row: int | None, current: str = ""):
+        self.queues = [("", "Main queue")] + [(q["id"], q["name"]) for q in app.settings.queues]
+        self.var = tk.StringVar(value=dict(self.queues).get(current, "Main queue"))
+        self.shown = len(self.queues) > 1
+        if not self.shown:
+            return
+        px = app.theme.px
+        label = ttk.Label(parent, text="Queue")
+        combo = ttk.Combobox(parent, textvariable=self.var, values=[name for _, name in self.queues], state="readonly",
+                             width=20)
+        if row is None:
+            label.pack(side="left", padx=(px(18), px(8)))
+            combo.pack(side="left")
+        else:
+            label.grid(row=row, column=0, sticky="w", padx=(0, px(12)), pady=px(4))
+            combo.grid(row=row, column=1, columnspan=2, sticky="w", pady=px(4))
+
+    def value(self) -> str:
+        return next((qid for qid, name in self.queues if name == self.var.get()), "")
+
+
+class _WhenDoneRow:
+    """What a download does once it's finished, and the folder or program that needs: for the Add download
+    and Properties windows."""
+
+    def __init__(self, parent, theme, action: str = "none", target: str = ""):
+        px = theme.px
+        self.frame = ttk.Frame(parent)
+        self.frame.columnconfigure(1, weight=1)
+        self.action_var = tk.StringVar(value=WHEN_DONE.get(action, WHEN_DONE["none"]))
+        self.target_var = tk.StringVar(value=target)
+        self.combo = ttk.Combobox(self.frame, textvariable=self.action_var, values=list(WHEN_DONE.values()),
+                                  state="readonly", width=22)
+        self.combo.grid(row=0, column=0, sticky="w")
+        self.combo.bind("<<ComboboxSelected>>", lambda e: self._sync())
+        self.entry = ttk.Entry(self.frame, textvariable=self.target_var)
+        self.entry.grid(row=0, column=1, sticky="we", padx=(px(8), 0))
+        self.browse = make_button(self.frame, text="Browse…", command=self._browse)
+        self.browse.grid(row=0, column=2, padx=(px(8), 0))
+        self._sync()
+
+    @property
+    def action(self) -> str:
+        return next((k for k, label in WHEN_DONE.items() if label == self.action_var.get()), "none")
+
+    def _sync(self):
+        wanted = ["!disabled"] if self.action in ("move", "run") else ["disabled"]
+        self.entry.state(wanted)
+        self.browse.state(wanted)
+
+    def _browse(self):
+        top = self.frame.winfo_toplevel()
+        if self.action == "move":
+            _browse_folder(top, self.target_var)
+        elif self.action == "run":
+            path = filedialog.askopenfilename(parent=top, title="Choose the program to open it with",
+                                              filetypes=[("Programs", "*.exe *.bat *.cmd"), ("All files", "*.*")])
+            if path:
+                self.target_var.set(os.path.normpath(path))
+
+    def problem(self) -> str | None:
+        action, target = self.action, self.target_var.get().strip()
+        if action == "move" and not target:
+            return "Choose the folder to move it to when it's done."
+        if action == "run":
+            if not target:
+                return "Choose the program to open it with when it's done."
+            if not os.path.isfile(os.path.expandvars(target)):
+                return f"The program “{target}” wasn't found."
+        return None
+
+    def values(self) -> tuple[str, str]:
+        action = self.action
+        return action, self.target_var.get().strip() if action in ("move", "run") else ""
+
+
+def _browse_folder(parent, var: tk.StringVar):
+    initial = var.get() if os.path.isdir(var.get()) else str(existing_ancestor(var.get() or Path.home()))
+    folder = filedialog.askdirectory(parent=parent, initialdir=initial, title="Choose a folder")
+    if folder:
+        var.set(os.path.normpath(folder))
+        return True
+    return False
+
+
+# =========================================================================== Add download
+
+
+class AddDialog(Dialog):
+    def __init__(self, app: "App", url: str = "", referer: str = "", cookies: str = "", filename: str = "",
+                 cookie_list: list | None = None):
+        super().__init__(app.root, app.theme, "Add download", modal=False)
+        self.app = app
+        theme, px = app.theme, app.theme.px
+        settings = app.manager.settings
+        if not url:
+            clip = app.read_clipboard()
+            if clip and downloadable(clip):
+                url = clip
+        # Cookies from the browser keep their scope unless the Cookies box is edited.
+        self._cookie_list = list(cookie_list or [])
+        self._cookie_text = cookies
+        self.url_var = tk.StringVar(value=url)
+        self.name_var = tk.StringVar(value=sanitize_filename(filename) if filename else "")
+        self.folder_var = tk.StringVar()
+        self.cat_var = tk.StringVar()
+        self.conn_var = tk.StringVar(value=str(settings.connections))
+        self.limit_var = tk.StringVar(value="Unlimited")
+        self.referer_var = tk.StringVar(value=referer)
+        self.cookies_var = tk.StringVar(value=cookies)
+        self.user_var = tk.StringVar()
+        self.pass_var = tk.StringVar()
+        self.remember_var = tk.BooleanVar(value=False)
+        self._login_from: str | None = None  # the site whose saved login fills the boxes (until edited)
+        self._quiet_login = False
+        self.sum_type_var = tk.StringVar(value="None")
+        self.sum_var = tk.StringVar()
+        self._name_touched = bool(filename)
+        self._folder_touched = False
+        self._cat_touched = False
+        self._quiet = False
+        self._probe_id = 0
+        self._probe_after = None
+        self._probe_size: int | None = None
+        self._results: queue.Queue = queue.Queue()
+
+        b = self.body
+        b.columnconfigure(1, weight=1)
+        ttk.Label(b, text="Add download", style="Title.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(b, text="Paste a link. Downstream checks it before you start.", style="Muted.TLabel").grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(px(2), px(14)))
+
+        ttk.Label(b, text="Address").grid(row=2, column=0, sticky="w", padx=(0, px(12)))
+        url_entry = ttk.Entry(b, textvariable=self.url_var, width=64)
+        url_entry.grid(row=2, column=1, sticky="we", pady=px(4))
+        make_button(b, text="Paste", command=self._paste).grid(row=2, column=2, sticky="we", padx=(px(8), 0))
+
+        info = ttk.Frame(b)
+        info.grid(row=3, column=1, columnspan=2, sticky="we", pady=(px(2), px(10)))
+        self.info_icon = tk.Label(info, font=theme.fonts["icon_small"], bg=theme.c["bg"])
+        self.info_icon.pack(side="left")
+        self.info_label = ttk.Label(info, text="", style="Muted.TLabel")
+        self.info_label.pack(side="left", padx=(px(6), 0))
+
+        ttk.Label(b, text="Save as").grid(row=4, column=0, sticky="w", padx=(0, px(12)))
+        ttk.Entry(b, textvariable=self.name_var).grid(row=4, column=1, columnspan=2, sticky="we", pady=px(4))
+
+        ttk.Label(b, text="Save to").grid(row=5, column=0, sticky="w", padx=(0, px(12)))
+        ttk.Entry(b, textvariable=self.folder_var).grid(row=5, column=1, sticky="we", pady=px(4))
+        make_button(b, text="Browse…", command=self._browse).grid(row=5, column=2, sticky="we", padx=(px(8), 0))
+
+        opts = ttk.Frame(b)
+        opts.grid(row=6, column=1, columnspan=2, sticky="we", pady=px(4))
+        ttk.Label(b, text="Category").grid(row=6, column=0, sticky="w", padx=(0, px(12)))
+        cat = ttk.Combobox(opts, textvariable=self.cat_var, values=CATEGORY_NAMES, state="readonly", width=13)
+        cat.pack(side="left")
+        cat.bind("<<ComboboxSelected>>", self._category_chosen)
+        ttk.Label(opts, text="Connections").pack(side="left", padx=(px(18), px(8)))
+        ttk.Spinbox(opts, from_=1, to=32, textvariable=self.conn_var, width=4).pack(side="left")
+        ttk.Label(opts, text="Speed limit").pack(side="left", padx=(px(18), px(8)))
+        ttk.Combobox(opts, textvariable=self.limit_var, values=SPEED_PRESETS, width=11).pack(side="left")
+        self.queue_choice = _QueueChoice(app, b, row=7, current=app.filter_key[6:]
+                                         if app.filter_key.startswith("queue:") else "")
+
+        self.adv_button = make_button(b, text="Show advanced options ▾", style="Link.TButton", command=self._toggle_adv)
+        self.adv_button.grid(row=8, column=1, sticky="w", pady=(px(10), px(4)))
+        self.adv = ttk.Frame(b)
+        self.adv.columnconfigure(1, weight=1)
+        self.adv.columnconfigure(3, weight=1)
+        r = 0
+        for label, var, show in (("Referer", self.referer_var, ""), ("Cookies", self.cookies_var, "")):
+            ttk.Label(self.adv, text=label).grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+            ttk.Entry(self.adv, textvariable=var, show=show).grid(row=r, column=1, columnspan=3, sticky="we", pady=px(3))
+            r += 1
+        ttk.Label(self.adv, text="Username").grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        ttk.Entry(self.adv, textvariable=self.user_var, width=18).grid(row=r, column=1, sticky="we", pady=px(3))
+        ttk.Label(self.adv, text="Password").grid(row=r, column=2, sticky="w", padx=(px(12), px(8)))
+        ttk.Entry(self.adv, textvariable=self.pass_var, show="•", width=18).grid(row=r, column=3, sticky="we", pady=px(3))
+        r += 1
+        login_row = ttk.Frame(self.adv)
+        login_row.grid(row=r, column=1, columnspan=3, sticky="we")
+        self.remember_box = ttk.Checkbutton(login_row, text="Remember this login for the site",
+                                            variable=self.remember_var)
+        self.remember_box.pack(side="left")
+        self.login_note = ttk.Label(login_row, text="", style="Small.TLabel")
+        self.login_note.pack(side="left", padx=(px(10), 0))
+        r += 1
+        ttk.Label(self.adv, text="Headers").grid(row=r, column=0, sticky="nw", padx=(0, px(12)), pady=px(3))
+        self.headers_text = _ScrolledText(self.adv, theme, height=3, width=50, mono=True)
+        self.headers_text.grid(row=r, column=1, columnspan=3, sticky="we", pady=px(3))
+        r += 1
+        ttk.Label(self.adv, text="One per line, e.g.  Authorization: Bearer …", style="Small.TLabel").grid(
+            row=r, column=1, columnspan=3, sticky="w")
+        r += 1
+        ttk.Label(self.adv, text="Checksum").grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        ck = ttk.Frame(self.adv)
+        ck.grid(row=r, column=1, columnspan=3, sticky="we", pady=px(3))
+        ck.columnconfigure(1, weight=1)
+        ttk.Combobox(ck, textvariable=self.sum_type_var, values=CHECKSUM_LABELS, state="readonly", width=9).grid(
+            row=0, column=0)
+        ttk.Entry(ck, textvariable=self.sum_var, font=theme.fonts["mono"]).grid(row=0, column=1, sticky="we",
+                                                                                 padx=(px(8), 0))
+        r += 1
+        ttk.Label(self.adv, text="When done").grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        self.when_done = _WhenDoneRow(self.adv, theme)
+        self.when_done.frame.grid(row=r, column=1, columnspan=3, sticky="we", pady=px(3))
+        r += 1
+        self.sequential_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self.adv, text="Download it in order, so a video or song can be previewed while it downloads",
+                        variable=self.sequential_var).grid(row=r, column=1, columnspan=3, sticky="w", pady=px(3))
+        self._adv_shown = False
+
+        buttons = ttk.Frame(b)
+        buttons.grid(row=10, column=0, columnspan=3, sticky="e", pady=(px(18), 0))
+        make_button(buttons, text="Cancel", command=self.cancel).pack(side="left")
+        make_button(buttons, text="Add to queue", command=lambda: self._submit("queue")).pack(side="left", padx=(px(8), 0))
+        self.start_button = make_button(buttons, text="Download now", style="Accent.TButton",
+                                       command=lambda: self._submit("now"))
+        self.start_button.pack(side="left", padx=(px(8), 0))
+        self.bind("<Return>", lambda e: self._submit("now") if not isinstance(e.widget, tk.Text) else None)
+
+        self.url_var.trace_add("write", lambda *a: self._schedule_probe())
+        self.name_var.trace_add("write", self._name_edited)
+        self.folder_var.trace_add("write", self._folder_edited)
+        for var in (self.referer_var, self.cookies_var):
+            var.trace_add("write", lambda *a: self._schedule_probe(900))
+        for var in (self.user_var, self.pass_var):
+            var.trace_add("write", lambda *a: self._login_edited())
+        self._set_quiet(self.cat_var, category_for(self.name_var.get()) if self.name_var.get() else "Other")
+        self._set_quiet(self.folder_var, app.manager.default_folder(self.cat_var.get()))
+        if referer or cookies:
+            self._toggle_adv()
+        self._poll()
+        if url:
+            self._schedule_probe(10)
+        self.show(focus=url_entry)
+        url_entry.icursor("end")
+
+    # ---------------------------------------------------------------- field logic
+
+    def _set_quiet(self, var, value):
+        self._quiet = True
+        try:
+            var.set(value)
+        finally:
+            self._quiet = False
+
+    def _name_edited(self, *_):
+        if self._quiet:
+            return
+        self._name_touched = True
+        self._sync_category()
+
+    def _folder_edited(self, *_):
+        if not self._quiet:
+            self._folder_touched = True
+
+    def _category_chosen(self, _e=None):
+        self._cat_touched = True
+        if not self._folder_touched:
+            self._set_quiet(self.folder_var, self.app.manager.default_folder(self.cat_var.get()))
+
+    def _sync_category(self):
+        if not self._cat_touched:
+            self._set_quiet(self.cat_var, category_for(self.name_var.get()))
+        if not self._folder_touched:
+            self._set_quiet(self.folder_var, self.app.manager.default_folder(self.cat_var.get()))
+
+    def _paste(self):
+        text = self.app.read_clipboard()
+        if text:
+            self.url_var.set(text.strip())
+
+    def _browser_cookies(self) -> list | None:
+        if self._cookie_list and self.cookies_var.get().strip() == self._cookie_text.strip():
+            return self._cookie_list
+        return None
+
+    def _browse(self):
+        if _browse_folder(self, self.folder_var):
+            self._folder_touched = True
+
+    def _login_edited(self):
+        if self._quiet_login:
+            return
+        if self._login_from is not None:  # typed over a saved login: it's the user's own now
+            self._login_from = None
+            self.login_note.configure(text="")
+        self._schedule_probe(900)
+
+    def _apply_saved_login(self, url: str):
+        """Fill the login boxes from the login saved for this address's site, unless the user typed their own
+        (and empty them again if the address changes to a site without one)."""
+        if self._login_from is None and (self.user_var.get().strip() or self.pass_var.get()):
+            return
+        saved = self.app.manager.settings.login_for(url)
+        user, password, site = (saved["user"], unprotect_secret(saved["secret"]), saved["site"]) if saved else \
+            ("", "", None)
+        self._quiet_login = True
+        try:
+            if self.user_var.get() != user:
+                self.user_var.set(user)
+            if self.pass_var.get() != password:
+                self.pass_var.set(password)
+        finally:
+            self._quiet_login = False
+        self._login_from = site
+        self.login_note.configure(text=f"Your saved login for {site}" if site else "")
+
+    def _toggle_adv(self):
+        self._adv_shown = not self._adv_shown
+        if self._adv_shown:
+            self.adv.grid(row=9, column=0, columnspan=3, sticky="we", pady=(0, self.theme.px(4)))
+            self.adv_button.configure(text="Hide advanced options ▴")
+        else:
+            self.adv.grid_remove()
+            self.adv_button.configure(text="Show advanced options ▾")
+
+    def _info(self, text: str, kind: str = "muted", glyph: str = ""):
+        c = self.theme.c
+        color = {"success": c["success"], "warning": c["warning"], "danger": c["danger"]}.get(kind, c["muted"])
+        self.info_icon.configure(text=self.theme.glyph(glyph) if glyph else "", fg=color)
+        self.info_label.configure(text=text, foreground=color)
+
+    # ---------------------------------------------------------------- probing
+
+    def _schedule_probe(self, delay: int = 450):
+        if self._probe_after:
+            self.after_cancel(self._probe_after)
+        self._probe_after = self.after(delay, self._probe)
+
+    def _probe(self):
+        self._probe_after = None
+        url = self.url_var.get().strip()
+        self._probe_id += 1
+        pid = self._probe_id
+        self._probe_size = None
+        if not url:
+            self._info("")
+            return
+        if not downloadable(url):
+            self._info("Enter a link that starts with http://, https:// or ftp://", "warning", "warning")
+            return
+        self._apply_saved_login(url)
+        if not self._name_touched:  # a name from the link now; the server may suggest a better one
+            self._set_quiet(self.name_var, guess_filename(url))
+            self._sync_category()
+        self._info("Checking the link…", "muted", "refresh")
+        headers, creds = request_parts(
+            self.app.manager.settings, url, self.referer_var.get().strip(), self.cookies_var.get().strip(),
+            self.user_var.get().strip(), self.pass_var.get(), parse_header_lines(self.headers_text.get()),
+            self._browser_cookies(),
+        )
+        opts = self.app.manager.transport_options()
+        opts.timeout = min(opts.timeout, 20)
+
+        def work():
+            try:
+                out = ("ok", http.probe(url, headers, opts, creds=creds))
+            except DownloadError as e:
+                out = ("error", str(e))
+            except Exception as e:  # noqa: BLE001 - report anything to the user
+                out = ("error", f"{e.__class__.__name__}: {e}")
+            self._results.put((pid, out))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _poll(self):
+        if not self.winfo_exists():
+            return
+        try:
+            while True:
+                pid, (kind, value) = self._results.get_nowait()
+                if pid == self._probe_id:
+                    self._show_probe(kind, value)
+        except queue.Empty:
+            pass
+        self.after(120, self._poll)
+
+    def _show_probe(self, kind, value):
+        if kind == "error":
+            self._info(f"{value}. You can still add it.", "danger", "error")
+            return
+        r: http.ProbeResult = value
+        self._probe_size = r.size
+        parts = [human_size(r.size) if r.size is not None else "Size unknown"]
+        parts.append("resumable" if r.resumable else "can't be resumed if paused")
+        if r.content_type:
+            parts.append(r.content_type)
+        if r.content_type.startswith("text/html"):
+            self._info(" · ".join(parts) + " — this looks like a web page, not a file", "warning", "warning")
+        else:
+            self._info(" · ".join(parts), "success" if r.resumable else "warning", "check" if r.resumable else "warning")
+        if not self._name_touched and r.filename:
+            self._set_quiet(self.name_var, r.filename)
+            self._sync_category()
+        if r.size:
+            try:
+                free = shutil.disk_usage(existing_ancestor(self.folder_var.get() or ".")).free
+                if r.size > free:
+                    self._info(f"Not enough disk space: needs {human_size(r.size)}, {human_size(free)} free",
+                               "danger", "error")
+            except OSError:
+                pass
+
+    # ---------------------------------------------------------------- submit
+
+    def _submit(self, mode: str):
+        url = self.url_var.get().strip()
+        if not downloadable(url):
+            show_message(self, self.theme, "Check the address", "Enter a link that starts with http://, https:// or ftp://.",
+                         "warning")
+            return
+        folder = self.folder_var.get().strip()
+        if not folder:
+            show_message(self, self.theme, "Choose a folder", "Choose where to save the file.", "warning")
+            return
+        try:
+            limit = parse_speed(self.limit_var.get())
+        except ValueError:
+            show_message(self, self.theme, "Speed limit", "Enter a speed such as 500 KB/s or 2 MB/s.", "warning")
+            return
+        kind = _CHECKSUM_TO_KIND.get(self.sum_type_var.get(), "")
+        problem = validate_checksum(kind, self.sum_var.get())
+        if problem:
+            show_message(self, self.theme, "Checksum", problem, "warning")
+            return
+        problem = self.when_done.problem()
+        if problem:
+            show_message(self, self.theme, "When done", problem, "warning")
+            return
+        when_done, when_done_target = self.when_done.values()
+        manager = self.app.manager
+        if manager.find_by_url(url) and not ask_yes_no(
+            self, self.theme, "Already in your list", "This address is already in your download list. Add it again?",
+            yes="Add again",
+        ):
+            return
+        explicit_folder = self._folder_touched or self._cat_touched
+        task = manager.create_task(
+            url,
+            filename=self.name_var.get().strip() or None,
+            folder=folder if explicit_folder else None,
+            referer=self.referer_var.get().strip(),
+            cookies=self.cookies_var.get().strip(),
+            browser_cookies=self._browser_cookies(),
+            headers=parse_header_lines(self.headers_text.get()),
+            auth_user=self.user_var.get().strip(),
+            auth_password=self.pass_var.get(),
+            connections=int_value(self.conn_var, 1, 32, manager.settings.connections),
+            speed_limit=limit,
+            checksum_type=kind,
+            checksum_value=self.sum_var.get() if kind else "",
+            when_done=when_done,
+            when_done_target=when_done_target,
+            queue=self.queue_choice.value(),
+            sequential=self.sequential_var.get(),
+        )
+        if not explicit_folder and os.path.normcase(task.folder) != os.path.normcase(folder):
+            task.folder = folder
+        task.category = self.cat_var.get() or task.category
+        if task.connections == manager.settings.connections:
+            task.connections = 0  # follow the global setting
+        if self.remember_var.get() and self.user_var.get().strip():
+            manager.settings.remember_login(url, self.user_var.get().strip(), self.pass_var.get())
+            self.app._save_settings()
+        manager.add(task, mode)
+        self.app.after_add(task, mode)
+        self.destroy()
+
+
+# =========================================================================== Batch
+
+
+class BatchDialog(Dialog):
+    def __init__(self, app: "App", items: list[dict] | None = None, text: str = ""):
+        super().__init__(app.root, app.theme, "Add several downloads", modal=False, resizable=True)
+        self.app = app
+        theme, px = app.theme, app.theme.px
+        settings = app.manager.settings
+        self._items = {i["url"]: i for i in (items or []) if i.get("url")}
+        self.folder_var = tk.StringVar(value=settings.download_dir)
+        self.sort_var = tk.BooleanVar(value=settings.category_subfolders)
+        self.conn_var = tk.StringVar(value=str(settings.connections))
+        self.referer_var = tk.StringVar()
+        self.mode_var = tk.StringVar(value="start")
+        self._after = None
+
+        b = self.body
+        b.columnconfigure(1, weight=1)
+        b.rowconfigure(2, weight=1)
+        ttk.Label(b, text="Add several downloads", style="Title.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(
+            b, style="Muted.TLabel", justify="left",
+            text="One link per line. A pattern such as https://site.com/photo[001-120].jpg expands to 120 links;\n"
+                 "letters work too: disc[a-d].iso",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(px(2), px(10)))
+        self.text = _ScrolledText(b, theme, height=12, width=86, mono=True)
+        self.text.grid(row=2, column=0, columnspan=3, sticky="nsew")
+        initial = text or "\n".join(self._items)
+        if not initial:
+            clip = app.read_clipboard()
+            if clip and any(downloadable(line.strip()) for line in clip.splitlines()):
+                initial = clip
+        self.text.set(initial)
+        self.count_label = ttk.Label(b, text="", style="Muted.TLabel")
+        self.count_label.grid(row=3, column=0, columnspan=3, sticky="w", pady=(px(6), px(10)))
+
+        ttk.Label(b, text="Save to").grid(row=4, column=0, sticky="w", padx=(0, px(12)))
+        ttk.Entry(b, textvariable=self.folder_var).grid(row=4, column=1, sticky="we", pady=px(3))
+        make_button(b, text="Browse…", command=lambda: _browse_folder(self, self.folder_var)).grid(
+            row=4, column=2, padx=(px(8), 0))
+        ttk.Checkbutton(b, text="Put each file in a category folder (Video, Music, …) inside it",
+                        variable=self.sort_var).grid(row=5, column=1, columnspan=2, sticky="w", pady=px(3))
+        ttk.Label(b, text="Referer").grid(row=6, column=0, sticky="w", padx=(0, px(12)))
+        ttk.Entry(b, textvariable=self.referer_var).grid(row=6, column=1, columnspan=2, sticky="we", pady=px(3))
+        opts = ttk.Frame(b)
+        opts.grid(row=7, column=1, columnspan=2, sticky="w", pady=px(3))
+        ttk.Label(b, text="Connections").grid(row=7, column=0, sticky="w", padx=(0, px(12)))
+        ttk.Spinbox(opts, from_=1, to=32, textvariable=self.conn_var, width=4).pack(side="left")
+        self.queue_choice = _QueueChoice(app, opts, None, app.filter_key[6:] if app.filter_key.startswith("queue:")
+                                         else "")
+        ttk.Label(b, text="Then").grid(row=8, column=0, sticky="nw", padx=(0, px(12)), pady=(px(8), 0))
+        modes = ttk.Frame(b)
+        modes.grid(row=8, column=1, columnspan=2, sticky="w", pady=(px(8), 0))
+        for value, label in (("start", "Start the queue"), ("queue", "Add to the queue without starting"),
+                             ("paused", "Add them paused")):
+            ttk.Radiobutton(modes, text=label, value=value, variable=self.mode_var).pack(side="left", padx=(0, px(16)))
+
+        buttons = ttk.Frame(b)
+        buttons.grid(row=9, column=0, columnspan=3, sticky="e", pady=(px(18), 0))
+        make_button(buttons, text="Cancel", command=self.cancel).pack(side="left")
+        self.add_button = make_button(buttons, text="Add", style="Accent.TButton", command=self._submit)
+        self.add_button.pack(side="left", padx=(px(8), 0))
+        self.text.text.bind("<<Modified>>", self._modified)
+        self._recount()
+        self.show(focus=self.text.text)
+        self.minsize(self.winfo_width(), self.winfo_height())
+
+    def _modified(self, _e=None):
+        self.text.text.edit_modified(False)
+        if self._after:
+            self.after_cancel(self._after)
+        self._after = self.after(250, self._recount)
+
+    def _links(self) -> tuple[list[str], list[str]]:
+        links, bad = [], []
+        seen = set()
+        for raw in self.text.get().splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                expanded = expand_pattern(line)
+            except ValueError as e:
+                bad.append(f"{line[:60]} ({e})")
+                continue
+            for url in expanded:
+                if downloadable(url):
+                    if url not in seen:
+                        seen.add(url)
+                        links.append(url)
+                else:
+                    bad.append(url[:60])
+        return links, bad
+
+    def _recount(self):
+        self._after = None
+        links, bad = self._links()
+        text = f"{len(links)} link{'s' if len(links) != 1 else ''} ready"
+        if bad:
+            text += f" · {len(bad)} line{'s' if len(bad) != 1 else ''} skipped (not http, https or ftp links)"
+        self.count_label.configure(text=text)
+        self.add_button.configure(text=f"Add {len(links)}" if links else "Add", state="normal" if links else "disabled")
+
+    def _submit(self):
+        links, _ = self._links()
+        if not links:
+            return
+        base = self.folder_var.get().strip()
+        if not base:
+            show_message(self, self.theme, "Choose a folder", "Choose where to save the files.", "warning")
+            return
+        if len(links) > 500 and not ask_yes_no(self, self.theme, "Add many downloads?",
+                                               f"You are about to add {len(links)} downloads.", yes="Add them"):
+            return
+        manager = self.app.manager
+        conns = int_value(self.conn_var, 1, 32, manager.settings.connections)
+        mode = self.mode_var.get()
+        referer = self.referer_var.get().strip()
+        last = None
+        for url in links:
+            item = self._items.get(url, {})
+            name = item.get("filename") or None
+            category = category_for(name or guess_filename(url))
+            folder = os.path.join(base, category) if self.sort_var.get() else base
+            task = manager.create_task(url, filename=name, folder=folder, referer=item.get("referer") or referer,
+                                       cookies=item.get("cookies", ""), browser_cookies=item.get("cookie_list"),
+                                       connections=0 if conns == manager.settings.connections else conns,
+                                       queue=self.queue_choice.value())
+            task.folder_auto = False
+            last = manager.add(task, "paused" if mode == "paused" else "queue")
+        if mode == "start":
+            manager.start_queue(self.queue_choice.value())
+        self.app.after_add(last, mode, count=len(links))
+        self.destroy()
+
+
+# =========================================================================== Grab links from a page
+
+
+class GrabDialog(Dialog):
+    """Lists the files a web page links to (see grabber.py), so you can pick which to download: they go to
+    the Batch window, for the folder and the queue, each with its page as the Referer."""
+
+    KINDS = ["Compressed", "Video", "Music", "Documents", "Programs", "Images", "Other", "Page"]
+
+    def __init__(self, app: "App", url: str = ""):
+        super().__init__(app.root, app.theme, "Grab links from a page", modal=False, resizable=True)
+        self.app = app
+        theme, px = app.theme, app.theme.px
+        if not url:
+            clip = (app.read_clipboard() or "").strip()
+            if http_only(clip):
+                url = clip
+        self.url_var = tk.StringVar(value=url)
+        self.depth_var = tk.StringVar(value="0")
+        self.filter_var = tk.StringVar()
+        self.kind_vars = {k: tk.BooleanVar(value=k != "Page") for k in self.KINDS}
+        self._kind_boxes: dict[str, ttk.Checkbutton] = {}
+        self._found: list[grabber.Found] = []
+        self._shown: list[grabber.Found] = []
+        self._results: queue.Queue = queue.Queue()
+        self._stop: threading.Event | None = None
+        self._search = 0
+
+        b = self.body
+        b.columnconfigure(1, weight=1)
+        b.rowconfigure(5, weight=1)
+        ttk.Label(b, text="Grab links from a page", style="Title.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(b, text="Lists the files a web page links to, so you can pick which to download. Links a page "
+                          "builds with JavaScript can't be seen.", style="Muted.TLabel").grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(px(2), px(12)))
+        ttk.Label(b, text="Page").grid(row=2, column=0, sticky="w", padx=(0, px(12)))
+        url_entry = ttk.Entry(b, textvariable=self.url_var, width=70)
+        url_entry.grid(row=2, column=1, sticky="we", pady=px(3))
+        self.find_button = make_button(b, text="Find links", style="Accent.TButton", command=self._find_or_stop)
+        self.find_button.grid(row=2, column=2, sticky="we", padx=(px(8), 0))
+        deep = ttk.Frame(b)
+        deep.grid(row=3, column=1, columnspan=2, sticky="w", pady=px(3))
+        ttk.Label(deep, text="Also look in the pages it links to on the same site,").pack(side="left")
+        ttk.Spinbox(deep, from_=0, to=grabber.MAX_DEPTH, textvariable=self.depth_var, width=3).pack(
+            side="left", padx=px(6))
+        ttk.Label(deep, text="levels deep").pack(side="left")
+
+        kinds = ttk.Frame(b)
+        kinds.grid(row=4, column=0, columnspan=3, sticky="we", pady=(px(10), px(6)))
+        for k in self.KINDS:
+            box = ttk.Checkbutton(kinds, text="Pages" if k == "Page" else k, variable=self.kind_vars[k],
+                                  command=self._refill)
+            box.pack(side="left", padx=(0, px(10)))
+            self._kind_boxes[k] = box
+        ttk.Entry(kinds, textvariable=self.filter_var, width=18).pack(side="right")
+        ttk.Label(kinds, text="Containing").pack(side="right", padx=(0, px(6)))
+        self.filter_var.trace_add("write", lambda *a: self._refill())
+
+        table = ttk.Frame(b)
+        table.grid(row=5, column=0, columnspan=3, sticky="nsew")
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+        self.list = ttk.Treeview(table, columns=("name", "kind", "address"), show="headings", height=14,
+                                 selectmode="extended")
+        for col, title, width in (("name", "Name", 230), ("kind", "Type", 100), ("address", "Address", 420)):
+            self.list.heading(col, text=title, anchor="w")
+            self.list.column(col, width=px(width), stretch=col == "address")
+        bar = ttk.Scrollbar(table, orient="vertical", command=self.list.yview)
+        self.list.configure(yscrollcommand=bar.set)
+        self.list.grid(row=0, column=0, sticky="nsew")
+        bar.grid(row=0, column=1, sticky="ns")
+        self.list.bind("<<TreeviewSelect>>", lambda e: self._sync_button())
+        self.status = ttk.Label(b, text="", style="Muted.TLabel")
+        self.status.grid(row=6, column=0, columnspan=3, sticky="w", pady=(px(6), 0))
+
+        buttons = ttk.Frame(b)
+        buttons.grid(row=7, column=0, columnspan=3, sticky="e", pady=(px(16), 0))
+        make_button(buttons, text="Close", command=self.cancel).pack(side="left")
+        make_button(buttons, text="Select all", command=self._select_all).pack(side="left", padx=(px(8), 0))
+        self.add_button = make_button(buttons, text="Add…", style="Accent.TButton", command=self._add)
+        self.add_button.pack(side="left", padx=(px(8), 0))
+        self.add_button.why = "Find the links on a page first, then pick the ones to download."
+        url_entry.bind("<Return>", lambda e: self._find_or_stop())
+        self._sync_button()
+        self._poll()
+        self.show(focus=url_entry)
+        self.minsize(self.winfo_width(), self.winfo_height())
+        if url:
+            self.after(50, self._find_or_stop)
+
+    def destroy(self):
+        if self._stop is not None:
+            self._stop.set()
+        super().destroy()
+
+    # ---- searching
+
+    def _find_or_stop(self):
+        if self._stop is not None:  # searching: this is the Stop button
+            self._stop.set()
+            return
+        url = self.url_var.get().strip()
+        if not http_only(url):
+            self._say("Enter the address of a web page, starting with http:// or https://", "Warning.TLabel")
+            return
+        settings = self.app.manager.settings
+        opts = self.app.manager.transport_options()
+        opts.timeout = min(opts.timeout, 20)
+        depth = int_value(self.depth_var, 0, grabber.MAX_DEPTH, 0)
+        stop = self._stop = threading.Event()
+        self._search += 1
+        search, results = self._search, self._results
+
+        def headers_for(address):
+            saved = settings.login_for(address)
+            user, password = (saved["user"], unprotect_secret(saved["secret"])) if saved else ("", "")
+            return request_parts(settings, address, "", "", user, password, {})
+
+        def work():
+            try:
+                found, problems = grabber.grab(url, headers_for, opts, depth, stop,
+                                               progress=lambda pages, files: results.put((search, "progress",
+                                                                                          (pages, files))))
+                results.put((search, "done", (found, problems)))
+            except DownloadError as e:
+                results.put((search, "error", str(e)))
+            except Exception as e:  # noqa: BLE001 - say what happened, whatever it was
+                results.put((search, "error", f"{e.__class__.__name__}: {e}"))
+
+        self.find_button.configure(text="Stop")
+        self._say("Reading the page…")
+        threading.Thread(target=work, daemon=True, name="ds-grab").start()
+
+    def _poll(self):
+        if not self.winfo_exists():
+            return
+        try:
+            while True:
+                search, kind, value = self._results.get_nowait()
+                if search == self._search:
+                    self._result(kind, value)
+        except queue.Empty:
+            pass
+        self.after(100, self._poll)
+
+    def _result(self, kind: str, value):
+        if kind == "progress":
+            pages, files = value
+            self._say(f"Reading pages… {pages} read, {files} file{'s' if files != 1 else ''} found so far")
+            return
+        stopped = self._stop is not None and self._stop.is_set()
+        self._stop = None
+        self.find_button.configure(text="Find links")
+        if kind == "error":
+            self._say(f"{value}.", "Danger.TLabel")
+            return
+        found, problems = value
+        self._found = found
+        files = sum(1 for f in found if not f.is_page)
+        pages = {f.page for f in found}
+        text = f"Found {files} file{'s' if files != 1 else ''}"
+        text += f" on {len(pages)} page{'s' if len(pages) != 1 else ''}" if pages else ""
+        if stopped:
+            text += " (stopped early)"
+        if problems:
+            text += f" · {len(problems)} page{'s' if len(problems) != 1 else ''} couldn't be read"
+        self._say(text, "Muted.TLabel" if files else "Warning.TLabel")
+        counts = {k: 0 for k in self.KINDS}
+        for f in found:
+            counts[f.category if f.category in counts else "Other"] += 1
+        for k, box in self._kind_boxes.items():
+            box.configure(text=f"{'Pages' if k == 'Page' else k} ({counts[k]})")
+        self._refill()
+
+    def _say(self, text: str, style: str = "Muted.TLabel"):
+        self.status.configure(text=text, style=style)
+
+    # ---- choosing
+
+    def _refill(self):
+        words = self.filter_var.get().strip().lower()
+        wanted = {k for k, v in self.kind_vars.items() if v.get()}
+        self._shown = [f for f in self._found
+                       if (f.category if f.category in self.kind_vars else "Other") in wanted
+                       and (not words or words in f.url.lower() or words in f.text.lower())]
+        self.list.delete(*self.list.get_children())
+        for i, f in enumerate(self._shown):
+            self.list.insert("", "end", iid=str(i), values=(f.name, "Page" if f.is_page else f.category, f.url))
+        self._sync_button()
+
+    def _select_all(self):
+        self.list.selection_set(self.list.get_children())
+
+    def _chosen(self) -> list:
+        picked = [self._shown[int(i)] for i in self.list.selection()]
+        return picked or list(self._shown)
+
+    def _sync_button(self):
+        picked, shown = len(self.list.selection()), len(self._shown)
+        n = picked or shown
+        self.add_button.configure(text=f"Add {n}…" if n else "Add…")
+        self.add_button.state(["!disabled"] if n else ["disabled"])
+
+    def _add(self):
+        chosen = self._chosen()
+        if not chosen:
+            return
+        self.app.batch_dialog(items=[{"url": f.url, "referer": f.page} for f in chosen])
+        self.destroy()
+
+
+# =========================================================================== Settings
+
+
+class LoginDialog(Dialog):
+    """A login to save for a site. show() returns (site, user, password), or None."""
+
+    def __init__(self, master, theme):
+        super().__init__(master, theme, "Save a login")
+        px = theme.px
+        b = self.body
+        b.columnconfigure(1, weight=1)
+        ttk.Label(b, text="Save a login", style="Title.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(b, text="Used for downloads from this site and its subdomains.", style="Muted.TLabel").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(px(2), px(12)))
+        self.site_var, self.user_var, self.pass_var = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        first = None
+        for r, (label, var, show) in enumerate((("Site", self.site_var, ""), ("Username", self.user_var, ""),
+                                               ("Password", self.pass_var, "•")), start=2):
+            ttk.Label(b, text=label).grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+            entry = ttk.Entry(b, textvariable=var, show=show, width=36)
+            entry.grid(row=r, column=1, sticky="we", pady=px(3))
+            first = first or entry
+        ttk.Label(b, text="e.g. files.example.com, or example.com for all of its subdomains", style="Small.TLabel").grid(
+            row=5, column=1, sticky="w")
+        buttons = ttk.Frame(b)
+        buttons.grid(row=6, column=0, columnspan=2, sticky="e", pady=(px(16), 0))
+        make_button(buttons, text="Cancel", command=self.cancel).pack(side="left")
+        make_button(buttons, text="Save", style="Accent.TButton", command=self._ok).pack(side="left", padx=(px(8), 0))
+        self.bind("<Return>", lambda e: self._ok())
+        self._first = first
+
+    def show(self, focus=None, wait=None):
+        return super().show(focus=focus or self._first, wait=wait)
+
+    def _ok(self):
+        site, user = site_of(self.site_var.get()), self.user_var.get().strip()
+        if not site or not user:
+            show_message(self, self.theme, "Save a login", "Enter the site and the username.", "warning")
+            return
+        self.result = (site, user, self.pass_var.get())
+        self.destroy()
+
+
+class SettingsDialog(Dialog):
+    def __init__(self, app: "App", tab: str = "general"):
+        super().__init__(app.root, app.theme, "Settings")
+        self.app = app
+        s = app.manager.settings
+        px = app.theme.px
+        self.v: dict[str, tk.Variable] = {}
+
+        def var(name, value=None, kind=None):
+            value = getattr(s, name) if value is None else value
+            if kind is None:
+                kind = tk.BooleanVar if isinstance(value, bool) else tk.StringVar
+            v = kind(value=value if kind is tk.BooleanVar else str(value))
+            self.v[name] = v
+            return v
+
+        ttk.Label(self.body, text="Settings", style="Title.TLabel").pack(anchor="w", pady=(0, px(12)))
+        nb = self.notebook = make_notebook(self.body)
+        nb.pack(fill="both", expand=True)
+        tabs = {}
+        pages = [("general", "General"), ("connection", "Connection"), ("limits", "Limits"), ("logins", "Logins"),
+                 ("browser", "Browser"), ("scheduler", "Scheduler"), ("updates", "Updates"), ("about", "About")]
+        if not BROWSER_EXTENSION:  # (work in progress, off for now: see integration/__init__.py)
+            pages.remove(("browser", "Browser"))
+        for key, label in pages:
+            frame = ttk.Frame(nb, padding=px(16))
+            frame.columnconfigure(1, weight=1)
+            nb.add(frame, text=label)
+            tabs[key] = frame
+
+        # ---- General
+        g = tabs["general"]
+        ttk.Label(g, text="Download folder").grid(row=0, column=0, sticky="w", padx=(0, px(12)))
+        folder = var("download_dir")
+        ttk.Entry(g, textvariable=folder, width=46).grid(row=0, column=1, sticky="we", pady=px(3))
+        make_button(g, text="Browse…", command=lambda: _browse_folder(self, folder)).grid(row=0, column=2, padx=(px(8), 0))
+        ttk.Checkbutton(g, text="Sort downloads into category folders (Video, Music, Documents, …)",
+                        variable=var("category_subfolders")).grid(row=1, column=1, columnspan=2, sticky="w", pady=px(2))
+        ttk.Label(g, text="If the file exists").grid(row=2, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        self.exists_var = tk.StringVar(value="Rename the new file" if s.on_exists == "rename" else "Overwrite it")
+        ttk.Combobox(g, textvariable=self.exists_var, values=["Rename the new file", "Overwrite it"],
+                     state="readonly", width=22).grid(row=2, column=1, sticky="w", pady=px(3))
+        ttk.Label(g, text="Look").grid(row=3, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        self.look_var = tk.StringVar(value=LOOK_LABELS[s.look])
+        ttk.Combobox(g, textvariable=self.look_var, values=list(LOOK_LABELS.values()), state="readonly",
+                     width=26).grid(row=3, column=1, sticky="w", pady=px(3))
+        ttk.Label(g, text="Theme").grid(row=4, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        self.theme_var = tk.StringVar(value=s.theme.capitalize())
+        ttk.Combobox(g, textvariable=self.theme_var, values=["Dark", "Light"], state="readonly", width=26).grid(
+            row=4, column=1, sticky="w", pady=px(3))
+        motion = []
+        for r, (name, label) in enumerate((("animations", "Moving gradients and effects"),
+                                           ("startup_animation", "Play the startup animation")), start=5):
+            box = ttk.Checkbutton(g, text=label, variable=var(name))
+            box.grid(row=r, column=1, columnspan=2, sticky="w", pady=px(1))
+            motion.append(box)
+
+        def sync_motion(*_):  # only the modern look moves
+            for box in motion:
+                box.state(["!disabled"] if self.look_var.get() == LOOK_LABELS["modern"] else ["disabled"])
+
+        self.look_var.trace_add("write", sync_motion)
+        sync_motion()
+        # The interface's language: shown once there's a language besides English to choose (see i18n).
+        self.languages = [("auto", "Same as Windows")] + i18n.available()
+        self.language_var = None
+        if len(self.languages) > 2:
+            ttk.Label(g, text="Language").grid(row=7, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+            names = dict(self.languages)
+            self.language_var = tk.StringVar(value=names.get(s.language, names["auto"]))
+            lang_row = ttk.Frame(g)
+            lang_row.grid(row=7, column=1, columnspan=2, sticky="w", pady=px(3))
+            ttk.Combobox(lang_row, textvariable=self.language_var, values=[n for _, n in self.languages],
+                         state="readonly", width=26).pack(side="left")
+            ttk.Label(lang_row, text="Takes effect when Downstream starts again", style="Muted.TLabel").pack(
+                side="left", padx=(px(10), 0))
+        ttk.Separator(g).grid(row=8, column=0, columnspan=3, sticky="we", pady=px(10))
+        checks = [
+            ("notify_complete", "Show a notification when a download finishes"),
+            ("notify_failed", "Show a notification when a download fails"),
+            ("sound", "Play a sound with notifications"),
+            ("prevent_sleep", "Keep the computer awake while downloading"),
+            ("preserve_timestamp", "Give files the date the server reports"),
+            ("clipboard_monitor", "Offer to download links I copy"),
+        ]
+        r = 9
+        for name, label in checks:
+            ttk.Checkbutton(g, text=label, variable=var(name)).grid(row=r, column=0, columnspan=3, sticky="w", pady=px(1))
+            r += 1
+        unpack = ttk.Frame(g)
+        unpack.grid(row=r, column=0, columnspan=3, sticky="w", pady=px(1))
+        ttk.Checkbutton(unpack, text="Extract zip and tar archives when they finish", variable=var("auto_extract")).pack(
+            side="left")
+        ttk.Checkbutton(unpack, text="then delete the archive", variable=var("extract_delete")).pack(
+            side="left", padx=(px(14), 0))
+        r += 1
+        ttk.Label(g, text="Watched file types").grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        ttk.Entry(g, textvariable=var("clipboard_exts")).grid(row=r, column=1, columnspan=2, sticky="we", pady=px(3))
+        r += 1
+        ttk.Separator(g).grid(row=r, column=0, columnspan=3, sticky="we", pady=px(10))
+        r += 1
+        startup_label = ("Start Downstream when I sign in to Windows (it waits in the notification area)"
+                         if s.tray_icon else "Start Downstream when I sign in to Windows")
+        for name, label in (("confirm_exit", "Ask before quitting while downloads are running"),
+                            ("confirm_delete", "Ask before removing downloads"),
+                            ("launch_at_startup", startup_label)):
+            ttk.Checkbutton(g, text=label, variable=var(name)).grid(row=r, column=0, columnspan=3, sticky="w", pady=px(1))
+            r += 1
+        if winapi.IS_WINDOWS:
+            tray_var = var("tray_icon")
+            close_var = var("close_to_tray")
+            ttk.Checkbutton(g, text="Show Downstream in the notification area (system tray)", variable=tray_var).grid(
+                row=r, column=0, columnspan=3, sticky="w", pady=px(1))
+            r += 1
+            close_box = ttk.Checkbutton(g, text="Closing the window keeps Downstream running there",
+                                        variable=close_var)
+            close_box.grid(row=r, column=0, columnspan=3, sticky="w", padx=(px(24), 0), pady=px(1))
+            r += 1
+
+            def sync_close_box(*_):
+                close_box.state(["!disabled"] if tray_var.get() else ["disabled"])
+
+            tray_var.trace_add("write", sync_close_box)
+            sync_close_box()
+        # Shortcuts aren't settings: the boxes show whether the shortcut is really there.
+        self.shortcut_vars: dict[str, tk.BooleanVar] = {}
+        if winapi.IS_WINDOWS:
+            for place, label in (("desktop", "Put a shortcut on the desktop"),
+                                 ("start_menu", "Put a shortcut in the Start menu")):
+                sv = tk.BooleanVar(value=shortcuts.has_shortcut(place))
+                ttk.Checkbutton(g, text=label, variable=sv).grid(row=r, column=0, columnspan=3, sticky="w", pady=px(1))
+                self.shortcut_vars[place] = sv
+                r += 1
+
+        # ---- Connection
+        c = tabs["connection"]
+        rows = [
+            ("max_concurrent", "Downloads at the same time", 1, 50, ""),
+            ("connections", "Connections per download", 1, 32, "More connections are faster on most servers"),
+            ("min_segment_kb", "Smallest piece (KB)", 64, 1048576, "Pieces are split down to this size"),
+            ("max_retries", "Retries", 0, 100, "After a failure, with growing waits"),
+            ("retry_delay", "First retry after (s)", 1, 600, ""),
+            ("timeout", "Connection timeout (s)", 5, 600, ""),
+        ]
+        for r, (name, label, lo, hi, hint) in enumerate(rows):
+            ttk.Label(c, text=label).grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+            value = getattr(s, name)
+            ttk.Spinbox(c, from_=lo, to=hi, textvariable=var(name, str(int(value))), width=8).grid(
+                row=r, column=1, sticky="w", pady=px(3))
+            if hint:
+                ttk.Label(c, text=hint, style="Small.TLabel").grid(row=r, column=2, sticky="w", padx=(px(10), 0))
+        r = len(rows)
+        ttk.Label(c, text="Speed limit (total)").grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        self.limit_var = tk.StringVar(value=speed_label(s.global_speed_limit))
+        ttk.Combobox(c, textvariable=self.limit_var, values=SPEED_PRESETS, width=12).grid(row=r, column=1, sticky="w")
+        r += 1
+        ttk.Separator(c).grid(row=r, column=0, columnspan=3, sticky="we", pady=px(10))
+        r += 1
+        ttk.Label(c, text="Proxy").grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        self.proxy_mode_var = tk.StringVar(value={"system": "Use Windows settings", "none": "No proxy",
+                                                  "custom": "Custom"}[s.proxy_mode])
+        pm = ttk.Frame(c)
+        pm.grid(row=r, column=1, columnspan=2, sticky="we")
+        ttk.Combobox(pm, textvariable=self.proxy_mode_var, state="readonly", width=20,
+                     values=["Use Windows settings", "No proxy", "Custom"]).pack(side="left")
+        ttk.Entry(pm, textvariable=var("proxy"), width=28).pack(side="left", padx=(px(8), 0), fill="x", expand=True)
+        r += 1
+        ttk.Label(c, text="e.g. 127.0.0.1:8080, http://user:pass@proxy:3128 or socks5h://127.0.0.1:9050",
+                  style="Small.TLabel").grid(row=r, column=1, columnspan=2, sticky="w")
+        r += 1
+        ttk.Label(c, text="User agent").grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        ttk.Entry(c, textvariable=var("user_agent"), width=50).grid(row=r, column=1, columnspan=2, sticky="we")
+        r += 1
+        ttk.Checkbutton(c, text="Check TLS certificates (recommended)", variable=var("verify_tls")).grid(
+            row=r, column=0, columnspan=3, sticky="w", pady=(px(8), 0))
+        r += 1
+        ttk.Label(c, text="If you turn this off for a site with a broken certificate, it turns back on the next "
+                          "time Downstream starts.", style="Small.TLabel", wraplength=px(480), justify="left").grid(
+            row=r, column=0, columnspan=3, sticky="w", padx=(px(24), 0))
+        r += 1
+        ttk.Separator(c).grid(row=r, column=0, columnspan=3, sticky="we", pady=px(10))
+        r += 1
+        # The local API: how a second launch hands its links to the Downstream already open (and the
+        # browser extension, when it's part of the app).
+        ttk.Label(c, text="Local port").grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        ttk.Spinbox(c, from_=1024, to=65535, textvariable=var("server_port", str(s.server_port)), width=8).grid(
+            row=r, column=1, sticky="w", pady=px(3))
+        ttk.Label(c, text=app.server_status_text(), style="Small.TLabel").grid(row=r, column=2, sticky="w",
+                                                                              padx=(px(10), 0))
+
+        # ---- Limits: speed by time of day, and a data cap
+        lm = tabs["limits"]
+        lm.columnconfigure(0, weight=1)
+        ttk.Label(lm, text="Speed by time of day", style="Bold.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(lm, justify="left", style="Small.TLabel", wraplength=px(500),
+                  text="During these hours the total speed is limited to the speed given, instead of the usual "
+                       "limit (Settings > Connection). The first rule that covers the time is used.").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(px(2), px(8)))
+        self._rules = [dict(r) for r in s.speed_rules]
+        self.rules_list = ttk.Treeview(lm, columns=("days", "hours", "limit"), show="headings", height=5,
+                                       selectmode="browse")
+        for col, title, width in (("days", "Days", 170), ("hours", "Hours", 190), ("limit", "Speed", 110)):
+            self.rules_list.heading(col, text=title, anchor="w")
+            self.rules_list.column(col, width=px(width))
+        self.rules_list.grid(row=2, column=0, sticky="nsew")
+        side = ttk.Frame(lm)
+        side.grid(row=2, column=1, sticky="n", padx=(px(10), 0))
+        make_button(side, text="Add…", command=self._add_rule).pack(fill="x")
+        make_button(side, text="Remove", command=self._remove_rule).pack(fill="x", pady=(px(6), 0))
+        self._fill_rules()
+        ttk.Separator(lm).grid(row=3, column=0, columnspan=2, sticky="we", pady=px(14))
+        ttk.Label(lm, text="Data cap", style="Bold.TLabel").grid(row=4, column=0, columnspan=2, sticky="w")
+        cap = ttk.Frame(lm)
+        cap.grid(row=5, column=0, columnspan=2, sticky="w", pady=(px(6), 0))
+        ttk.Checkbutton(cap, text="Stop downloading after", variable=var("cap_enabled")).pack(side="left")
+        self.cap_var = tk.StringVar(value=human_size(s.cap_bytes))
+        ttk.Entry(cap, textvariable=self.cap_var, width=10).pack(side="left", padx=(px(8), px(8)))
+        self.cap_period_var = tk.StringVar(value=CAP_PERIODS[s.cap_period])
+        ttk.Combobox(cap, textvariable=self.cap_period_var, values=list(CAP_PERIODS.values()), state="readonly",
+                     width=10).pack(side="left")
+        used, cap_bytes, period, _ = app.manager.cap_status()
+        so_far = f"{human_size(used)} so far {'today' if period == 'day' else 'this month'}. "
+        ttk.Label(lm, justify="left", style="Small.TLabel", wraplength=px(500),
+                  text=so_far + "Once the cap is reached, the queue waits for the next day or month; a download you "
+                       "resume yourself still goes. Count it the way your provider does: this counts only what "
+                       "Downstream downloads.").grid(row=6, column=0, columnspan=2, sticky="w", pady=(px(6), 0))
+
+        # ---- Logins
+        lg = tabs["logins"]
+        lg.columnconfigure(0, weight=1)
+        lg.rowconfigure(1, weight=1)
+        ttk.Label(lg, justify="left", style="Small.TLabel", wraplength=px(500),
+                  text="A saved login is used for downloads from its site and the site's subdomains, unless the "
+                       "download has its own. Save one here, or tick “Remember this login” when adding a download. "
+                       "Passwords are encrypted for your Windows account.").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, px(10)))
+        self._logins = [dict(e) for e in s.site_logins]
+        self.logins_list = ttk.Treeview(lg, columns=("site", "user"), show="headings", height=7, selectmode="browse")
+        self.logins_list.heading("site", text="Site", anchor="w")
+        self.logins_list.heading("user", text="Username", anchor="w")
+        self.logins_list.column("site", width=px(250))
+        self.logins_list.column("user", width=px(190))
+        self.logins_list.grid(row=1, column=0, sticky="nsew")
+        side = ttk.Frame(lg)
+        side.grid(row=1, column=1, sticky="n", padx=(px(10), 0))
+        make_button(side, text="Add…", command=self._add_login).pack(fill="x")
+        make_button(side, text="Remove", command=self._remove_login).pack(fill="x", pady=(px(6), 0))
+        self._fill_logins()
+
+        # ---- Browser (work in progress, off for now: see integration/__init__.py)
+        if BROWSER_EXTENSION:
+            br = tabs["browser"]
+            ttk.Checkbutton(br, text="Accept downloads from the browser extension",
+                            variable=var("browser_integration")).grid(row=0, column=0, columnspan=3, sticky="w")
+            ttk.Checkbutton(br, text="Show the Add download window for links from the browser",
+                            variable=var("browser_show_dialog")).grid(row=1, column=0, columnspan=3, sticky="w", pady=px(2))
+            ttk.Separator(br).grid(row=4, column=0, columnspan=3, sticky="we", pady=px(12))
+            ttk.Label(br, text="Your browsers", style="Bold.TLabel").grid(row=5, column=0, columnspan=3, sticky="w")
+            ttk.Label(br, justify="left", style="Small.TLabel", wraplength=px(500),
+                      text="Each browser needs the Downstream extension once. After that, every download you start in "
+                           "it goes to Downstream, as long as Downstream is running.").grid(
+                row=6, column=0, columnspan=3, sticky="w", pady=(px(2), px(8)))
+            rows = ttk.Frame(br)
+            rows.grid(row=7, column=0, columnspan=3, sticky="we")
+            rows.columnconfigure(1, weight=1)
+            self._fill_browsers(rows)
+            ttk.Checkbutton(br, text="Start Downstream when I sign in to Windows, so it's always ready",
+                            variable=self.v["launch_at_startup"]).grid(row=8, column=0, columnspan=3, sticky="w",
+                                                                       pady=(px(10), 0))
+            ttk.Separator(br).grid(row=9, column=0, columnspan=3, sticky="we", pady=px(12))
+            ttk.Label(br, text="Extension folder").grid(row=10, column=0, sticky="w", padx=(0, px(12)))
+            ext = str(app.extension_folder())
+            self._ext_var = tk.StringVar(value=ext)  # kept on self: a freed StringVar empties its entry
+            ttk.Entry(br, textvariable=self._ext_var, state="readonly", width=40).grid(row=10, column=1, sticky="we")
+            make_button(br, text="Open folder", command=lambda: winapi.open_path(ext)).grid(row=10, column=2, padx=(px(8), 0))
+            ttk.Label(br, justify="left", style="Small.TLabel", wraplength=px(500),
+                      text="For another Chromium browser, load this folder from its extensions page with Developer "
+                           "mode on. The extension also adds “Download with Downstream” to link menus, and sends the "
+                           "page's cookies so downloads that need you to be signed in keep working.").grid(
+                row=11, column=0, columnspan=3, sticky="w", pady=(px(8), 0))
+
+        # ---- Scheduler
+        sc = tabs["scheduler"]
+        ttk.Checkbutton(sc, text="Start and stop the queue on a schedule", variable=var("sched_enabled")).grid(
+            row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(sc, text="Clock").grid(row=1, column=0, sticky="w", padx=(0, px(12)), pady=(px(10), px(3)))
+        self.clock_labels = clock_labels()
+        self.clock_var = tk.StringVar(value=self.clock_labels[s.clock])
+        ttk.Combobox(sc, textvariable=self.clock_var, values=list(self.clock_labels.values()), state="readonly",
+                     width=24).grid(row=1, column=1, columnspan=2, sticky="w", pady=(px(10), px(3)))
+        self._twelve = clock.twelve_hour(s.clock)
+        self.sched_vars: dict[str, tuple[tk.StringVar, tk.StringVar, ttk.Combobox]] = {}
+        self._sched_hints: dict[str, ttk.Label] = {}
+        for r, (kind, label, hint) in enumerate((("start", "Start the queue at", None),
+                                                 ("stop", "Stop the queue at", "Leave empty to never stop")), start=2):
+            ttk.Label(sc, text=label).grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+            box = ttk.Frame(sc)
+            box.grid(row=r, column=1, columnspan=2, sticky="w", pady=px(3))
+            text, ampm = clock.split(getattr(s, f"sched_{kind}"), self._twelve)
+            text_var, ampm_var = tk.StringVar(value=text), tk.StringVar(value=ampm or "AM")
+            ttk.Entry(box, textvariable=text_var, width=8).pack(side="left")
+            half = ttk.Combobox(box, textvariable=ampm_var, values=["AM", "PM"], state="readonly", width=4)
+            self.sched_vars[kind] = (text_var, ampm_var, half)
+            self._sched_hints[kind] = ttk.Label(box, text=hint or "", style="Small.TLabel")
+            self._sched_hints[kind].pack(side="left", padx=(px(10), 0))
+        self.clock_var.trace_add("write", lambda *_: self._change_clock())
+        self._show_clock()
+        ttk.Label(sc, text="On these days").grid(row=4, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        days = ttk.Frame(sc)
+        days.grid(row=4, column=1, columnspan=2, sticky="w")
+        self.day_vars = []
+        for i, name in enumerate(("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")):
+            dv = tk.BooleanVar(value=i in s.sched_days)
+            ttk.Checkbutton(days, text=name, variable=dv).pack(side="left", padx=(0, px(8)))
+            self.day_vars.append(dv)
+        # The computer's own clock and time zone, live: the schedule runs by it.
+        self.clock_note = ttk.Label(sc, style="Small.TLabel", wraplength=px(470), justify="left")
+        self.clock_note.grid(row=5, column=1, columnspan=2, sticky="w", pady=(px(6), 0))
+        self._tick_clock()
+        ttk.Separator(sc).grid(row=6, column=0, columnspan=3, sticky="we", pady=px(12))
+        ttk.Label(sc, text="When everything is done").grid(row=7, column=0, sticky="w", padx=(0, px(12)))
+        self.after_var = tk.StringVar(value=AFTER_LABELS[s.on_queue_complete])
+        ttk.Combobox(sc, textvariable=self.after_var, values=list(AFTER_LABELS.values()), state="readonly",
+                     width=28).grid(row=7, column=1, columnspan=2, sticky="w")
+        ttk.Label(sc, style="Small.TLabel", wraplength=px(460), justify="left",
+                  text="Sleep and shut down give you 60 seconds to cancel, then switch back to “Do nothing”.").grid(
+            row=8, column=1, columnspan=2, sticky="w", pady=(px(6), 0))
+
+        self._fill_updates(tabs["updates"], var("check_updates"))
+        self._fill_about(tabs["about"])
+
+        buttons = ttk.Frame(self.body)
+        buttons.pack(anchor="e", pady=(px(16), 0))
+        make_button(buttons, text="Cancel", command=self.cancel).pack(side="left")
+        make_button(buttons, text="Save", style="Accent.TButton", command=self._save).pack(side="left", padx=(px(8), 0))
+        nb.select(list(tabs).index(tab) if tab in tabs else 0)
+        if tab == "updates":  # (Help > Check for updates)
+            self.after(150, self._update_action)
+        self.show()
+
+    # ---- speed rules (kept here until Save)
+
+    def _fill_rules(self):
+        tree = self.rules_list
+        tree.delete(*tree.get_children())
+        twelve = clock.twelve_hour(self.app.manager.settings.clock)
+        for i, rule in enumerate(self._rules):
+            hours = f"{clock.show(rule['start'], twelve)} – {clock.show(rule['end'], twelve)}"
+            tree.insert("", "end", iid=str(i), values=(days_text(rule["days"]), hours, speed_label(rule["limit"])))
+
+    def _add_rule(self):
+        rule = SpeedRuleDialog(self, self.theme, clock.twelve_hour(self._clock_setting())).show()
+        if rule:
+            self._rules.append(rule)
+            self._fill_rules()
+
+    def _remove_rule(self):
+        chosen = {int(i) for i in self.rules_list.selection()}
+        if chosen:
+            self._rules = [r for i, r in enumerate(self._rules) if i not in chosen]
+            self._fill_rules()
+
+    # ---- saved logins (kept here until Save)
+
+    def _fill_logins(self):
+        tree = self.logins_list
+        tree.delete(*tree.get_children())
+        for entry in self._logins:
+            tree.insert("", "end", iid=entry["site"], values=(entry["site"], entry["user"]))
+
+    def _add_login(self):
+        result = LoginDialog(self, self.theme).show()
+        if result:
+            site, user, password = result
+            self._logins = [e for e in self._logins if e["site"] != site]
+            self._logins.append({"site": site, "user": user, "secret": protect_secret(password) if password else ""})
+            self._logins.sort(key=lambda e: e["site"])
+            self._fill_logins()
+            self.logins_list.selection_set(site)
+
+    def _remove_login(self):
+        chosen = set(self.logins_list.selection())
+        if chosen:
+            self._logins = [e for e in self._logins if e["site"] not in chosen]
+            self._fill_logins()
+
+    def _save(self):
+        s = self.app.manager.settings.copy()
+        v = self.v
+        s.site_logins = [dict(e) for e in self._logins]
+        s.speed_rules = [dict(r) for r in self._rules]
+        s.cap_period = next((k for k, label in CAP_PERIODS.items() if label == self.cap_period_var.get()), "month")
+        try:
+            s.cap_bytes = parse_size(self.cap_var.get())
+            if s.cap_bytes < 1024 ** 2:
+                raise ValueError
+        except ValueError:
+            show_message(self, self.theme, "Data cap", "Enter the cap as a size such as 50 GB or 800 MB.", "warning")
+            return
+        for name in ("category_subfolders", "notify_complete", "notify_failed", "sound", "prevent_sleep",
+                     "preserve_timestamp", "clipboard_monitor", "confirm_exit", "confirm_delete", "launch_at_startup",
+                     "verify_tls", "browser_integration", "browser_show_dialog", "sched_enabled", "tray_icon",
+                     "close_to_tray", "animations", "startup_animation", "cap_enabled", "auto_extract",
+                     "extract_delete", "check_updates"):
+            if name in v:
+                setattr(s, name, bool(v[name].get()))
+        s.download_dir = v["download_dir"].get().strip() or s.download_dir
+        s.clipboard_exts = v["clipboard_exts"].get().strip()
+        s.on_exists = "rename" if self.exists_var.get().startswith("Rename") else "overwrite"
+        s.theme = self.theme_var.get().lower()
+        s.look = next((k for k, label in LOOK_LABELS.items() if label == self.look_var.get()), s.look)
+        if self.language_var is not None:
+            s.language = next((code for code, name in self.languages if name == self.language_var.get()), s.language)
+        s.max_concurrent =int_value(v["max_concurrent"], 1, 50, s.max_concurrent)
+        s.connections = int_value(v["connections"], 1, 32, s.connections)
+        s.min_segment_kb = int_value(v["min_segment_kb"], 64, 1048576, s.min_segment_kb)
+        s.max_retries = int_value(v["max_retries"], 0, 100, s.max_retries)
+        s.retry_delay = float(int_value(v["retry_delay"], 1, 600, int(s.retry_delay)))
+        s.timeout = float(int_value(v["timeout"], 5, 600, int(s.timeout)))
+        s.server_port = int_value(v["server_port"], 1024, 65535, s.server_port)
+        s.proxy_mode = {"Use Windows settings": "system", "No proxy": "none", "Custom": "custom"}[self.proxy_mode_var.get()]
+        s.proxy = v["proxy"].get().strip()
+        s.user_agent = v["user_agent"].get().strip() or s.user_agent
+        try:
+            s.global_speed_limit = parse_speed(self.limit_var.get())
+        except ValueError:
+            show_message(self, self.theme, "Speed limit", "Enter a speed such as 500 KB/s or 2 MB/s.", "warning")
+            return
+        if s.proxy_mode == "custom" and not s.proxy:
+            show_message(self, self.theme, "Proxy", "Enter the proxy address, or choose another proxy option.", "warning")
+            return
+        s.clock = self._clock_setting()
+        for kind in ("start", "stop"):
+            value = self._sched_time(kind)
+            if value is None:
+                example = "2:00 AM or 11:30 PM" if self._twelve else "02:00 or 23:30"
+                show_message(self, self.theme, "Scheduler", f"The {kind} time must look like {example}.", "warning")
+                return
+            setattr(s, f"sched_{kind}", value)
+        s.sched_days = [i for i, dv in enumerate(self.day_vars) if dv.get()]
+        if s.sched_enabled and not s.sched_start and not s.sched_stop:
+            show_message(self, self.theme, "Scheduler", "Enter a start time or a stop time.", "warning")
+            return
+        s.on_queue_complete = next(k for k, label in AFTER_LABELS.items() if label == self.after_var.get())
+        try:
+            os.makedirs(s.download_dir, exist_ok=True)
+        except OSError as e:
+            show_message(self, self.theme, "Download folder", f"Cannot use that folder: {e.strerror or e}", "error")
+            return
+        s.validate()
+        wanted = {place: bool(sv.get()) for place, sv in self.shortcut_vars.items()}
+        self.destroy()
+        self.app.apply_settings(s)
+        self.app.apply_shortcuts(wanted)
+
+    # ---- the scheduler's clock
+
+    def _clock_setting(self) -> str:
+        return next((k for k, label in self.clock_labels.items() if label == self.clock_var.get()), "system")
+
+    def _sched_time(self, kind: str) -> str | None:
+        """The start or stop time as typed, as "HH:MM"; "" for none, None if it can't be read."""
+        text_var, ampm_var, _ = self.sched_vars[kind]
+        return clock.parse(text_var.get(), ampm_var.get() if self._twelve else "")
+
+    def _change_clock(self) -> None:
+        """Show the times typed so far on the clock just chosen (one that can't be read is left alone)."""
+        values = {kind: self._sched_time(kind) for kind in self.sched_vars}
+        self._twelve = clock.twelve_hour(self._clock_setting())
+        for kind, value in values.items():
+            if value:
+                text, ampm = clock.split(value, self._twelve)
+                text_var, ampm_var, _ = self.sched_vars[kind]
+                text_var.set(text)
+                if ampm:
+                    ampm_var.set(ampm)
+        self._show_clock()
+        self._tick_clock(again=False)
+
+    def _show_clock(self) -> None:
+        """AM/PM boxes on a 12-hour clock, and an example to match."""
+        px = self.app.theme.px
+        for kind, (_, _, half) in self.sched_vars.items():
+            if self._twelve:
+                half.pack(side="left", padx=(px(6), 0), before=self._sched_hints[kind])
+            else:
+                half.pack_forget()
+        self._sched_hints["start"].configure(text="e.g. 2:00 AM" if self._twelve else "e.g. 02:00")
+
+    def _tick_clock(self, again: bool = True) -> None:
+        if not self.winfo_exists():
+            return
+        self.clock_note.configure(
+            text=f"Your computer's clock says {clock.now_text(self._twelve)}, {clock.zone_text()}. The schedule "
+                 "runs by it, so it keeps up with summer time and any change of time zone straight away.")
+        if again:
+            self.after(1000, self._tick_clock)
+
+    # ---- about
+
+    def about_details(self) -> list[tuple[str, str]]:
+        """What's shown on the About page, and copied for a bug report."""
+        app = self.app
+        theme = app.theme
+        if getattr(sys, "frozen", False):
+            running = sys.executable
+        else:
+            running = f"Python source, {Path(__file__).resolve().parents[2]}"
+        windows = f"Windows {platform.release()}, build {platform.version()}" if winapi.IS_WINDOWS else platform.platform()
+        return [
+            ("Version", VERSION),
+            ("Look", f"{'Modern' if theme.modern else 'Legacy'}, {theme.name}"),
+            ("Running from", running),
+            ("Python", f"{platform.python_version()}, Tk {self.tk.call('info', 'patchlevel')}"),
+            ("System", windows),
+            ("Settings and downloads", str(data_dir())),
+            ("Log file", str(data_dir() / "downstream.log")),
+        ]
+
+    def _logo(self, parent) -> tk.Widget:
+        """The logo, drawn at a larger size: as on the startup card in the modern look, flat in the legacy one."""
+        theme, px = self.app.theme, self.app.theme.px
+        size = px(64)
+        if theme.modern:
+            from .modern import arrow_image, tile_image
+
+            tile = tile_image(self, size, px(17), theme.gradient, tray=True)
+            arrow = arrow_image(self, size)
+            logo = tk.Canvas(parent, width=size, height=size, highlightthickness=0, bd=0, bg=theme.c["bg"])
+            logo.create_image(0, 0, anchor="nw", image=tile)
+            logo.create_image(0.28 * size, 0.12 * size, anchor="nw", image=arrow)
+            self._about_images = (tile, arrow)
+        else:
+            from .images import app_icon
+
+            image = app_icon(self, size, theme.legacy["accent"], bg=theme.c["bg"])
+            logo = tk.Label(parent, image=image, bg=theme.c["bg"], bd=0)
+            self._about_images = (image,)
+        return logo
+
+    # ---- updates (from Downstream's GitHub releases: see updates.py)
+
+    def _fill_updates(self, frame: ttk.Frame, daily: tk.BooleanVar):
+        px = self.app.theme.px
+        self._update_release: updates.Release | None = None
+        self._update_state = "idle"  # idle | checking | found | downloading | installing
+        self._update_checked = False
+        self._update_results: queue.Queue = queue.Queue()
+        self._update_stop = threading.Event()
+        self._update_polling = False
+        ttk.Label(frame, text=f"You have {APP_NAME} {VERSION}.", style="Bold.TLabel").grid(
+            row=0, column=0, columnspan=3, sticky="w")
+        row = ttk.Frame(frame)
+        row.grid(row=1, column=0, columnspan=3, sticky="w", pady=(px(12), 0))
+        self.update_button = make_button(row, text="Check for updates", style="Accent.TButton",
+                                         command=self._update_action)
+        self.update_button.pack(side="left")
+        self.update_page = make_button(row, text="What's new", command=self._open_release_page)
+        self.update_status = ttk.Label(frame, style="Muted.TLabel", wraplength=px(470), justify="left")
+        self.update_status.grid(row=2, column=0, columnspan=3, sticky="w", pady=(px(10), 0))
+        self.update_notes = ttk.Label(frame, style="Small.TLabel", wraplength=px(470), justify="left")
+        self.update_notes.grid(row=3, column=0, columnspan=3, sticky="w", pady=(px(6), 0))
+        ttk.Separator(frame).grid(row=4, column=0, columnspan=3, sticky="we", pady=px(14))
+        ttk.Checkbutton(frame, text="Check for updates once a day", variable=daily).grid(
+            row=5, column=0, columnspan=3, sticky="w")
+        where = (f"Updates come from github.com/{updates.REPO}. Each one is checked against {APP_NAME}'s own "
+                 "signature before it's installed; then Downstream restarts, and downloads that were running "
+                 "carry on.")
+        if updates.running_exe() is None:
+            where += (" This copy runs from its source code, so it shows what's new but can't install it: "
+                      "get the update with git pull.")
+        ttk.Label(frame, text=where, style="Small.TLabel", wraplength=px(470), justify="left").grid(
+            row=6, column=0, columnspan=3, sticky="w", pady=(px(8), 0))
+
+    def _update_action(self):
+        state = self._update_state
+        if state == "idle":
+            self._check_for_update()
+        elif state == "found":
+            if not updates.can_install():
+                self._open_release_page()
+                return
+            if self.app.manager.any_running() and not ask_yes_no(
+                    self, self.theme, "Update and restart?",
+                    "Downloads that are running pause, and carry on once Downstream has restarted.",
+                    yes="Update and restart", no="Not now"):
+                return
+            self._download_update()
+        elif state == "downloading":
+            self._update_stop.set()
+
+    def _check_for_update(self):
+        self._set_update("checking", "Checking for updates…")
+        opts = updates.options(self.app.manager.transport_options())
+        results = self._update_results
+
+        def work():
+            try:
+                results.put(("checked", updates.latest(opts)))
+            except updates.UpdateError as e:
+                results.put(("error", str(e)))
+            except Exception as e:  # noqa: BLE001 - say what happened, whatever it was
+                results.put(("error", f"{e.__class__.__name__}: {e}"))
+
+        threading.Thread(target=work, daemon=True, name="ds-update-check").start()
+        self._poll_updates()
+
+    def _download_update(self):
+        release, exe = self._update_release, updates.running_exe()
+        opts = updates.options(self.app.manager.transport_options())
+        results, stop = self._update_results, self._update_stop
+        stop.clear()
+        self._set_update("downloading", "Downloading the update…")
+
+        def work():
+            try:
+                new = updates.download(release, exe.parent, opts, stop=stop,
+                                       progress=lambda got, size: results.put(("progress", (got, size))))
+                results.put(("downloaded", new))
+            except updates.UpdateError as e:
+                results.put(("error", str(e)))
+            except Exception as e:  # noqa: BLE001
+                results.put(("error", f"{e.__class__.__name__}: {e}"))
+
+        threading.Thread(target=work, daemon=True, name="ds-update-download").start()
+        self._poll_updates()
+
+    def _poll_updates(self):
+        if self._update_polling:
+            return
+        self._update_polling = True
+
+        def poll():
+            if not self.winfo_exists():
+                self._update_stop.set()  # Settings closed: stop a download that's under way
+                return
+            last_progress = None
+            try:
+                while True:
+                    kind, value = self._update_results.get_nowait()
+                    if kind == "progress":
+                        last_progress = value  # (only the latest is worth showing)
+                    else:
+                        self._update_result(kind, value)
+            except queue.Empty:
+                pass
+            if last_progress and self._update_state == "downloading":
+                got, size = last_progress
+                self.update_status.configure(
+                    text=f"Downloading the update… {got * 100 // max(size, 1)}% of {human_size(size)}")
+            if self._update_state in ("checking", "downloading") or not self._update_results.empty():
+                self.after(100, poll)
+            else:
+                self._update_polling = False
+
+        poll()
+
+    def _update_result(self, kind: str, value):
+        if kind == "checked":
+            release: updates.Release = value
+            self._update_release, self._update_checked = release, True
+            s = self.app.manager.settings
+            s.update_checked = time.time()
+            if release.is_newer and (not s.update_seen or updates.is_newer(release.version, s.update_seen)):
+                s.update_seen = release.version  # seen here: no need to announce it later
+            if release.is_newer:
+                when = release_date(release.published)
+                self._set_update("found", f"{APP_NAME} {release.version} is available"
+                                          + (f", released {when}." if when else "."))
+                self.update_notes.configure(text=updates.notes_preview(release.notes))
+            else:
+                newest = "" if not updates.is_newer(VERSION, release.version) else \
+                    f" (The newest release is {release.version}.)"
+                self._set_update("idle", f"You have the latest version.{newest}")
+        elif kind == "downloaded":
+            self._set_update("installing", "Installing the update…")
+            try:
+                updates.install(value)
+            except updates.UpdateError as e:
+                self._set_update("found", str(e), warning=True)
+                return
+            self.app.quit()  # the new version is starting, and takes over once this one has gone
+        elif kind == "error":
+            stopped = value == "Stopped."
+            state = "found" if self._update_state == "downloading" else "idle"
+            self._set_update(state, "The update was stopped." if stopped else value, warning=not stopped)
+
+    def _set_update(self, state: str, text: str, warning: bool = False):
+        self._update_state = state
+        self.update_status.configure(text=text, style="Warning.TLabel" if warning else "Muted.TLabel")
+        labels = {"idle": "Check again" if self._update_checked else "Check for updates",
+                  "checking": "Checking…", "downloading": "Stop", "installing": "Installing…",
+                  "found": "Update and restart" if updates.can_install() else "Open the download page"}
+        self.update_button.configure(text=labels[state])
+        self.update_button.state(["disabled"] if state in ("checking", "installing") else ["!disabled"])
+        if state == "found" and updates.can_install():
+            self.update_page.pack(side="left", padx=(self.app.theme.px(8), 0))
+        elif state != "downloading":
+            self.update_page.pack_forget()
+        if state != "found" and state != "downloading":
+            self.update_notes.configure(text="")
+
+    def _open_release_page(self):
+        release = self._update_release
+        url = release.page if release and release.page.startswith("https://github.com/") else updates.page_url()
+        webbrowser.open(url)
+
+    def _fill_about(self, frame: ttk.Frame):
+        px = self.app.theme.px
+        head = ttk.Frame(frame)
+        head.grid(row=0, column=0, columnspan=3, sticky="we")
+        self._logo(head).pack(side="left", anchor="n", padx=(0, px(16)))
+        words = ttk.Frame(head)
+        words.pack(side="left", fill="x", expand=True)
+        ttk.Label(words, text=APP_NAME, style="Title.TLabel").pack(anchor="w")
+        ttk.Label(words, text=f"Version {VERSION}", style="Bold.TLabel").pack(anchor="w", pady=(px(2), 0))
+        ttk.Label(words, style="Muted.TLabel", justify="left", wraplength=px(430),
+                  text="A download manager with parallel connections, pause and resume, a queue with a scheduler, "
+                       "speed limits, file hashes and browser integration. Built entirely on the Python standard "
+                       "library.").pack(anchor="w", pady=(px(6), 0))
+        ttk.Separator(frame).grid(row=1, column=0, columnspan=3, sticky="we", pady=px(14))
+        details = self.about_details()
+        folders = {"Settings and downloads": ("Open", winapi.open_path),
+                   "Log file": ("Show", winapi.reveal_in_folder)}
+        for r, (label, value) in enumerate(details, start=2):
+            ttk.Label(frame, text=label, style="Muted.TLabel").grid(row=r, column=0, sticky="nw",
+                                                                    padx=(0, px(16)), pady=px(2))
+            ttk.Label(frame, text=value, wraplength=px(360), justify="left").grid(row=r, column=1, sticky="w",
+                                                                                 pady=px(2))
+            if label in folders:
+                text, action = folders[label]
+                make_button(frame, text=text, style="Small.TButton",
+                           command=lambda a=action, v=value: a(v)).grid(row=r, column=2, sticky="e",
+                                                                        padx=(px(8), 0))
+        r = len(details) + 2
+        ttk.Separator(frame).grid(row=r, column=0, columnspan=3, sticky="we", pady=px(14))
+        row = ttk.Frame(frame)
+        row.grid(row=r + 1, column=0, columnspan=3, sticky="w")
+        self.about_copy = make_button(row, text="Copy these details", command=self._copy_about)
+        self.about_copy.pack(side="left")
+        make_button(row, text="Keyboard shortcuts", command=self._shortcuts).pack(side="left", padx=(px(8), 0))
+        ttk.Label(frame, text="Paste the details into a bug report, so it says which version you have.",
+                  style="Small.TLabel").grid(row=r + 2, column=0, columnspan=3, sticky="w", pady=(px(8), 0))
+
+    def _shortcuts(self):
+        self.app.show_shortcuts()  # its own modal window, which takes the grab...
+        if self.winfo_exists():
+            self.grab_set()  # ...so take it back: Settings is still open
+
+    def _copy_about(self):
+        text = "\n".join(f"{label}: {value}" for label, value in [(APP_NAME, VERSION)] + self.about_details()[1:])
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.app._last_clip = text  # not a link to offer to download
+        self.about_copy.configure(text="Copied")
+        self.after(1500, lambda: self.about_copy.winfo_exists() and self.about_copy.configure(
+            text="Copy these details"))
+
+    # ---- browsers
+
+    def _fill_browsers(self, frame: ttk.Frame):
+        px = self.app.theme.px
+        found = browsers.installed_browsers()
+        self._browser_labels: list[tuple[browsers.Browser, ttk.Label]] = []
+        row = 0
+        for b in found:
+            ttk.Label(frame, text=b.name).grid(row=row, column=0, sticky="w", padx=(0, px(16)), pady=px(3))
+            label = ttk.Label(frame)
+            label.grid(row=row, column=1, sticky="w")
+            if b.supported:
+                make_button(frame, text="Set up…", command=lambda b=b: self._setup_browser(b)).grid(
+                    row=row, column=2, sticky="e", padx=(px(12), 0), pady=px(1))
+            self._browser_labels.append((b, label))
+            row += 1
+        for exe, last in self.app.contacts.others(found):  # portable browsers that have the extension
+            ttk.Label(frame, text=Path(exe).stem.capitalize()).grid(row=row, column=0, sticky="w",
+                                                                   padx=(0, px(16)), pady=px(3))
+            ttk.Label(frame, text=f"Connected · last heard from {browsers.ago(time.time() - last)}",
+                      style="Success.TLabel").grid(row=row, column=1, sticky="w")
+            row += 1
+        if not row:
+            ttk.Label(frame, text="No browsers were found in Windows' list of installed browsers.",
+                      style="Muted.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
+        self._refresh_browsers()
+
+    def _refresh_browsers(self):
+        if not self.winfo_exists():
+            return
+        now = time.time()
+        for b, label in self._browser_labels:
+            if not b.supported:
+                text, style = "Not supported yet (Firefox needs its own, Mozilla-signed extension)", "Muted.TLabel"
+            else:
+                last = self.app.contacts.last_contact(b)
+                if last:
+                    text, style = f"Connected · last heard from {browsers.ago(now - last)}", "Success.TLabel"
+                else:
+                    text, style = "Not set up yet", "Muted.TLabel"
+            if label.cget("text") != text:
+                label.configure(text=text, style=style)
+        self.after(1000, self._refresh_browsers)
+
+    def _setup_browser(self, browser: "browsers.Browser"):
+        BrowserSetupDialog(self, self.app, browser).show()
+        if self.winfo_exists():
+            self.grab_set()  # the setup window took the grab; take it back
+
+
+class BrowserSetupDialog(Dialog):
+    """Step-by-step help for loading the extension into one browser, which turns green once it works."""
+
+    def __init__(self, master, app: "App", browser: "browsers.Browser"):
+        super().__init__(master, app.theme, f"Set up {browser.name}")
+        self.app = app
+        self.browser = browser
+        self.before = app.contacts.last_contact(browser)
+        px = app.theme.px
+        wrap = px(460)
+        b = self.body
+        b.columnconfigure(1, weight=1)
+        ttk.Label(b, text=f"Catch downloads in {browser.name}", style="Title.TLabel").grid(
+            row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(b, wraplength=wrap + px(30), justify="left", style="Muted.TLabel",
+                  text=f"Browsers only let you add extensions yourself, so this takes a minute in {browser.name}. "
+                       "You only do it once.").grid(row=1, column=0, columnspan=3, sticky="w", pady=(px(4), px(14)))
+
+        def step(row: int, number: str, text: str, gap: int = 12):
+            ttk.Label(b, text=number, style="Heading.TLabel").grid(row=row, column=0, sticky="nw", padx=(0, px(12)),
+                                                                  pady=(0, px(gap)))
+            ttk.Label(b, text=text, wraplength=wrap, justify="left").grid(row=row, column=1, columnspan=2, sticky="nw",
+                                                                         pady=(0, px(gap)))
+
+        def copy_row(row: int, text: str):
+            var = tk.StringVar(value=text)
+            self._vars.append(var)  # a StringVar that Python frees empties its entry
+            ttk.Entry(b, textvariable=var, state="readonly").grid(row=row, column=1, sticky="we", pady=(0, px(16)))
+            button = make_button(b, text="Copy")
+            button.configure(command=lambda: self._copy(text, button))
+            button.grid(row=row, column=2, padx=(px(8), 0), pady=(0, px(16)))
+
+        self._vars: list[tk.StringVar] = []
+        self.folder = str(app.extension_folder())
+        # Browsers ignore chrome:// pages passed on their command line, so the address is pasted by hand.
+        step(2, "1", f"In {browser.name}, open a new tab, paste this address and press Enter. It's already "
+                     "copied.", gap=6)
+        copy_row(3, browser.extensions_page)
+        step(4, "2", f"Turn on Developer mode. {browser.developer_mode_hint}", gap=16)
+        step(5, "3", "Click Load unpacked. Copy the folder below, click the address bar at the top of the folder "
+                     "window, press Ctrl+V and Enter, then click Select Folder.", gap=6)
+        copy_row(6, self.folder)
+        private = browser.private_windows
+        step(7, "4", f"Optional: to catch downloads in {private} windows too, click Details on the Downstream "
+                     f"card and turn on Allow in {private}.")
+        port = app.settings.server_port
+        if port != DEFAULT_EXTENSION_PORT:
+            step(8, "5", f"Downstream uses port {port}, not the usual {DEFAULT_EXTENSION_PORT}: click Details, "
+                         f"then Extension options, and enter {port}.")
+        self.status = ttk.Label(b, wraplength=wrap + px(30), justify="left")
+        self.status.grid(row=9, column=0, columnspan=3, sticky="w", pady=(px(6), 0))
+        row = ttk.Frame(b)
+        row.grid(row=10, column=0, columnspan=3, sticky="e", pady=(px(16), 0))
+        make_button(row, text="Close", style="Accent.TButton", command=self.cancel).pack(side="left")
+        self._copy(browser.extensions_page)
+        self._poll()
+
+    def _copy(self, text: str, button=None):
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        if button is not None and self.app.theme.modern:  # it says so for a moment (the modern look)
+            button.configure(text="Copied")
+            self.after(fx.HOLD, lambda: button.winfo_exists() and button.configure(text="Copy"))
+
+    def _poll(self):
+        if not self.winfo_exists():
+            return
+        name = self.browser.name
+        last = self.app.contacts.last_contact(self.browser)
+        if not self.app.server.running or not self.app.settings.browser_integration:
+            text = ("Downstream isn't accepting downloads from browsers right now, so the extension can't reach "
+                    "it. Turn on “Accept downloads from the browser extension” in Settings > Browser.")
+            style = "Warning.TLabel"
+        elif last and (self.before is None or last > self.before):
+            text, style = f"{name} is connected. Downloads you start in it now go to Downstream.", "Success.TLabel"
+        elif last:
+            text = f"{name} is already connected (last heard from {browsers.ago(time.time() - last)})."
+            style = "Success.TLabel"
+        else:
+            text, style = f"Waiting for {name}… This turns green as soon as the extension is loaded.", "Muted.TLabel"
+        if self.status.cget("text") != text:
+            self.status.configure(text=text, style=style)
+        self.after(500, self._poll)
+
+
+DEFAULT_EXTENSION_PORT = 7311  # the port in browser_extension/common.js
+
+
+CAP_PERIODS = {"day": "a day", "month": "a month"}
+_DAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def days_text(days: list[int]) -> str:
+    """[0, 1, 2, 3, 4] -> "Mon–Fri"; runs of three or more days are shown as a range."""
+    days = sorted(set(days))
+    if days == list(range(7)):
+        return "Every day"
+    if days == [5, 6]:
+        return "Weekends"
+    parts, i = [], 0
+    while i < len(days):
+        j = i
+        while j + 1 < len(days) and days[j + 1] == days[j] + 1:
+            j += 1
+        if j - i >= 2:
+            parts.append(f"{_DAY_NAMES[days[i]]}–{_DAY_NAMES[days[j]]}")
+        else:
+            parts += [_DAY_NAMES[d] for d in days[i:j + 1]]
+        i = j + 1
+    return ", ".join(parts) or "No days"
+
+
+class SpeedRuleDialog(Dialog):
+    """A speed limit for certain hours. show() returns the rule (as in Settings.speed_rules), or None."""
+
+    def __init__(self, master, theme, twelve: bool):
+        super().__init__(master, theme, "Speed by time of day")
+        px = theme.px
+        b = self.body
+        b.columnconfigure(1, weight=1)
+        ttk.Label(b, text="Limit the speed at certain times", style="Title.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, px(12)))
+        ttk.Label(b, text="Days").grid(row=1, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        days = ttk.Frame(b)
+        days.grid(row=1, column=1, sticky="w")
+        self.day_vars = [tk.BooleanVar(value=i < 5) for i in range(7)]
+        for name, dv in zip(_DAY_NAMES, self.day_vars):
+            ttk.Checkbutton(days, text=name, variable=dv).pack(side="left", padx=(0, px(8)))
+        ttk.Label(b, text="From").grid(row=2, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        hours = ttk.Frame(b)
+        hours.grid(row=2, column=1, sticky="w", pady=px(3))
+        self.start_var = tk.StringVar(value="9:00 AM" if twelve else "09:00")
+        self.end_var = tk.StringVar(value="5:00 PM" if twelve else "17:00")
+        first = ttk.Entry(hours, textvariable=self.start_var, width=10)
+        first.pack(side="left")
+        ttk.Label(hours, text="to").pack(side="left", padx=px(8))
+        ttk.Entry(hours, textvariable=self.end_var, width=10).pack(side="left")
+        ttk.Label(b, text="An end before the start runs through midnight.", style="Small.TLabel").grid(
+            row=3, column=1, sticky="w")
+        ttk.Label(b, text="Speed").grid(row=4, column=0, sticky="w", padx=(0, px(12)), pady=(px(8), px(3)))
+        self.limit_var = tk.StringVar(value="1 MB/s")
+        ttk.Combobox(b, textvariable=self.limit_var, values=SPEED_PRESETS, width=12).grid(
+            row=4, column=1, sticky="w", pady=(px(8), px(3)))
+        buttons = ttk.Frame(b)
+        buttons.grid(row=5, column=0, columnspan=2, sticky="e", pady=(px(16), 0))
+        make_button(buttons, text="Cancel", command=self.cancel).pack(side="left")
+        make_button(buttons, text="Add", style="Accent.TButton", command=self._ok).pack(side="left", padx=(px(8), 0))
+        self.bind("<Return>", lambda e: self._ok())
+        self._first = first
+
+    def show(self, focus=None, wait=None):
+        return super().show(focus=focus or self._first, wait=wait)
+
+    def _ok(self):
+        start, end = clock.parse(self.start_var.get()), clock.parse(self.end_var.get())
+        days = [i for i, dv in enumerate(self.day_vars) if dv.get()]
+        problem = None
+        if not start or not end:
+            problem = "Enter the times like 9:00 AM, 5 PM or 17:00."
+        elif not days:
+            problem = "Choose at least one day."
+        else:
+            try:
+                limit = parse_speed(self.limit_var.get())
+            except ValueError:
+                problem = "Enter a speed such as 500 KB/s or 2 MB/s, or Unlimited."
+        if problem:
+            show_message(self, self.theme, "Speed by time of day", problem, "warning")
+            return
+        self.result = {"days": days, "start": start, "end": end, "limit": limit}
+        self.destroy()
+
+
+class QueueDialog(Dialog):
+    """A queue's name, how many of its downloads run at once, and its schedule. show() returns the values
+    (as in Settings.queues, without the id), or None."""
+
+    def __init__(self, master, theme, twelve: bool, queue: dict | None = None, taken: set[str] = frozenset()):
+        super().__init__(master, theme, "Queue")
+        px = theme.px
+        self.taken = taken  # the other queues' names, in lower case
+        q = queue or {"name": "", "max": 0, "sched_enabled": False, "start": "", "stop": "", "days": list(range(7))}
+        self.twelve = twelve
+        b = self.body
+        b.columnconfigure(1, weight=1)
+        ttk.Label(b, text="Edit the queue" if queue else "A new queue", style="Title.TLabel").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, px(12)))
+        ttk.Label(b, text="Name").grid(row=1, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        self.name_var = tk.StringVar(value=q["name"])
+        first = ttk.Entry(b, textvariable=self.name_var, width=30)
+        first.grid(row=1, column=1, sticky="w", pady=px(3))
+        ttk.Label(b, text="At once").grid(row=2, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        at_once = ttk.Frame(b)
+        at_once.grid(row=2, column=1, sticky="w", pady=px(3))
+        self.max_var = tk.StringVar(value=str(q["max"]))
+        ttk.Spinbox(at_once, from_=0, to=50, textvariable=self.max_var, width=4).pack(side="left")
+        ttk.Label(at_once, text="downloads (0: as many as the overall limit allows)", style="Small.TLabel").pack(
+            side="left", padx=(px(8), 0))
+        self.sched_var = tk.BooleanVar(value=q["sched_enabled"])
+        ttk.Checkbutton(b, text="Start and stop it on a schedule", variable=self.sched_var).grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(px(12), px(3)))
+        hours = ttk.Frame(b)
+        hours.grid(row=4, column=1, sticky="w", pady=px(3))
+        ttk.Label(b, text="Start at").grid(row=4, column=0, sticky="w", padx=(0, px(12)))
+        self.start_var = tk.StringVar(value=clock.show(q["start"], twelve))
+        self.stop_var = tk.StringVar(value=clock.show(q["stop"], twelve))
+        ttk.Entry(hours, textvariable=self.start_var, width=10).pack(side="left")
+        ttk.Label(hours, text="stop at").pack(side="left", padx=px(8))
+        ttk.Entry(hours, textvariable=self.stop_var, width=10).pack(side="left")
+        ttk.Label(hours, text="(leave empty to never stop)", style="Small.TLabel").pack(side="left", padx=(px(8), 0))
+        ttk.Label(b, text="On").grid(row=5, column=0, sticky="w", padx=(0, px(12)))
+        days = ttk.Frame(b)
+        days.grid(row=5, column=1, sticky="w", pady=px(3))
+        self.day_vars = [tk.BooleanVar(value=i in q["days"]) for i in range(7)]
+        for name, dv in zip(_DAY_NAMES, self.day_vars):
+            ttk.Checkbutton(days, text=name, variable=dv).pack(side="left", padx=(0, px(8)))
+        buttons = ttk.Frame(b)
+        buttons.grid(row=6, column=0, columnspan=2, sticky="e", pady=(px(16), 0))
+        make_button(buttons, text="Cancel", command=self.cancel).pack(side="left")
+        make_button(buttons, text="Save" if queue else "Add", style="Accent.TButton", command=self._ok).pack(
+            side="left", padx=(px(8), 0))
+        self.bind("<Return>", lambda e: self._ok())
+        self._first = first
+
+    def show(self, focus=None, wait=None):
+        return super().show(focus=focus or self._first, wait=wait)
+
+    def _ok(self):
+        name = self.name_var.get().strip()
+        start, stop = clock.parse(self.start_var.get()), clock.parse(self.stop_var.get())
+        days = [i for i, dv in enumerate(self.day_vars) if dv.get()]
+        problem = None
+        if not name:
+            problem = "Give the queue a name."
+        elif name.lower() == "main queue" or name.lower() in self.taken:
+            problem = "There's already a queue with that name: choose another."
+        elif start is None or stop is None:
+            problem = "Enter the times like 11:00 PM, 6 AM or 23:00."
+        elif self.sched_var.get() and not (start or stop):
+            problem = "Enter a start time or a stop time."
+        elif self.sched_var.get() and not days:
+            problem = "Choose at least one day."
+        if problem:
+            show_message(self, self.theme, "Queue", problem, "warning")
+            return
+        self.result = {"name": name[:60], "max": int_value(self.max_var, 0, 50, 0), "sched_enabled": self.sched_var.get(),
+                       "start": start, "stop": stop, "days": days or list(range(7))}
+        self.destroy()
+
+
+class QueuesDialog(Dialog):
+    """Tools > Queues: the main queue and any others. Each has its own downloads, its own number running at
+    once (within the overall limit) and its own schedule, and starts and stops on its own."""
+
+    def __init__(self, app: "App"):
+        super().__init__(app.root, app.theme, "Queues", modal=False)
+        self.app = app
+        px = app.theme.px
+        b = self.body
+        b.columnconfigure(0, weight=1)
+        b.rowconfigure(2, weight=1)
+        ttk.Label(b, text="Queues", style="Title.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(b, text="Each queue runs its own downloads, a set number at once, on its own schedule. Put a "
+                          "download in a queue when adding it, or later with Move to queue.", style="Muted.TLabel",
+                  wraplength=px(560), justify="left").grid(row=1, column=0, columnspan=2, sticky="w",
+                                                           pady=(px(2), px(12)))
+        self.list = ttk.Treeview(b, columns=("name", "at_once", "schedule", "state"), show="headings", height=7,
+                                 selectmode="browse")
+        for col, title, width in (("name", "Queue", 170), ("at_once", "At once", 150), ("schedule", "Schedule", 200),
+                                  ("state", "Now", 80)):
+            self.list.heading(col, text=title, anchor="w")
+            self.list.column(col, width=px(width))
+        self.list.grid(row=2, column=0, sticky="nsew")
+        self.list.bind("<<TreeviewSelect>>", lambda e: self._sync())
+        self.list.bind("<Double-1>", lambda e: self._edit())
+        side = ttk.Frame(b)
+        side.grid(row=2, column=1, sticky="n", padx=(px(10), 0))
+        make_button(side, text="Add…", command=self._add).pack(fill="x")
+        self.edit_button = make_button(side, text="Edit…", command=self._edit)
+        self.edit_button.pack(fill="x", pady=(px(6), 0))
+        self.toggle_button = make_button(side, text="Stop", command=self._toggle)
+        self.toggle_button.pack(fill="x", pady=(px(6), 0))
+        self.remove_button = make_button(side, text="Remove", command=self._remove)
+        self.remove_button.pack(fill="x", pady=(px(6), 0))
+        self.remove_button.why = "The main queue stays: other queues can be removed."
+        buttons = ttk.Frame(b)
+        buttons.grid(row=3, column=0, columnspan=2, sticky="e", pady=(px(16), 0))
+        make_button(buttons, text="Close", style="Accent.TButton", command=self.cancel).pack(side="left")
+        self._fill()
+        self.show()
+
+    def _schedule_text(self, enabled: bool, start: str, stop: str, days: list[int]) -> str:
+        if not enabled:
+            return "—"
+        twelve = clock.twelve_hour(self.app.settings.clock)
+        hours = " – ".join(clock.show(t, twelve) for t in (start, stop) if t) if start and stop else \
+            (f"starts {clock.show(start, twelve)}" if start else f"stops {clock.show(stop, twelve)}")
+        return f"{days_text(days)}, {hours}"
+
+    def _fill(self, select: str | None = None):
+        s, manager = self.app.settings, self.app.manager
+        chosen = select if select is not None else (self.list.selection() or ("main",))[0]
+        self.list.delete(*self.list.get_children())
+        rows = [("main", "Main queue", f"{s.max_concurrent} (the overall limit)",
+                 self._schedule_text(s.sched_enabled, s.sched_start, s.sched_stop, s.sched_days), "")]
+        rows += [(q["id"], q["name"], str(q["max"]) if q["max"] else "Up to the overall limit",
+                  self._schedule_text(q["sched_enabled"], q["start"], q["stop"], q["days"]), q["id"]) for q in s.queues]
+        for iid, name, at_once, schedule, qid in rows:
+            state = "Running" if manager.queue_is_running(qid) else "Stopped"
+            self.list.insert("", "end", iid=iid, values=(name, at_once, schedule, state))
+        if self.list.exists(chosen):
+            self.list.selection_set(chosen)
+        self._sync()
+
+    def _chosen(self) -> str | None:
+        """The chosen queue's id ("" for the main one), or None."""
+        sel = self.list.selection()
+        return None if not sel else ("" if sel[0] == "main" else sel[0])
+
+    def _sync(self):
+        qid = self._chosen()
+        running = qid is not None and self.app.manager.queue_is_running(qid)
+        self.toggle_button.configure(text="Stop" if running else "Start")
+        self.remove_button.state(["!disabled"] if qid else ["disabled"])
+
+    def _taken(self, but: str = "") -> set[str]:
+        return {q["name"].lower() for q in self.app.settings.queues if q["id"] != but}
+
+    def _add(self):
+        values = QueueDialog(self, self.theme, clock.twelve_hour(self.app.settings.clock), taken=self._taken()).show()
+        if values:
+            qid = self.app.manager.add_queue(values["name"], values["max"])
+            self.app.manager.queue_settings(qid).update(values)
+            self.app.queues_changed()
+            self._fill(select=qid)
+
+    def _edit(self):
+        qid = self._chosen()
+        if qid is None:
+            return
+        if not qid:  # the main queue: its settings are in Settings (the overall limit and the scheduler)
+            self.app.settings_dialog("scheduler")
+            return
+        q = self.app.manager.queue_settings(qid)
+        values = QueueDialog(self, self.theme, clock.twelve_hour(self.app.settings.clock), q,
+                             taken=self._taken(qid)).show()
+        if values:
+            renamed = values["name"] != q["name"]
+            q.update(values)
+            self.app.queues_changed(rebuild=renamed)
+            self._fill()
+
+    def _toggle(self):
+        qid = self._chosen()
+        if qid is not None:
+            self.app.toggle_queue(qid)
+            self._fill()
+
+    def _remove(self):
+        qid = self._chosen()
+        if not qid:
+            return
+        name = self.app.manager.queue_name(qid)
+        if not ask_yes_no(self, self.theme, "Remove the queue?",
+                          f"Remove “{name}”? Its downloads move to the main queue.", yes="Remove"):
+            return
+        self.app.manager.remove_queue(qid)
+        self.app.queues_changed()
+        self._fill(select="main")
+
+
+AFTER_LABELS = {
+    "none": "Do nothing",
+    "exit": "Quit Downstream",
+    "sleep": "Put the computer to sleep",
+    "shutdown": "Shut down the computer",
+}
+
+LOOK_LABELS = {
+    "modern": "Modern",
+    "legacy": "Legacy (the original look)",
+}
+
+
+def clock_labels() -> dict[str, str]:
+    return {
+        "system": f"Like Windows ({'12' if clock.twelve_hour('system') else '24'}-hour)",
+        "12": "12-hour (2:30 PM)",
+        "24": "24-hour (14:30)",
+    }
+
+
+# =========================================================================== Properties
+
+
+class PropertiesDialog(Dialog):
+    def __init__(self, app: "App", task):
+        super().__init__(app.root, app.theme, "Download properties")
+        self.app, self.task = app, task
+        theme, px = app.theme, app.theme.px
+        running = task.is_running
+        self.name_var = tk.StringVar(value=task.filename)
+        self.url_var = tk.StringVar(value=task.url)
+        self.referer_var = tk.StringVar(value=task.referer)
+        self.cookies_var = tk.StringVar(value=task.cookies)
+        self.user_var = tk.StringVar(value=task.auth_user)
+        self.pass_var = tk.StringVar(value=unprotect_secret(task.auth_secret))
+        self.conn_var = tk.StringVar(value=str(task.connections or app.manager.settings.connections))
+        self.limit_var = tk.StringVar(value=speed_label(task.speed_limit))
+        self.sum_type_var = tk.StringVar(value=_KIND_TO_CHECKSUM.get(task.checksum_type, "None"))
+        self.sum_var = tk.StringVar(value=task.checksum_value)
+        self._results: queue.Queue = queue.Queue()
+
+        ttk.Label(self.body, text=task.filename, style="Title.TLabel", wraplength=px(520)).pack(anchor="w")
+        ttk.Label(self.body, text=app.status_text(task), style="Muted.TLabel").pack(anchor="w", pady=(px(2), px(12)))
+        nb = make_notebook(self.body)
+        nb.pack(fill="both", expand=True)
+
+        # ---- General
+        g = ttk.Frame(nb, padding=px(16))
+        g.columnconfigure(1, weight=1)
+        nb.add(g, text="General")
+        state = "disabled" if running else "normal"
+        rows = [
+            ("File name", ttk.Entry(g, textvariable=self.name_var, width=58, state=state)),
+            ("Address", ttk.Entry(g, textvariable=self.url_var, state=state)),
+            ("Referer", ttk.Entry(g, textvariable=self.referer_var, state=state)),
+        ]
+        for r, (label, widget) in enumerate(rows):
+            ttk.Label(g, text=label).grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+            widget.grid(row=r, column=1, sticky="we", pady=px(3))
+        hint = ("Pause the download to change these." if running else
+                "If a link expires, paste a fresh one here; progress is kept when it is the same file.")
+        ttk.Label(g, text=hint, style="Small.TLabel").grid(row=3, column=1, sticky="w", pady=(0, px(8)))
+        facts = [
+            ("Folder", task.folder),
+            ("Size", human_size(task.size) if task.size is not None else "Unknown"),
+            ("Downloaded", human_size(task.downloaded)),
+            ("Category", task.category),
+            ("Resume", {True: "Supported", False: "Not supported by the server", None: "Not checked yet"}[task.resumable]),
+            ("Type", task.content_type or "—"),
+            ("Server address", task.final_url if task.final_url and task.final_url != task.url else "—"),
+            ("Added", format_timestamp(task.created)),
+            ("Finished", format_timestamp(task.completed_at) or "—"),
+            ("Time downloading", human_duration(task.active_seconds) or "—"),
+        ]
+        if task.active_seconds > 1 and task.downloaded:
+            facts.append(("Average speed", human_speed(task.downloaded / task.active_seconds)))
+        for i, (label, value) in enumerate(facts, start=4):
+            ttk.Label(g, text=label, style="Muted.TLabel").grid(row=i, column=0, sticky="nw", padx=(0, px(12)), pady=px(1))
+            e = ttk.Label(g, text=value, wraplength=px(440), justify="left")
+            e.grid(row=i, column=1, sticky="w", pady=px(1))
+        r = 4 + len(facts)
+        ttk.Label(g, text="When done").grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=(px(10), px(3)))
+        self.when_done = _WhenDoneRow(g, theme, task.when_done, task.when_done_target)
+        self.when_done.frame.grid(row=r, column=1, sticky="we", pady=(px(10), px(3)))
+        self.queue_choice = _QueueChoice(app, g, r + 1, app.manager.queue_of(task))
+        self.sequential_var = tk.BooleanVar(value=task.sequential)
+        ttk.Checkbutton(g, text="Download it in order, so it can be previewed while it downloads",
+                        variable=self.sequential_var).grid(row=r + 2, column=1, sticky="w", pady=px(3))
+
+        # ---- Connection
+        c = ttk.Frame(nb, padding=px(16))
+        c.columnconfigure(1, weight=1)
+        nb.add(c, text="Connection")
+        ttk.Label(c, text="Connections").grid(row=0, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        ttk.Spinbox(c, from_=1, to=32, textvariable=self.conn_var, width=5).grid(row=0, column=1, sticky="w")
+        ttk.Label(c, text="Speed limit").grid(row=1, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        ttk.Combobox(c, textvariable=self.limit_var, values=SPEED_PRESETS, width=12).grid(row=1, column=1, sticky="w")
+        ttk.Label(c, text="Speed limit and connections apply right away, even while downloading.",
+                  style="Small.TLabel").grid(row=2, column=1, sticky="w", pady=(0, px(8)))
+        ttk.Label(c, text="Cookies").grid(row=3, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        ttk.Entry(c, textvariable=self.cookies_var, state=state).grid(row=3, column=1, sticky="we")
+        ttk.Label(c, text="Username").grid(row=4, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        ttk.Entry(c, textvariable=self.user_var, state=state).grid(row=4, column=1, sticky="we")
+        ttk.Label(c, text="Password").grid(row=5, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        ttk.Entry(c, textvariable=self.pass_var, show="•", state=state).grid(row=5, column=1, sticky="we")
+        ttk.Label(c, text="Headers").grid(row=6, column=0, sticky="nw", padx=(0, px(12)), pady=px(3))
+        self.headers_text = _ScrolledText(c, theme, height=4, width=50, mono=True)
+        self.headers_text.set(format_header_lines(task.headers))
+        self.headers_text.grid(row=6, column=1, sticky="we", pady=px(3))
+        ttk.Label(c, text="Mirrors").grid(row=7, column=0, sticky="nw", padx=(0, px(12)), pady=px(3))
+        self.mirrors_text = _ScrolledText(c, theme, height=3, width=50, mono=True)
+        self.mirrors_text.set("\n".join(task.mirrors))
+        self.mirrors_text.grid(row=7, column=1, sticky="we", pady=px(3))
+        ttk.Label(c, text="Other addresses for the same file, one per line: its connections are shared between them. "
+                          "Logins and cookies still go only to the main address's site.", style="Small.TLabel",
+                  wraplength=px(440), justify="left").grid(row=8, column=1, sticky="w")
+        if running:
+            self.headers_text.text.configure(state="disabled")
+            self.mirrors_text.text.configure(state="disabled")
+
+        # ---- Checksum
+        k = ttk.Frame(nb, padding=px(16))
+        k.columnconfigure(1, weight=1)
+        nb.add(k, text="Checksum")
+        ttk.Label(k, text="Type").grid(row=0, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        ttk.Combobox(k, textvariable=self.sum_type_var, values=CHECKSUM_LABELS, state="readonly", width=10).grid(
+            row=0, column=1, sticky="w")
+        ttk.Label(k, text="Expected").grid(row=1, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        ttk.Entry(k, textvariable=self.sum_var, font=theme.fonts["mono"], width=60).grid(row=1, column=1, sticky="we")
+        ttk.Label(k, text="Actual").grid(row=2, column=0, sticky="nw", padx=(0, px(12)), pady=px(3))
+        self.actual_label = ttk.Label(k, text=task.checksum_actual or "—", font=theme.fonts["mono"],
+                                      wraplength=px(440))
+        self.actual_label.grid(row=2, column=1, sticky="w", pady=px(3))
+        self.verify_label = ttk.Label(k, text="")
+        self.verify_label.grid(row=3, column=1, sticky="w", pady=px(3))
+        verify = make_button(k, text="Calculate now", command=self._verify_now)
+        verify.grid(row=4, column=1, sticky="w", pady=(px(8), 0))
+        verify.why = "The file's checksum can be worked out once the download is complete."
+        if task.status != Status.COMPLETED and not (task.file_complete and os.path.exists(task.path)):
+            verify.state(["disabled"])
+            ttk.Label(k, text="Available once the download is complete.", style="Small.TLabel").grid(
+                row=5, column=1, sticky="w")
+        if task.checksum_ok is True:
+            self.verify_label.configure(text="Matches the expected value", style="Success.TLabel")
+        elif task.checksum_ok is False:
+            self.verify_label.configure(text="Does not match the expected value", style="Danger.TLabel")
+
+        # ---- Log
+        lg = ttk.Frame(nb, padding=px(12))
+        nb.add(lg, text="Log")
+        log = _ScrolledText(lg, theme, height=14, width=80, mono=True, readonly=True)
+        log.pack(fill="both", expand=True)
+        log.set("\n".join(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))}  {msg}"
+                          for ts, msg in list(task.log_lines)))
+        log.text.see("end")
+
+        buttons = ttk.Frame(self.body)
+        buttons.pack(anchor="e", pady=(px(16), 0))
+        make_button(buttons, text="Cancel", command=self.cancel).pack(side="left")
+        make_button(buttons, text="Save", style="Accent.TButton", command=self._save).pack(side="left", padx=(px(8), 0))
+        self.show()
+
+    def _verify_now(self):
+        kind = _CHECKSUM_TO_KIND.get(self.sum_type_var.get()) or "sha256"
+        path = self.task.path
+        self.verify_label.configure(text=f"Calculating {kind.upper()}…", style="Muted.TLabel")
+
+        def work():
+            try:
+                self._results.put(("ok", kind, compute_checksum(path, kind)))
+            except OSError as e:
+                self._results.put(("error", kind, str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+        self._poll_verify()
+
+    def _poll_verify(self):
+        if not self.winfo_exists():
+            return
+        try:
+            status, kind, value = self._results.get_nowait()
+        except queue.Empty:
+            self.after(150, self._poll_verify)
+            return
+        if status == "error":
+            self.verify_label.configure(text=value, style="Danger.TLabel")
+            return
+        self.actual_label.configure(text=value)
+        self.task.checksum_actual = value
+        expected = self.sum_var.get().strip().lower()
+        if self.sum_type_var.get() == "None":
+            self.sum_type_var.set(_KIND_TO_CHECKSUM[kind])
+        if expected:
+            ok = expected == value
+            self.verify_label.configure(text="Matches the expected value" if ok else "Does not match the expected value",
+                                        style="Success.TLabel" if ok else "Danger.TLabel")
+        else:
+            self.verify_label.configure(text=f"{kind.upper()} calculated", style="Muted.TLabel")
+
+    def _save(self):
+        t = self.task
+        manager = self.app.manager
+        try:
+            limit = parse_speed(self.limit_var.get())
+        except ValueError:
+            show_message(self, self.theme, "Speed limit", "Enter a speed such as 500 KB/s or 2 MB/s.", "warning")
+            return
+        kind = _CHECKSUM_TO_KIND.get(self.sum_type_var.get(), "")
+        problem = validate_checksum(kind, self.sum_var.get())
+        if problem:
+            show_message(self, self.theme, "Checksum", problem, "warning")
+            return
+        problem = self.when_done.problem()
+        if problem:
+            show_message(self, self.theme, "When done", problem, "warning")
+            return
+        conns = int_value(self.conn_var, 1, 32, manager.settings.connections)
+        t.connections = 0 if conns == manager.settings.connections else conns
+        t.set_speed_limit(limit)
+        t.when_done, t.when_done_target = self.when_done.values()
+        if self.queue_choice.shown:
+            manager.move_to_queue([t], self.queue_choice.value())
+        manager.set_sequential([t], self.sequential_var.get())
+        t.checksum_type = kind
+        t.checksum_value = self.sum_var.get().strip().lower() if kind else ""
+        if not t.is_running:
+            url = self.url_var.get().strip()
+            if url != t.url:
+                if not downloadable(url):
+                    show_message(self, self.theme, "Check the address", "Enter a link that starts with http://, https:// or ftp://.",
+                                 "warning")
+                    return
+                t.url = url
+                t.final_url = ""
+                t.log("Address changed")
+                if t.status == Status.FAILED:
+                    t.error = ""
+            t.referer = self.referer_var.get().strip()
+            new_cookies = self.cookies_var.get().strip()
+            if new_cookies != t.cookies:
+                t.cookies = new_cookies
+                t.browser_cookies = []  # edited by hand: these now apply to the download's own site only
+            t.auth_user = self.user_var.get().strip()
+            t.auth_secret = protect_secret(self.pass_var.get()) if self.pass_var.get() else ""
+            t.headers = parse_header_lines(self.headers_text.get())
+            mirrors = [line.strip() for line in self.mirrors_text.get().splitlines() if line.strip()]
+            bad = [m for m in mirrors if not downloadable(m)]
+            if bad:
+                show_message(self, self.theme, "Mirrors", f"“{bad[0][:80]}” isn't an http, https or ftp address.",
+                             "warning")
+                return
+            t.mirrors = [m for m in dict.fromkeys(mirrors) if m != t.url]
+            new_name = sanitize_filename(self.name_var.get().strip()) if self.name_var.get().strip() else t.filename
+            if new_name != t.filename and not self._rename(new_name):
+                return
+        manager.mark_dirty()
+        self.destroy()
+
+    def _rename(self, new_name: str) -> bool:
+        t = self.task
+        new_path = os.path.join(t.folder, new_name)
+        if os.path.exists(new_path) or os.path.exists(new_path + ".dspart"):
+            show_message(self, self.theme, "Rename", f"“{new_name}” already exists in that folder.", "warning")
+            return False
+        try:
+            if os.path.exists(t.path) and (t.status == Status.COMPLETED or t.file_complete):
+                os.rename(t.path, new_path)
+            elif os.path.exists(t.part_path):
+                os.rename(t.part_path, new_path + ".dspart")
+        except OSError as e:
+            show_message(self, self.theme, "Rename", f"Could not rename the file: {e.strerror or e}", "error")
+            return False
+        t.log(f"Renamed to {new_name}")
+        t.filename = new_name
+        t.name_locked = True
+        t.category = category_for(new_name)
+        return True
+
+
+# =========================================================================== File hashes
+
+
+def _path_key(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path)) if path else ""
+
+
+class HashDialog(Dialog):
+    """A file's MD5 and SHA-256, worked out in one read, and a box for the hash its download page lists."""
+
+    SHOWN = ("md5", "sha256")
+    _windows: dict[str, "HashDialog"] = {}
+
+    @classmethod
+    def open(cls, app: "App", path: str, task=None) -> "HashDialog":
+        """Bring back the window already checking this file, or open one."""
+        win = cls._windows.get(_path_key(path))
+        if win is not None and win.winfo_exists():
+            win.deiconify()
+            win.lift()
+            win.focus_force()
+            return win
+        return cls(app, path, task)
+
+    def __init__(self, app: "App", path: str, task=None):
+        super().__init__(app.root, app.theme, "Check hashes", modal=False)
+        self.app = app
+        theme, px = app.theme, app.theme.px
+        self.path = ""
+        self.task = None
+        self.size = 0
+        self.kinds = list(self.SHOWN)
+        self.results: dict[str, str] = {}
+        self.rows: dict[str, dict] = {}
+        self._job: tuple[threading.Event, queue.Queue] | None = None
+        self._job_started = 0.0
+        self._read_any = False
+        self.expect_var = tk.StringVar()
+        b = self.body
+        b.columnconfigure(0, weight=1)
+
+        self.title_label = ttk.Label(b, text="", style="Title.TLabel", wraplength=px(600))
+        self.title_label.grid(row=0, column=0, columnspan=2, sticky="w")
+        self.where_label = ttk.Label(b, text="", style="Muted.TLabel", wraplength=px(600), justify="left")
+        self.where_label.grid(row=1, column=0, columnspan=2, sticky="w", pady=(px(2), px(12)))
+        self.progress = ttk.Progressbar(b, maximum=1000)
+        self.progress.grid(row=2, column=0, columnspan=2, sticky="we", pady=(0, px(4)))
+        self.progress_label = ttk.Label(b, text="", style="Small.TLabel")
+        self.progress_label.grid(row=3, column=0, columnspan=2, sticky="w", pady=(0, px(8)))
+        self.hash_rows = ttk.Frame(b)
+        self.hash_rows.grid(row=4, column=0, columnspan=2, sticky="we")
+        self.hash_rows.columnconfigure(1, weight=1)
+
+        ttk.Label(b, text="Compare with the hash from the download page", style="Bold.TLabel").grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(px(18), px(6)))
+        self.expect_entry = ttk.Entry(b, textvariable=self.expect_var, font=theme.fonts["mono"])
+        self.expect_entry.grid(row=6, column=0, sticky="we")
+        make_button(b, text="Paste", command=self._paste).grid(row=6, column=1, sticky="e", padx=(px(8), 0))
+        result = ttk.Frame(b)
+        result.grid(row=7, column=0, columnspan=2, sticky="we", pady=(px(8), 0))
+        self.result_icon = tk.Label(result, text="", font=theme.fonts["icon_small"], bg=theme.c["bg"], width=2,
+                                    anchor="w")
+        self.result_icon.pack(side="left", anchor="n")
+        self.result_text = ttk.Label(result, text="", wraplength=px(560), justify="left")
+        self.result_text.pack(side="left", fill="x")
+        self.hint = ttk.Label(b, text="", style="Small.TLabel", wraplength=px(600), justify="left")
+        self.hint.grid(row=8, column=0, columnspan=2, sticky="w", pady=(px(6), 0))
+
+        buttons = ttk.Frame(b)
+        buttons.grid(row=9, column=0, columnspan=2, sticky="we", pady=(px(18), 0))
+        make_button(buttons, text="Check another file…", command=self._choose_file).pack(side="left")
+        make_button(buttons, text="Close", style="Accent.TButton", command=self.cancel).pack(side="right")
+        self.bind("<Destroy>", lambda e: e.widget is self and self._closed(), add="+")
+
+        self.load(path, task)
+        self._prefill()
+        self.expect_var.trace_add("write", lambda *_: self._compare())
+        self._compare()
+        self.show(focus=self.expect_entry)
+        self.expect_entry.icursor("end")
+
+    # ------------------------------------------------------------------ the file
+
+    def load(self, path: str, task=None) -> None:
+        self._stop_job()
+        HashDialog._windows.pop(_path_key(self.path), None)
+        self.path = os.path.normpath(path)
+        HashDialog._windows[_path_key(self.path)] = self
+        self.task = task if task is not None else self._task_for(self.path)
+        self.results = {}
+        self.kinds = list(self.SHOWN) + [k for k in self.kinds if k not in self.SHOWN]
+        self.title_label.configure(text=os.path.basename(self.path))
+        try:
+            self.size = os.path.getsize(self.path)
+            where = f"{os.path.dirname(self.path)}  ·  {human_size(self.size)}"
+        except OSError:
+            self.size = 0
+            where = os.path.dirname(self.path)
+        self.where_label.configure(text=where)
+        self._build_rows()
+        self._start()
+
+    def _task_for(self, path: str):
+        """The finished download this file came from, so a match can be noted on it."""
+        key = _path_key(path)
+        with self.app.manager.lock:
+            tasks = list(self.app.manager.tasks)
+        return next((t for t in tasks if t.status == Status.COMPLETED and _path_key(t.path) == key), None)
+
+    def _prefill(self) -> None:
+        """Start from the hash given when the download was added, or one that's on the clipboard."""
+        text, note = "", ""
+        if self.task is not None and self.task.checksum_value:
+            text, note = self.task.checksum_value, "This is the hash you gave when you added the download. "
+        else:
+            clip = self.app.read_clipboard() or ""
+            if len(clip) <= 1000 and parse_hash(clip):
+                text, note = clip.strip(), "Filled in from your clipboard. "
+        self.expect_var.set(text)
+        self.hint.configure(text=note + "Paste the MD5 or SHA-256 the download page lists: Downstream tells which "
+                                        "it is by its length. SHA-1 and SHA-512 work too.")
+
+    def _choose_file(self) -> None:
+        path = filedialog.askopenfilename(parent=self, title="Choose a file to check",
+                                          initialdir=os.path.dirname(self.path) or None)
+        if not path:
+            return
+        other = HashDialog._windows.get(_path_key(path))
+        if other is not None and other is not self and other.winfo_exists():
+            HashDialog.open(self.app, path)
+            return
+        self.load(path)
+        self._compare()
+
+    # ------------------------------------------------------------------ hash rows
+
+    def _build_rows(self) -> None:
+        px, c = self.theme.px, self.theme.c
+        for child in self.hash_rows.winfo_children():
+            child.destroy()
+        self.rows = {}
+        for r, kind in enumerate(self.kinds):
+            var = tk.StringVar(value=self.results.get(kind, "Calculating…"))
+            ttk.Label(self.hash_rows, text=HASH_NAMES[kind], style="Bold.TLabel").grid(
+                row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+            entry = ttk.Entry(self.hash_rows, textvariable=var, font=self.theme.fonts["mono"], state="readonly",
+                              width=66)
+            entry.grid(row=r, column=1, sticky="we", pady=px(3))
+            copy = make_button(self.hash_rows, text="Copy", style="Small.TButton",
+                              command=lambda k=kind: self._copy(k))
+            copy.grid(row=r, column=2, padx=(px(8), 0), pady=px(3))
+            copy.why = f"Still working out the {HASH_NAMES[kind]}: it can be copied when it's done."
+            if kind not in self.results:
+                copy.state(["disabled"])
+            mark = tk.Label(self.hash_rows, text="", font=self.theme.fonts["icon_small"], bg=c["bg"], width=2)
+            mark.grid(row=r, column=3, padx=(px(6), 0))
+            self.rows[kind] = {"var": var, "copy": copy, "mark": mark}
+
+    def _copy(self, kind: str) -> None:
+        value = self.results.get(kind)
+        if not value:
+            return
+        self.clipboard_clear()
+        self.clipboard_append(value)
+        button = self.rows[kind]["copy"]
+        button.configure(text="Copied")
+        self.after(1500, lambda: button.winfo_exists() and button.configure(text="Copy"))
+
+    def _paste(self) -> None:
+        self.expect_var.set((self.app.read_clipboard() or "").strip())
+        self.expect_entry.focus_set()
+        self.expect_entry.icursor("end")
+
+    # ------------------------------------------------------------------ working them out
+
+    def _start(self) -> None:
+        missing = [k for k in self.kinds if k not in self.results]
+        if self._job is not None or not missing:
+            return
+        stop, results = threading.Event(), queue.Queue()
+        path = self.path
+
+        def work():
+            try:
+                values = compute_hashes(path, missing, progress=lambda done, total: results.put(("progress", done)),
+                                        stop=stop)
+                results.put(("done", values))
+            except Cancelled:
+                pass
+            except OSError as e:
+                results.put(("error", e))
+
+        job = self._job = (stop, results)
+        self._job_started = time.monotonic()
+        self._read_any = False
+        self.progress.configure(value=0)
+        self.progress.grid()
+        self.progress_label.configure(text="Reading the file…", style="Small.TLabel")
+        threading.Thread(target=work, name="hashes", daemon=True).start()
+        self.after(100, lambda: self._poll(job))
+
+    def _poll(self, job) -> None:
+        if self._job is not job or not self.winfo_exists():
+            return  # cancelled, or replaced by a job for another file
+        results = job[1]
+        done = None
+        while True:
+            try:
+                message = results.get_nowait()
+            except queue.Empty:
+                break
+            if message[0] == "progress":
+                done = message[1]
+                self._read_any = True
+            elif message[0] == "done":
+                self._finished(message[1])
+                return
+            else:
+                self._failed(message[1])
+                return
+        if done is not None:
+            fraction = done / self.size if self.size else 1.0
+            self.progress.configure(value=int(fraction * 1000))
+            elapsed = time.monotonic() - self._job_started
+            speed = f"  ·  {human_speed(done / elapsed)}" if elapsed > 0.5 else ""
+            self.progress_label.configure(
+                text=f"Reading the file: {human_size(done)} of {human_size(self.size)} ({fraction:.0%}){speed}")
+        self.after(100, lambda: self._poll(job))
+
+    def _finished(self, values: dict[str, str]) -> None:
+        self._job = None
+        self.results.update(values)
+        for kind, value in values.items():
+            if kind in self.rows:
+                self.rows[kind]["var"].set(value)
+                self.rows[kind]["copy"].state(["!disabled"])
+        if any(k not in self.results for k in self.kinds):
+            self._start()  # a hash type asked for while this one was running
+        else:
+            elapsed = time.monotonic() - self._job_started
+            self.progress.grid_remove()
+            if not self._read_any:
+                text = "Worked out earlier; the file hasn't changed since."
+            else:
+                took = human_duration(elapsed) if elapsed >= 1 else "under a second"
+                text = f"Read {human_size(self.size)} in {took}."
+            self.progress_label.configure(text=text, style="Small.TLabel")
+        self._compare()
+
+    def _failed(self, error: OSError) -> None:
+        self._job = None
+        self.progress.grid_remove()
+        if isinstance(error, FileNotFoundError):
+            reason = "the file isn't there any more"
+        else:
+            reason = error.strerror or str(error)
+        self.progress_label.configure(text=f"Can't read the file: {reason}.", style="Danger.TLabel")
+        for kind, row in self.rows.items():
+            if kind not in self.results:
+                row["var"].set("—")
+
+    def _stop_job(self) -> None:
+        if self._job is not None:
+            self._job[0].set()
+            self._job = None
+
+    def _closed(self) -> None:
+        self._stop_job()
+        if HashDialog._windows.get(_path_key(self.path)) is self:
+            del HashDialog._windows[_path_key(self.path)]
+
+    # ------------------------------------------------------------------ comparing
+
+    def _compare(self) -> None:
+        c = self.theme.c
+        for row in self.rows.values():
+            row["mark"].configure(text="")
+        text = self.expect_var.get()
+        if not text.strip():
+            self._result("", "")
+            return
+        parsed = parse_hash(text)
+        if parsed is None:
+            typed = re.sub(r"\s", "", text)
+            if re.fullmatch(r"[0-9A-Fa-f]{1,127}", typed):  # still typing, or a character short
+                self._result(f"{len(typed)} characters so far: an MD5 has 32, a SHA-256 has 64.", "")
+            else:
+                self._result("That isn't a hash Downstream recognises. An MD5 is 32 letters and digits (0–9 and a–f), "
+                             "a SHA-256 is 64.", "warning")
+            return
+        kind, expected = parsed
+        if kind not in self.kinds:
+            self.kinds.append(kind)
+            self._build_rows()
+            self._start()
+        actual = self.results.get(kind)
+        if actual is None:
+            self._result(f"Comparing with the {HASH_NAMES[kind]} as soon as it's worked out…", "")
+            return
+        ok = actual == expected
+        self.rows[kind]["mark"].configure(text=self.theme.glyph("check" if ok else "error"),
+                                          fg=c["success"] if ok else c["danger"])
+        if ok:
+            self._result(f"Matches the {HASH_NAMES[kind]}: the file is complete and unchanged.", "success")
+            self._note_match(kind, expected, actual)
+        else:
+            self._result(f"Doesn't match the {HASH_NAMES[kind]}. The file is damaged, or this hash is for a different "
+                         f"file. If the hash is the right one, download the file again.", "danger")
+
+    def _result(self, text: str, kind: str) -> None:
+        c = self.theme.c
+        glyph = {"success": "check", "danger": "error", "warning": "warning"}.get(kind)
+        self.result_icon.configure(text=self.theme.glyph(glyph) if glyph else "", fg=c.get(kind, c["muted"]))
+        self.result_text.configure(text=text, style={"success": "Success.TLabel", "danger": "Danger.TLabel",
+                                                     "warning": "Warning.TLabel"}.get(kind, "Muted.TLabel"))
+
+    def _note_match(self, kind: str, expected: str, actual: str) -> None:
+        """Remember a match on the download, so the list shows "checksum OK"."""
+        t = self.task
+        if t is None or t.status != Status.COMPLETED or _path_key(t.path) != _path_key(self.path):
+            return
+        if t.checksum_ok and t.checksum_type == kind and t.checksum_value == expected:
+            return
+        t.checksum_type, t.checksum_value, t.checksum_actual, t.checksum_ok = kind, expected, actual, True
+        t.log(f"{HASH_NAMES[kind]} matches the hash from the download page")
+        self.app.manager.mark_dirty()
+        self.app.refresh()
+
+    def cancel(self):
+        self._closed()
+        super().cancel()
+
+
+# =========================================================================== Countdown
+
+
+class CountdownDialog(Dialog):
+    def __init__(self, app: "App", action: str, seconds: int, on_confirm):
+        super().__init__(app.root, app.theme, "All downloads finished", modal=False)
+        self.app, self.action, self.remaining, self.on_confirm = app, action, seconds, on_confirm
+        px = app.theme.px
+        verb = {"exit": "Quitting Downstream", "sleep": "Putting the computer to sleep",
+                "shutdown": "Shutting down the computer"}[action]
+        self._verb = verb
+        ttk.Label(self.body, text="All downloads finished", style="Title.TLabel").pack(anchor="w")
+        self.label = ttk.Label(self.body, text="", style="Muted.TLabel")
+        self.label.pack(anchor="w", pady=(px(6), px(10)))
+        self.bar = ttk.Progressbar(self.body, maximum=seconds, value=seconds, length=px(380))
+        self.bar.pack(fill="x")
+        buttons = ttk.Frame(self.body)
+        buttons.pack(anchor="e", pady=(px(16), 0))
+        cancel = make_button(buttons, text="Cancel", style="Accent.TButton", command=self.cancel)
+        cancel.pack(side="left")
+        make_button(buttons, text="Do it now", command=self._fire).pack(side="left", padx=(px(8), 0))
+        self._tick()
+        self.show(focus=cancel)
+
+    def _tick(self):
+        if not self.winfo_exists():
+            return
+        if self.remaining <= 0:
+            self._fire()
+            return
+        self.label.configure(text=f"{self._verb} in {self.remaining} seconds.")
+        self.bar.configure(value=self.remaining)
+        self.remaining -= 1
+        self.after(1000, self._tick)
+
+    def _fire(self):
+        if self.winfo_exists():
+            self.destroy()
+        self.on_confirm()
+
+
+# =========================================================================== About
+
+
+def show_about(app: "App"):
+    """Help > About: the About page of Settings."""
+    app.settings_dialog("about")
