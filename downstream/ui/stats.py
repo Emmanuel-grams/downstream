@@ -73,12 +73,20 @@ class StatsDialog(Dialog):
         value_font = (f["title"].actual("family"), f["title"].actual("size") + 2, "bold")
         for i, (label, start, end) in enumerate(periods):
             nbytes, files = usage.between(start, end)
-            tile = ttk.Frame(tiles)
-            tile.grid(row=0, column=i, sticky="w", padx=(0, px(28)))
-            ttk.Label(tile, text=label, style="Small.TLabel").pack(anchor="w")
-            value = ttk.Label(tile, text=human_size(nbytes), font=value_font)
+            if theme.modern:  # four even cards across the window
+                tiles.columnconfigure(i, weight=1, uniform="tiles")
+                tile = tk.Frame(tiles, bg=c["surface"], highlightthickness=1, highlightbackground=c["border"],
+                                padx=px(14), pady=px(10))
+                tile.grid(row=0, column=i, sticky="nsew", padx=(px(3 * i), px(9 - 3 * i)))  # 12 between, all as wide
+                small, value_style = "SurfaceSmall.TLabel", {"style": "SurfacePage.TLabel"}
+            else:
+                tile = ttk.Frame(tiles)
+                tile.grid(row=0, column=i, sticky="w", padx=(0, px(28)))
+                small, value_style = "Small.TLabel", {"font": value_font}
+            ttk.Label(tile, text=label, style=small).pack(anchor="w")
+            value = ttk.Label(tile, text=human_size(nbytes), **value_style)
             value.pack(anchor="w")
-            sub = ttk.Label(tile, text=_downloads(files), style="Small.TLabel")
+            sub = ttk.Label(tile, text=_downloads(files), style=small)
             sub.pack(anchor="w")
             self.tiles[label] = (value, sub)
 

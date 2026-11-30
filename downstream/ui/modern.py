@@ -7,7 +7,7 @@ GradientBar      the details pane's progress bar: a gradient that eases to each 
                  sweeping along it while the download runs.
 GradientSegments the connection map, filled with the same gradient.
 GradientLine     a thin gradient rule (along the top of dialogs).
-ring_image, tile_image, mark_image  row icons, the details pane's category tile, the logo.
+ring_image, tile_image, logo_image  row icons, the details pane's category tile, the logo (see logo.py).
 Splash           the startup animation.
 
 The legacy look's widgets are in widgets.py, untouched.
@@ -22,7 +22,7 @@ import tkinter as tk
 from typing import Callable
 
 from .. import APP_NAME, VERSION, winapi
-from . import fx
+from . import fx, logo
 from .images import _segment_distance, render
 from .theme import Theme
 from .widgets import SegmentBar
@@ -87,8 +87,8 @@ def ring_image(master, theme: Theme, size: int, width: int, cx: float, state: st
     return render(tk.PhotoImage(master=master, width=width, height=size), width, size, bg, shader)
 
 
-def tile_image(master, size: int, radius: float, gradient: fx.Gradient, tray: bool = False) -> tk.PhotoImage:
-    """A rounded square in a diagonal gradient, with soft edges (and, for the logo, the tray line)."""
+def tile_image(master, size: int, radius: float, gradient: fx.Gradient) -> tk.PhotoImage:
+    """A rounded square in a diagonal gradient, with soft edges."""
     rows = []
     half = size / 2
     for y in range(size):
@@ -103,53 +103,19 @@ def tile_image(master, size: int, radius: float, gradient: fx.Gradient, tray: bo
             col = gradient.rgb_at((px + py) / (2 * size))
             sheen = 0.14 * max(0.0, 1 - py / (size * 0.55)) ** 2  # a little light from the top
             col = [v + (255 - v) * sheen for v in col]
-            if tray:
-                u, v = px / size, py / size
-                inside = 0.24 <= u <= 0.76 and 0.74 <= v <= 0.84
-                if inside:
-                    col = [255, 255, 255]
             row.extend((int(col[0]), int(col[1]), int(col[2]), int(round(255 * cover))))
         rows.append(row)
     return fx.photo(master, size, size, rows)
 
 
-def arrow_image(master, size: int) -> tk.PhotoImage:
-    """The logo's white arrow, alone, so it can drop into its tile. Covers u 0.28-0.72, v 0.12-0.70."""
-    x0, x1, y0, y1 = 0.28 * size, 0.72 * size, 0.12 * size, 0.70 * size
-    w, h = int(math.ceil(x1 - x0)), int(math.ceil(y1 - y0))
-    rows = []
-    n = 3
-    for y in range(h):
-        row = bytearray()
-        for x in range(w):
-            hits = 0
-            for j in range(n):
-                for i in range(n):
-                    u = (x0 + x + (i + 0.5) / n) / size
-                    v = (y0 + y + (j + 0.5) / n) / size
-                    shaft = 0.44 <= u <= 0.56 and 0.18 <= v <= 0.55
-                    head = 0.40 <= v <= 0.68 and abs(u - 0.5) <= (0.68 - v) * 1.05
-                    hits += shaft or head
-            row.extend((255, 255, 255, int(255 * hits / (n * n))))
-        rows.append(row)
-    return fx.photo(master, w, h, rows)
+def logo_image(master, size: int, part: str = "all", alpha: float = 1.0) -> tk.PhotoImage:
+    """The logo (or its "shaft" or "planes", for the startup animation), on nothing."""
+    return fx.photo(master, size, size, logo.rgba_rows(size, part, alpha=alpha))
 
 
 def quiet_logo(master, theme: Theme, size: int) -> tk.PhotoImage:
     """The logo, faded into the surface: shown over an empty list or details pane, so it isn't just text."""
-    c = theme.c
-    k = 0.42 if theme.dark else 0.30
-    grad = fx.Gradient([fx.mix(c["surface"], c["grad_a"], k), fx.mix(c["surface"], c["grad_b"], k),
-                        fx.mix(c["surface"], c["grad_c"], k)])
-    tile = tile_image(master, size, size * 0.27, grad, tray=True)
-    arrow = arrow_image(master, size)
-    tile.tk.call(tile.name, "copy", arrow.name, "-to", int(round(0.28 * size)), int(round(0.12 * size)),
-                 "-compositingrule", "overlay")
-    # The white parts, toned down to sit quietly: the surface laid over the whole picture at a third. (It
-    # only ever stands on the surface, where the veil's own colour can't show.)
-    veil = fx.photo(master, size, size, fx.solid_rows(size, size, fx.rgb(c["surface"]), 0.35 if theme.dark else 0.2))
-    tile.tk.call(tile.name, "copy", veil.name, "-compositingrule", "overlay")
-    return tile
+    return logo_image(master, size, alpha=0.46 if theme.dark else 0.38)
 
 
 def corner_masks(master, radius: int, color: str) -> list[tk.PhotoImage]:
@@ -572,8 +538,10 @@ class HeaderButton:
     """A toolbar button drawn on the header: an icon over a caption, with a glassy highlight that fades in
     under the pointer. It answers the same calls as widgets.ToolButton."""
 
-    def __init__(self, header: AuroraHeader, key: str, glyph: str, text: str, command: Callable, tip: str):
+    def __init__(self, header: AuroraHeader, key: str, glyph: str, text: str, command: Callable, tip: str,
+                 primary: bool = False):
         self.header, self.key, self.text, self.command, self.tip = header, key, text, command, tip
+        self.primary = primary  # the toolbar's main button: filled in the accent colour
         self.why: str | Callable[[], str] | None = None  # why it's disabled, said when it's clicked anyway
         self.enabled = True
         self.glow = 0.0  # 0 → 1 as the highlight fades in
@@ -636,7 +604,7 @@ class AuroraHeader(tk.Canvas):
         self._last = None
         self._size = (0, 0)
         self._render_after = None
-        self._pills: dict[tuple[int, int], list[tk.PhotoImage]] = {}
+        self._pills: dict[tuple[int, int, bool], list[tk.PhotoImage]] = {}
         self._search = None  # (frame, pill item, window item)
         self._search_pics: dict[bool, tk.PhotoImage] = {}
         self._search_focus = False
@@ -653,8 +621,9 @@ class AuroraHeader(tk.Canvas):
 
     # ---- building
 
-    def add_button(self, key: str, glyph: str, text: str, command: Callable, tip: str = "") -> HeaderButton:
-        b = HeaderButton(self, key, glyph, text, command, tip)
+    def add_button(self, key: str, glyph: str, text: str, command: Callable, tip: str = "",
+                   primary: bool = False) -> HeaderButton:
+        b = HeaderButton(self, key, glyph, text, command, tip, primary)
         self.items.append(b)
         self.paint(b)
         self.layout()
@@ -703,7 +672,7 @@ class AuroraHeader(tk.Canvas):
             item.spots = (x + w / 2, top + bh * 0.40, top + bh * 0.77)
             self.coords(item.pill, x, top)
             item.light.place((x, top, x + w, top + bh), px(9))
-            self._ensure_pills(w, bh)
+            self._ensure_pills(w, bh, item.primary)
             self.paint(item)
             x += w + px(2)
         if self._search is not None and width > 1:
@@ -732,10 +701,17 @@ class AuroraHeader(tk.Canvas):
             "size": (w, h),
         }
 
-    def _ensure_pills(self, w: int, h: int) -> None:
-        if (w, h) in self._pills:
+    def _ensure_pills(self, w: int, h: int, primary: bool = False) -> None:
+        if (w, h, primary) in self._pills:
             return
         c, px = self.theme.c, self.theme.px
+        if primary:  # resting, hovered (three steps), pressed, and pressed all the way
+            fills = [(fx.mix(c["accent"], c["accent_hover"], t), px(2)) for t in (0, 0.34, 0.67, 1.0)]
+            fills += [(fx.mix(c["accent"], "#000000", 0.08), px(3)), (fx.mix(c["accent"], "#000000", 0.16), px(4))]
+            self._pills[(w, h, True)] = [fx.rounded_image(self, w, h, px(9) - inset, fill, border=fx.lighten(fill, 0.14),
+                                                          border_width=max(1.0, self.theme.scale), inset=inset)
+                                         for fill, inset in fills]
+            return
         ink = "#ffffff" if self.theme.dark else "#1a1f36"
         fill, edge = (0.08, 0.13) if self.theme.dark else (0.05, 0.08)
         pics = []
@@ -744,7 +720,7 @@ class AuroraHeader(tk.Canvas):
             pics.append(fx.rounded_image(self, w, h, px(9) - inset, ink, fill_alpha=fill * level, border=ink,
                                          border_alpha=min(1.0, edge * level), border_width=max(1.0, self.theme.scale),
                                          inset=inset))
-        self._pills[(w, h)] = pics
+        self._pills[(w, h, False)] = pics
 
     def paint(self, b: HeaderButton) -> None:
         c = self.theme.c
@@ -757,6 +733,8 @@ class AuroraHeader(tk.Canvas):
             lit = fx.lighten(hue, 0.35) if self.theme.dark else hue
             icon = fx.mix(c["text"], lit, max(b.glow, b.down))
             caption = fx.mix(c["muted"], c["text"], max(b.glow, b.down))
+            if b.primary:
+                icon = caption = c["accent_text"]
         cx, iy, cy = b.spots
         if b.shown < 1.0:  # changing: faded towards whatever is behind it
             icon = fx.mix(self._behind(cx, iy), icon, b.shown)
@@ -768,7 +746,11 @@ class AuroraHeader(tk.Canvas):
         dx, dy = round(b.shift), sink + round(b.rise)
         self.coords(b.icon, cx + dx, iy + dy)
         self.coords(b.caption, cx + dx, cy + dy)
-        pics = self._pills.get((x1 - x0, y1 - b.box[1]))
+        pics = self._pills.get((x1 - x0, y1 - b.box[1], b.primary))
+        if b.primary and pics and b.enabled:
+            at = 5 if b.down > 0.66 else 4 if b.down > 0.2 else min(3, int(b.glow * 3.999))
+            self.itemconfigure(b.pill, image=pics[at], state="normal")
+            return
         if not pics or not b.enabled or (b.glow <= 0.01 and b.down <= 0.01):
             self.itemconfigure(b.pill, state="hidden")
             return
@@ -1079,8 +1061,9 @@ class ModernSidebar(tk.Canvas):
         y = 0
         for title, rows in sections:
             y += px(14)
-            self.create_text(px(18), y, text=title, font=f["small_bold"], fill=c["faint"], anchor="nw")
-            y += f["small_bold"].metrics("linespace") + px(6)
+            if title:
+                self.create_text(px(18), y, text=title, font=f["small_bold"], fill=c["muted"], anchor="nw")
+                y += f["small_bold"].metrics("linespace") + px(6)
             for key, glyph, text in rows:
                 entry = _SideEntry(self, key, glyph, text, y)
                 self.entries.append(entry)
@@ -1807,14 +1790,17 @@ class Card(tk.Canvas):
     GLOW_GLINT = (0.34, 0.24)
     INSIDE = 0.45
 
-    def __init__(self, master, theme: Theme, inner_height: int | None = None):
+    def __init__(self, master, theme: Theme, inner_height: int | None = None, top: int | None = None,
+                 bottom: int | None = None):
+        """top, bottom: less room for the shadow there (two cards, one above the other, share theirs)."""
         c, px = theme.c, theme.px
         super().__init__(master, highlightthickness=0, bd=0, bg=c["bg"])
         self.theme = theme
         self.clock = fx.clock_for(self)
         self.radius = px(10)
         blur, drop = px(8), px(2)
-        self.margins = (blur, blur - drop, blur, blur + drop)  # left, top, right, bottom: room for the shadow
+        self.margins = (blur, blur - drop if top is None else top, blur,
+                        blur + drop if bottom is None else bottom)  # left, top, right, bottom: room for the shadow
         self.inset = px(4)  # the contents stay this far inside the edge, clear of the rounded corners
         self.inner = tk.Frame(self, bg=c["surface"], highlightthickness=0, bd=0)
         ml, mt, mr, mb = self.margins
@@ -2401,7 +2387,7 @@ class TabGlide:
 
 class Splash:
     """The startup animation, about a second and a half: over a softly lit card, the logo rises into place
-    and its arrow drops in, light falls past it like a stream, the name fades up, and a gradient line runs
+    and its shaft drops in, light falls past it like a stream, the name fades up, and a gradient line runs
     along the bottom. Then the card fades out as the main window fades in. A click or a key skips to the
     end."""
 
@@ -2456,13 +2442,11 @@ class Splash:
             item = cv.create_image(0, 0, state="hidden")
             self.particles.append((item, rnd.uniform(0, 1), rnd.uniform(0.55, 1.1), rnd.uniform(-1, 1),
                                    rnd.randrange(3), rnd.uniform(0, math.tau)))
-        # the logo: a gradient tile with the tray line, and the arrow that drops into it
-        ts = px(76)
-        self._tile = tile_image(cv, ts, px(20), theme.gradient, tray=True)
-        self._arrow = arrow_image(cv, ts)
-        self.tile_size = ts
-        self.tile = cv.create_image(cx, cy, image=self._tile, state="hidden")
-        self.arrow = cv.create_image(0, 0, anchor="nw", image=self._arrow, state="hidden")
+        # the logo: its folded planes, and the shaft that drops in behind them
+        ts = px(84)
+        self._shaft, self._planes = logo_image(cv, ts, "shaft"), logo_image(cv, ts, "planes")
+        self.shaft = cv.create_image(cx, cy, image=self._shaft, state="hidden")
+        self.planes = cv.create_image(cx, cy, image=self._planes, state="hidden")
         # the name
         self.title_y = H * 0.40 + ts / 2 + px(36)
         self.title = cv.create_text(cx, self.title_y, text=APP_NAME, font=theme.fonts["display"], fill=c["bg"])
@@ -2474,9 +2458,9 @@ class Splash:
         self.line_box = (margin, H - px(26), W - margin)
         lw = W - 2 * margin
         self._line = fx.gradient_strip(cv, lw, max(2, px(2)), theme.gradient)
-        cv.create_image(margin, H - px(26), anchor="nw", image=self._line)
-        self.cover = cv.create_rectangle(margin, H - px(27), W - margin, H - px(26) + max(2, px(2)) + 1,
-                                         fill=c["bg"], width=0)
+        # (shown as far as it has run: a picture that grows, copied from the whole line)
+        self._line_shown = tk.PhotoImage(master=cv, width=1, height=max(2, px(2)))
+        cv.create_image(margin, H - px(26), anchor="nw", image=self._line_shown)
 
         for widget in (win, cv):
             widget.bind("<Button-1>", lambda e: self.skip())
@@ -2559,20 +2543,17 @@ class Splash:
                 continue
             cv.coords(item, x, y)
             cv.itemconfigure(item, image=self._dots[color][min(3, int(fade * 3.999))], state="normal")
-        # the tile rises into place
+        # the planes rise into place
         rise = clamp((t - 0.08) / 0.5)
         if rise > 0:
             ty = cy + (1 - fx.ease_out_back(rise)) * px(22)
-            cv.coords(self.tile, cx, ty)
-            cv.itemconfigure(self.tile, state="normal")
-        # and the arrow drops into it
+            cv.coords(self.planes, cx, ty)
+            cv.itemconfigure(self.planes, state="normal")
+        # and the shaft drops in behind them
         drop = clamp((t - 0.34) / 0.55)
         if drop > 0:
-            ts = self.tile_size
-            ax = cx - ts / 2 + 0.28 * ts
-            ay = cy - ts / 2 + 0.12 * ts - (1 - fx.ease_out_bounce(drop)) * px(11)
-            cv.coords(self.arrow, ax, ay)
-            cv.itemconfigure(self.arrow, state="normal")
+            cv.coords(self.shaft, cx, cy - (1 - fx.ease_out_bounce(drop)) * px(11))
+            cv.itemconfigure(self.shaft, state="normal")
         # the name fades up
         p = fx.ease_out(clamp((t - 0.45) / 0.45))
         cv.itemconfigure(self.title, fill=fx.mix(c["bg"], c["text"], p))
@@ -2581,9 +2562,12 @@ class Splash:
         cv.itemconfigure(self.sub, fill=fx.mix(c["bg"], c["muted"], q))
         cv.coords(self.sub, cx, self.sub_y + (1 - q) * px(8))
         # the line runs along the bottom
-        x0, y0, x1 = self.line_box
-        done = fx.ease_in_out(clamp(t / self.DURATION))
-        cv.coords(self.cover, x0 + (x1 - x0) * done, y0 - 1, x1 + 1, y0 + max(2, px(2)) + 1)
+        x0, _, x1 = self.line_box
+        width = max(1, round((x1 - x0) * fx.ease_in_out(clamp(t / self.DURATION))))
+        if width != self._line_shown.width():
+            self._line_shown.configure(width=width)
+            self._line_shown.tk.call(self._line_shown.name, "copy", self._line.name, "-from", 0, 0, width,
+                                     self._line.height(), "-to", 0, 0)
 
     def finish(self) -> None:
         if self.finished:

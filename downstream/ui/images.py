@@ -122,7 +122,7 @@ def checkbox_image(master, size: int, kind: str, checked: bool, colors: dict, bg
     pad = s * 0.06
     border = max(1.0, s * 0.075)
     accent = colors["faint"] if disabled else colors["accent"]
-    edge = colors["border"] if not disabled else colors["surface2"]
+    edge = colors.get("outline", colors["border"]) if not disabled else colors["surface2"]
     field = colors["field"]
     if fill < 1.0:
         accent = blend(accent, field, fill)

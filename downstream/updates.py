@@ -43,6 +43,7 @@ CHECK_EVERY = 24 * 3600  # seconds between automatic checks
 MAX_JSON = 1024 * 1024
 MAX_EXE = 300 * 1024 * 1024
 CHUNK = 256 * 1024
+QUIT_PATIENCE = 20.0  # seconds the old copy has to quit (saving takes at most about 8)
 
 
 class UpdateError(Exception):
@@ -277,10 +278,26 @@ def install(new: Path, exe: Path | None = None, launch=True) -> None:
     log.info("Installed the update; started %s", exe)
 
 
-def after_update(pid: int) -> None:
-    """In the new copy, started by install(): let the old one finish quitting first."""
-    if not winapi.wait_for_process(pid, 60.0):
-        log.warning("The previous copy (process %d) hadn't quit after a minute", pid)
+def after_update(pid: int, patience: float = QUIT_PATIENCE) -> None:
+    """In the new copy, started by install(): let the old one finish quitting first. One that's stuck (1.20.0 could
+    be, with Settings open) has saved everything by then, so it's ended rather than left running beside this one."""
+    if winapi.wait_for_process(pid, patience):
+        return
+    path = winapi.process_path(pid) or ""
+    if not is_old_copy(path, running_exe()):
+        log.warning("Process %d hadn't quit after %.0f seconds, and isn't a copy of Downstream", pid, patience)
+        return
+    log.warning("The previous copy (process %d) hadn't quit after %.0f seconds: ending it", pid, patience)
+    winapi.end_process(pid)
+    winapi.wait_for_process(pid, 5.0)
+
+
+def is_old_copy(path: str, exe: Path | None) -> bool:
+    """Whether a running program is the copy an update replaced: the same file, or that file renamed to .old."""
+    if exe is None or not path:
+        return False
+    old = os.path.normcase(os.path.abspath(path))
+    return old in (os.path.normcase(str(exe)), os.path.normcase(str(exe) + ".old"))
 
 
 def tidy(exe: Path | None = None, tries: int = 10) -> threading.Thread | None:

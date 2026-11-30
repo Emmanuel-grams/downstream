@@ -63,7 +63,10 @@ PALETTES: dict[str, dict[str, str]] = {
     },
 }
 
-# The modern look: deeper colours, and a violet-blue-cyan gradient (grad_a/b/c) for highlights.
+# The modern look: deeper colours, and a violet-blue-cyan gradient (grad_a/b/c) for highlights. Text holds at
+# least 4.5:1 against what it stands on and the outlines of controls 3:1 (WCAG 2.2 AA; tests/test_looks.py
+# measures them). faint is only for what's disabled or decorative, which needn't. link: accent-coloured text;
+# outline: the edge of a check box, and the foot of a text field.
 MODERN_PALETTES: dict[str, dict[str, str]] = {
     "dark": {
         "bg": "#0e1016",
@@ -75,9 +78,11 @@ MODERN_PALETTES: dict[str, dict[str, str]] = {
         "text": "#eef0f8",
         "muted": "#9aa2b8",
         "faint": "#5f677d",
-        "accent": "#6d5efc",
-        "accent_hover": "#8174ff",
+        "accent": "#6453f2",
+        "accent_hover": "#6d5efc",
         "accent_text": "#ffffff",
+        "link": "#a99fff",
+        "outline": "#717a92",
         "select": "#272c52",
         "select_side": "#232847",
         "success": "#34d399",
@@ -103,11 +108,13 @@ MODERN_PALETTES: dict[str, dict[str, str]] = {
         "accent": "#5b54f0",
         "accent_hover": "#4a43dd",
         "accent_text": "#ffffff",
+        "link": "#4b43e0",
+        "outline": "#7d8599",
         "select": "#e2e3ff",
         "select_side": "#e8e9ff",
-        "success": "#16a34a",
-        "warning": "#c27c0e",
-        "danger": "#e11d48",
+        "success": "#15803d",
+        "warning": "#9a5b00",
+        "danger": "#cc1440",
         "bar_bg": "#e5e8f1",
         "bar_done": "#5b7cff",
         "bar_active": "#a5b4fc",
@@ -117,11 +124,19 @@ MODERN_PALETTES: dict[str, dict[str, str]] = {
     },
 }
 
+# The type ramp. The legacy look's sizes are in points (as Windows' classic 9 pt interface); the modern look's in
+# pixels at 100%, after Windows 11's ramp: body 14, caption 12, emphasis in semibold rather than bold.
+LEGACY_TYPE = {"base": 9, "small": 8, "small_bold": (8, "bold"), "bold": (9, "bold"), "heading": (11, "bold"),
+               "title": (13, "bold"), "mono": 9, "icon": 14, "icon_small": 10, "icon_tiny": 7, "icon_big": 22}
+MODERN_TYPE = {"base": 14, "small": 12, "small_bold": (12, "semibold"), "bold": (14, "semibold"),
+               "heading": (18, "semibold"), "title": (20, "semibold"), "mono": 13, "icon": 20, "icon_small": 16,
+               "icon_tiny": 10, "icon_big": 28}
+
 # Layouts the modern look replaces; the legacy look puts clam's own back.
 _MODERN_LAYOUTS = ("TButton", "Accent.TButton", "Danger.TButton", "Link.TButton", "TEntry", "TCombobox",
                    "TSpinbox", "Horizontal.TProgressbar", "Success.Horizontal.TProgressbar",
                    "Danger.Horizontal.TProgressbar", "Muted.Horizontal.TProgressbar", "TNotebook.Tab", "TNotebook",
-                   "Treeview.Heading")
+                   "Treeview.Heading", "Horizontal.TSeparator")
 
 # Button styles that fade between normal and hovered in the modern look.
 FADE_STYLES = ("TButton", "Small.TButton", "Surface.TButton", "Accent.TButton", "Surface.Accent.TButton",
@@ -138,7 +153,7 @@ _MODERN_MAPS = [(style, option) for style, options in (
     ("Danger.TButton", ("background",)), ("TEntry", ("background",)),
     ("TCombobox", ("background", "lightcolor", "bordercolor", "darkcolor")),
     ("TSpinbox", ("background", "lightcolor", "bordercolor", "darkcolor")),
-    ("TNotebook.Tab", ("foreground", "font")), ("Treeview.Heading", ("foreground",)),
+    ("TNotebook.Tab", ("foreground", "font", "padding")), ("Treeview.Heading", ("foreground",)),
 ) for option in options]
 
 # Segoe Fluent Icons (Windows 11) / Segoe MDL2 Assets (Windows 10) code points.
@@ -151,6 +166,7 @@ GLYPHS = {
     "warning": "", "info": "", "download": "", "video": "", "music": "",
     "document": "", "package": "", "apps": "", "picture": "", "page": "",
     "all": "", "queue": "", "speed": "", "menu": "", "clear": "",
+    "lock": "\ue72e", "paint": "\ue790",
     "paused": "", "done": "", "failed": "", "active": "", "copy": "",
 }
 
@@ -160,7 +176,7 @@ FALLBACK_GLYPHS = {
     "down": "▼", "refresh": "↻", "search": "⌕", "globe": "◍", "check": "✓", "error": "✕", "warning": "!",
     "info": "i", "download": "↓", "video": "▶", "music": "♪", "document": "▤", "package": "▦",
     "apps": "▣", "picture": "▨", "page": "▯", "all": "≡", "queue": "☰", "speed": "»", "menu": "☰",
-    "clear": "✕", "paused": "॥", "done": "✓", "failed": "✕", "active": "↓", "copy": "⎘", "chevron": "›",
+    "lock": "⚿", "paint": "◑", "clear": "✕", "paused": "॥", "done": "✓", "failed": "✕", "active": "↓", "copy": "⎘", "chevron": "›",
 }
 
 CATEGORY_GLYPHS = {
@@ -191,19 +207,11 @@ class Theme:
         self.icon_family = next((f for f in ("Segoe Fluent Icons", "Segoe MDL2 Assets") if f in families), None)
         self.ui_family = "Segoe UI" if "Segoe UI" in families else tkfont.nametofont("TkDefaultFont").actual("family")
         self.mono_family = "Cascadia Mono" if "Cascadia Mono" in families else "Consolas"
-        self.fonts = {
-            "base": tkfont.Font(root, family=self.ui_family, size=9),
-            "small": tkfont.Font(root, family=self.ui_family, size=8),
-            "small_bold": tkfont.Font(root, family=self.ui_family, size=8, weight="bold"),
-            "bold": tkfont.Font(root, family=self.ui_family, size=9, weight="bold"),
-            "heading": tkfont.Font(root, family=self.ui_family, size=11, weight="bold"),
-            "title": tkfont.Font(root, family=self.ui_family, size=13, weight="bold"),
-            "mono": tkfont.Font(root, family=self.mono_family, size=9),
-            "icon": tkfont.Font(root, family=self.icon_family or self.ui_family, size=14),
-            "icon_small": tkfont.Font(root, family=self.icon_family or self.ui_family, size=10),
-            "icon_tiny": tkfont.Font(root, family=self.icon_family or self.ui_family, size=7),
-            "icon_big": tkfont.Font(root, family=self.icon_family or self.ui_family, size=22),
-        }
+        self.semibold_family = "Segoe UI Semibold" if "Segoe UI Semibold" in families else None
+        self.fonts = {name: tkfont.Font(root) for name in LEGACY_TYPE}
+        # Notifications keep the legacy look's type in either look, as they keep its colours.
+        self.toast_fonts = {name: tkfont.Font(root) for name in ("base", "bold", "small", "icon")}
+        self._set_type()
         # Only the modern look's own pieces (the startup animation, the toolbar) use these.
         display = next((f for f in ("Segoe UI Variable Display", "Segoe UI Semibold") if f in families),
                        self.ui_family)
@@ -212,6 +220,21 @@ class Theme:
         self._listeners: list = []
         self._images: dict[str, tk.PhotoImage] = {}  # the modern look's ttk pictures, redrawn in place
         self._fading: dict[str, list] = {}  # buttons mid hover transition: path -> [0..1 now, target]
+
+    def _set_type(self) -> None:
+        """The look's type ramp, put on the fonts everything already uses."""
+        def put(font, name, spec, modern):
+            size, weight = spec if isinstance(spec, tuple) else (spec, "normal")
+            family = (self.icon_family or self.ui_family) if name.startswith("icon") else \
+                self.mono_family if name == "mono" else self.ui_family
+            if weight == "semibold":
+                family, weight = (self.semibold_family, "normal") if self.semibold_family else (family, "bold")
+            font.configure(family=family, size=-self.px(size) if modern else size, weight=weight)
+
+        for name, spec in (MODERN_TYPE if self.modern else LEGACY_TYPE).items():
+            put(self.fonts[name], name, spec, self.modern)
+        for name, font in self.toast_fonts.items():
+            put(font, name, LEGACY_TYPE[name], False)
 
     def _set_colors(self) -> None:
         self.legacy = dict(PALETTES[self.name])
@@ -263,12 +286,13 @@ class Theme:
 
     def apply(self) -> None:
         root, c, px, f = self.root, self.c, self.px, self.fonts
+        self._set_type()
         self._settle_buttons()
         root._ds_theme = self  # the window's buttons answer to this theme now (see _button_hover)
         winapi.enable_dark_menus(self.dark)
         for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont"):
             try:
-                tkfont.nametofont(name).configure(family=self.ui_family, size=9)
+                tkfont.nametofont(name).configure(family=self.ui_family, size=f["base"].cget("size"))
             except tk.TclError:
                 pass
         root.configure(bg=c["bg"])
@@ -311,6 +335,7 @@ class Theme:
         style.configure("SurfaceMuted.TLabel", foreground=c["muted"])
         style.configure("SurfaceSmall.TLabel", foreground=c["muted"], font=f["small"])
         style.configure("SurfaceTitle.TLabel", font=f["heading"])
+        style.configure("SurfacePage.TLabel", background=c["surface"], font=f["title"])
         style.configure("SurfaceBold.TLabel", font=f["bold"])
 
         pad = (px(14), px(5))
@@ -344,9 +369,10 @@ class Theme:
         style.map("Danger.TButton", background=[("active", c["danger"]), ("pressed", c["danger"])],
                   bordercolor=[("focus", c["text"])])
         style.configure("Small.TButton", padding=(px(8), px(2)), font=f["small"])
-        style.configure("Link.TButton", background=c["bg"], foreground=c["accent"], bordercolor=c["bg"],
+        style.configure("Link.TButton", background=c["bg"], foreground=c.get("link", c["accent"]), bordercolor=c["bg"],
                         lightcolor=c["bg"], darkcolor=c["bg"], padding=(0, 0))
-        style.map("Link.TButton", background=[("active", c["bg"])], foreground=[("active", c["accent_hover"])],
+        style.map("Link.TButton", background=[("active", c["bg"])],
+                  foreground=[("active", c["text"] if self.modern else c["accent_hover"])],
                   lightcolor=[("active", c["bg"])], darkcolor=[("active", c["bg"])])
 
         field_pad = (px(6), px(4))
@@ -478,7 +504,7 @@ class Theme:
     def _apply_modern(self, style: ttk.Style) -> None:
         """Rounded buttons, fields, progress bars and scroll bars, and underlined notebook tabs."""
         c, px, f = self.c, self.px, self.fonts
-        r = px(6)
+        r = px(4)
         size = 2 * (r + 1) + 2
         line = max(1.0, self.scale)
         focus_line = max(1.4, 1.4 * self.scale)
@@ -491,6 +517,13 @@ class Theme:
         def box(key, fill, border, width=line, fill_alpha=1.0):
             return self._picture(key, big_w, big_h, fx.rounded_rows(big_w, big_h, r, fill, fill_alpha=fill_alpha,
                                                                     border=border, border_width=width))
+
+        def field_box(key, fill, border, foot, width=line):
+            """A text field: a quiet edge, and a foot that shows where it is (3:1)."""
+            rows = fx.rounded_rows(big_w, big_h, r, fill, border=border, border_width=width)
+            strong = fx.rounded_rows(big_w, big_h, r, fill, border=foot, border_width=max(width, line))
+            deep = max(1, round(line))
+            return self._picture(key, big_w, big_h, rows[:-deep] + strong[-deep:])
 
         # ---- buttons
         b = {
@@ -565,14 +598,18 @@ class Theme:
             style.map(name, background=[])
         for name in ("Surface.TButton", "Surface.Accent.TButton"):  # buttons on panels (the details pane)
             style.configure(name, background=c["surface"])
-        style.configure("TButton", padding=(px(14), px(5)))
+        style.configure("TButton", padding=(px(14), px(4)))
         style.map("TButton", foreground=[("disabled", c["faint"])])
+        # ---- dividers: a hairline (clam's is a bright groove)
+        self._element(style, "Modern.Separator.line", self._picture("divider", 240, 1, fx.solid_rows(
+            240, 1, fx.rgb(c["border"]))), [], sticky="we", width=8, height=1)
+        style.layout("Horizontal.TSeparator", [("Modern.Separator.line", {"sticky": "we"})])
         style.map("Accent.TButton", foreground=[("disabled", c["muted"])])
 
         # ---- text fields
         e = {
-            "normal": box("field", c["field"], c["border"]),
-            "hover": box("field_hover", c["field"], fx.mix(c["border"], c["text"], 0.2)),
+            "normal": field_box("field", c["field"], c["border"], c["outline"]),
+            "hover": field_box("field_hover", c["field"], fx.mix(c["border"], c["text"], 0.2), c["muted"]),
             "focus": box("field_focus", c["field"], c["accent"], focus_line),
             "disabled": box("field_disabled", c["surface"], c["border"]),
             "readonly": box("field_readonly", c["surface2"], c["border"]),
@@ -684,14 +721,21 @@ class Theme:
                 ("Notebook.label", {"side": "top", "sticky": ""})]})]})])
         self.tab_line = (px(4), under, px(1))  # the line: in from the tab's sides, thick, up from its foot
         style.layout("TNotebook", [("Modern.Notebook.client", {"sticky": "nswe"})])
+        # Bare.TNotebook: pages only, chosen from a list beside them (Settings).
+        style.layout("Bare.TNotebook", [])
+        style.layout("Bare.TNotebook.Tab", [])
+        style.configure("Bare.TNotebook", padding=0, borderwidth=0, background=c["bg"])
         style.configure("TNotebook", tabmargins=(0, 0, 0, 0))
         style.configure("TNotebook.Tab", padding=(px(14), px(7)), font=f["base"])
-        style.map("TNotebook.Tab", foreground=[("selected", c["text"]), ("active", c["text"])],
-                  font=[("selected", f["bold"])])
+        # (clam gives the chosen tab other padding, which would set its words lower than the rest; and bold would
+        # make it wider, and move its neighbours.)
+        style.map("TNotebook.Tab", foreground=[("selected", c["text"]), ("active", c["text"])], font=[], padding=[])
+
+        style.configure("Sash", sashthickness=px(3))  # (between the cards, whose shadows make up the rest of the gap)
 
         # ---- the download list: taller rows, quieter headings
-        style.configure("Treeview", rowheight=px(32))
-        style.configure("Treeview.Heading", padding=(px(10), px(7)), foreground=c["faint"])
+        style.configure("Treeview", rowheight=px(36))
+        style.configure("Treeview.Heading", padding=(px(4), px(7)), foreground=c["muted"])
         style.map("Treeview.Heading", foreground=[("active", c["text"])])
         # The headings stand a little proud of the rows: a band that's lighter at the top, with a hairline
         # under it. (Lighter still under the pointer.)

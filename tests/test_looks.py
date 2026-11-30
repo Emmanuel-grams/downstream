@@ -25,6 +25,13 @@ class Ev:
         self.__dict__.update(fields)
 
 
+def _text(widget):
+    try:
+        return widget.cget("text")
+    except tk.TclError:
+        return ""
+
+
 class ColourTests(unittest.TestCase):
     def test_mixing(self):
         self.assertEqual(fx.mix("#000000", "#ffffff", 0.0), "#000000")
@@ -159,15 +166,59 @@ class StyleTests(TkCase):
               ("Accent.TButton", "foreground", ["disabled"]), ("TEntry", "background", ["readonly"]),
               ("TCombobox", "bordercolor", ["focus"]), ("TCombobox", "darkcolor", []),
               ("Treeview.Heading", "foreground", ["active"]), ("TNotebook.Tab", "font", ["selected"]),
-              ("Treeview", "rowheight", []), ("Horizontal.TProgressbar", "background", [])]
+              ("Treeview", "rowheight", []), ("Horizontal.TProgressbar", "background", []),
+              ("TNotebook.Tab", "padding", ["selected"]), ("TNotebook.Tab", "padding", []),
+              ("Treeview.Heading", "padding", []), ("Sash", "sashthickness", []), ("Link.TButton", "foreground", []),
+              ("Link.TButton", "foreground", ["active"]), ("TButton", "padding", [])]
     LAYOUTS = ("TButton", "Accent.TButton", "TEntry", "TCombobox", "TSpinbox", "Horizontal.TProgressbar",
-               "TNotebook.Tab", "Vertical.TScrollbar", "Treeview.Heading", "TCheckbutton")
+               "TNotebook.Tab", "Vertical.TScrollbar", "Treeview.Heading", "TCheckbutton", "Horizontal.TSeparator")
 
-    def snapshot(self):
+    def snapshot(self, theme=None):
         style = ttk.Style(self.root)
         looks = {(name, option, *state): str(style.lookup(name, option, state)) for name, option, state in self.PROBES}
+        if theme is not None:
+            looks.update({name: str(font.actual()) for name, font in theme.fonts.items()})
         layouts = {name: style.layout(name) for name in self.LAYOUTS}
         return looks, layouts
+
+    def test_contrast(self):
+        """WCAG 2.2 AA: 4.5:1 for text, 3:1 for the outlines of controls, on everything they stand on."""
+        def luminance(color):
+            parts = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+            r, g, b = (p / 12.92 if p <= 0.03928 else ((p + 0.055) / 1.055) ** 2.4 for p in parts)
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+        def contrast(a, b):
+            high, low = sorted((luminance(a), luminance(b)), reverse=True)
+            return (high + 0.05) / (low + 0.05)
+
+        for name, c in MODERN_PALETTES.items():
+            for text in ("text", "muted", "link", "success", "warning", "danger"):
+                for on in ("bg", "surface"):
+                    with self.subTest(theme=name, text=text, on=on):
+                        self.assertGreaterEqual(contrast(c[text], c[on]), 4.5)
+            for on in ("accent", "accent_hover"):
+                with self.subTest(theme=name, button=on):
+                    self.assertGreaterEqual(contrast(c["accent_text"], c[on]), 4.5)
+            for on in ("bg", "surface", "field"):
+                with self.subTest(theme=name, outline=on):
+                    self.assertGreaterEqual(contrast(c["outline"], c[on]), 3.0)
+
+    def test_type(self):
+        theme = Theme(self.root, "dark", "modern")
+        theme.apply()
+        size = {name: -font.cget("size") / theme.scale for name, font in theme.fonts.items()}
+        self.assertAlmostEqual(size["base"], 14, delta=0.6, msg="body")
+        self.assertAlmostEqual(size["small"], 12, delta=0.6, msg="nothing smaller than 12")
+        self.assertAlmostEqual(size["title"], 20, delta=0.6)
+        toast = str(theme.toast_fonts["base"].actual())
+        theme.switch("dark", "legacy")
+        self.assertEqual(theme.fonts["base"].cget("size"), 9, "the legacy look's own sizes")
+        self.assertEqual(theme.fonts["title"].cget("weight"), "bold")
+        self.assertEqual(str(theme.toast_fonts["base"].actual()), toast, "notifications look the same in both")
+        self.assertEqual(str(theme.fonts["base"].actual()), toast)
+        theme.switch("dark", "modern")
+        self.assertAlmostEqual(-theme.fonts["base"].cget("size") / theme.scale, 14, delta=0.6)
 
     def test_palettes(self):
         theme = Theme(self.root, "dark", "modern")
@@ -1466,7 +1517,7 @@ class WindowTests(unittest.TestCase):
                 titles = [item.cget("text") for item, _ in app.menubar._items]
                 self.assertTrue(all(translated(t) for t in titles), titles)
                 self.assertIn("<Alt-f>", app.menubar._keys, "Alt+F still opens the File menu")
-                heads = [app.tree.heading(c, "text") for c in ("#0", "size", "progress", "status", "added")]
+                heads = [app.tree.heading(c, "text").strip() for c in ("#0", "size", "progress", "status", "added")]
                 self.assertTrue(all(translated(h) for h in heads), heads)
                 if look == "modern":
                     bar = app.side_items["all"].bar
@@ -1556,6 +1607,182 @@ class WindowTests(unittest.TestCase):
         self.pump(0.05)
         self.assertFalse(app.settings.check_updates)
 
+    def test_quitting_from_the_tray_menu(self):
+        app = self.make()
+        real_quit = app.quit
+
+        def quit():
+            try:
+                real_quit()
+            except tk.TclError:  # (a quirk of many windows in one test run, as in tearDown)
+                pass
+
+        app._api_request("tray", {"command": "quit"})
+        with mock.patch.object(app, "quit", quit), self.assertNoLogs("downstream.ui.main_window", "ERROR"):
+            app._poll()  # (it used to go on refreshing the window it had just closed)
+        self.assertTrue(app._quitting)
+        self.app = None
+
+    def check_quit(self, app):
+        """Quitting ends mainloop and takes the window down, whatever is open."""
+        root = app.root
+        with self.assertNoLogs("downstream.ui.main_window", "ERROR"):
+            app.quit()
+        with self.assertRaises(tk.TclError, msg="the window is gone"):
+            root.winfo_exists()
+        self.app = None
+
+    def test_quitting_while_a_notification_shows(self):
+        app = self.make()
+        app.toasts.show("Download complete", "file.zip", "success")
+        self.pump(0.2)
+        self.check_quit(app)
+
+    def test_quitting_with_dialogs_open(self):
+        app = self.make()
+        d = self.open_settings(app, "general")
+        d.after(60_000, lambda: None)
+        d.update_button.after(60_000, lambda: None)
+        self.pump(0.1)
+        self.check_quit(app)
+
+    def test_quitting_from_a_dialog(self):
+        """As an update does: from a timer of the Settings window's own."""
+        app = self.make()
+        root, d = app.root, self.open_settings(app, "general")
+        d.after(30, app.quit)
+        end = time.time() + 5
+        while not app._quitting and time.time() < end:
+            root.update()
+            time.sleep(0.01)
+        with self.assertRaises(tk.TclError):
+            root.winfo_exists()
+        self.app = None
+
+    def test_closing_settings_stops_an_update(self):
+        app = self.make()
+        d = self.open_settings(app, "general")
+        stop = d._update_stop
+        self.assertFalse(stop.is_set())
+        d.destroy()
+        self.assertTrue(stop.is_set())
+
+    def test_settings_pages(self):
+        app = self.make()
+        d = self.open_settings(app, "general")
+        labels = [d.notebook.tab(t, "text") for t in d.notebook.tabs()]
+        self.assertEqual(labels, ["General", "Downloads", "Appearance", "Connection", "Limits", "Logins", "Scheduler",
+                                  "Advanced", "Updates", "About"])
+        self.assertEqual(str(d.notebook.cget("style")), "Bare.TNotebook", "chosen from the list beside them")
+        d.notebook.select(3)
+        self.pump(0.5)
+        self.assertEqual((d.nav.current, d.page_title.cget("text")), ("connection", "Connection"))
+        d.nav.on_select("about")
+        self.pump(0.5)
+        self.assertEqual(d.notebook.index("current"), 9)
+        # every page is all there: nothing cut off by the window's size
+        room = d.notebook.winfo_height(), d.notebook.winfo_width()
+        for i, label in enumerate(labels):
+            page = d.nametowidget(d.notebook.tabs()[i])
+            with self.subTest(label):
+                self.assertLessEqual(page.winfo_reqheight(), room[0])
+                self.assertLessEqual(page.winfo_reqwidth(), room[1])
+        self.assertLessEqual(d.winfo_reqheight() / app.theme.scale, 640, "it fits a small laptop")
+        # settings that only mean something with another on
+        box = next(w for w in self.all_widgets(d) if isinstance(w, ttk.Checkbutton)
+                   and w.cget("text") == "Then delete the archive")
+        self.assertTrue(box.instate(["disabled"]))
+        d.v["auto_extract"].set(True)
+        self.assertFalse(box.instate(["disabled"]))
+        d.v["auto_extract"].set(False)
+        # what was saved is what was shown, page by page
+        d.v["max_retries"].set("5")
+        d.v["sound"].set(False)
+        d.exists_var.set("Overwrite it")
+        d._save()
+        self.pump(0.05)
+        s = app.settings
+        self.assertEqual((s.max_retries, s.sound, s.on_exists, s.theme, s.look), (5, False, "overwrite", "dark", "modern"))
+        app.set_look("legacy")
+        d = self.open_settings(app, "general")
+        self.assertEqual([d.notebook.tab(t, "text") for t in d.notebook.tabs()],
+                         ["General", "Connection", "Limits", "Logins", "Scheduler", "Updates", "About"])
+        self.assertFalse(hasattr(d, "nav"), "the legacy look keeps its tabs")
+        d.destroy()
+
+    def test_a_long_path_on_one_line(self):
+        app = self.make()
+        d = self.open_settings(app, "about")
+        path = "C:\\Users\\Sam\\" + "\\".join(f"a folder number {i}" for i in range(9)) + "\\downstream.log"
+        shown = d._shortened(path, 300)
+        self.assertLessEqual(app.theme.fonts["base"].measure(shown), 300)
+        start, end = shown.split("\\…")
+        self.assertTrue(path.startswith(start) and path.endswith(end), f"its own start and end: {shown}")
+        self.assertEqual(d._shortened("C:\\Users\\Sam", 300), "C:\\Users\\Sam")
+        d.destroy()
+
+    def test_the_order_of_buttons(self):
+        app = self.make()
+        for look, order in (("modern", ["Save", "Cancel"]), ("legacy", ["Cancel", "Save"])):
+            app.set_look(look)
+            d = self.open_settings(app, "general")
+            row = next(w for w in self.all_widgets(d) if getattr(w, "cget", None) and w.winfo_class() in (
+                "Canvas", "TButton") and _text(w) == "Save").master
+            shown = sorted(row.pack_slaves(), key=lambda w: w.winfo_x())
+            with self.subTest(look):
+                self.assertEqual([_text(w) for w in shown], order)
+            d.destroy()
+
+    def test_text_too_long_for_its_column(self):
+        app = self.make()
+        long = "a-very-long-name-" * 10 + ".zip"
+        task = app.manager.create_task("http://127.0.0.1:9/x", filename=long)
+        app.manager.stop_queue()
+        app.manager.add(task, "queue")
+        app.refresh()
+        shown = app.tree.item(task.id, "text")
+        self.assertTrue(shown.endswith("…"), shown)
+        self.assertLessEqual(app.theme.fonts["base"].measure(shown), app.tree.column("#0", "width"))
+        app.tree.column("#0", width=2600)
+        app.refresh()
+        self.assertEqual(app.tree.item(task.id, "text"), long, "the whole of it once there's room")
+        app.set_look("legacy")
+        self.assertEqual(app.tree.item(task.id, "text"), long, "the legacy look leaves it to the list")
+
+    def test_each_look_keeps_its_column_widths(self):
+        app = self.make(column_widths={"size": 133})
+        self.assertNotEqual(app.tree.column("size", "width"), 133, "the modern look has its own")
+        app.tree.column("size", width=177)
+        app.set_look("legacy")
+        self.assertEqual(app.tree.column("size", "width"), 133)
+        app.set_look("modern")
+        self.assertEqual(app.tree.column("size", "width"), 177)
+
+    def test_empty_lists_say_what_to_do(self):
+        app = self.make()
+        clicked = []
+        app.add_dialog = lambda *a, **k: clicked.append("add")
+        app._rebuild()
+        app.refresh()
+        self.pump(0.1)
+        self.assertEqual(app.empty_title.cget("text"), "No downloads yet")
+        app.empty_button.invoke()
+        self.assertEqual(clicked, ["add"])
+        self.add_tasks(1)
+        app.refresh()
+        self.pump(0.05)
+        self.assertFalse(app.empty_box.winfo_ismapped())
+        app.search_var.set("nothing like this")
+        self.pump(0.05)
+        self.assertEqual(app.empty_title.cget("text"), "No downloads match your search")
+        app.empty_button.invoke()
+        self.assertEqual(app.search_var.get(), "")
+        app.set_filter("failed")
+        self.pump(0.05)
+        self.assertEqual(app.empty_button.cget("text"), "Show all downloads")
+        app.empty_button.invoke()
+        self.assertEqual(app.filter_key, "all")
+
     def test_a_new_version_is_announced_once(self):
         from downstream import updates
 
@@ -1637,7 +1864,8 @@ class WindowTests(unittest.TestCase):
                          "its far corner is in the far corner")
         self.assertEqual(card._edges[0].width(), card.winfo_width() - cl - cr, "its top edge spans between them")
         self.assertEqual(card.itemcget(card._part_items[0], "state"), "normal", "and catches the light")
-        self.assertTrue(app.empty_label.cget("image"), "an empty list shows the logo, faded")
+        self.assertTrue(app.empty_box.winfo_ismapped(), "an empty list isn't just blank")
+        self.assertEqual(app.empty_button.cget("text"), "Add a download", "it says what to do, with a button for it")
         tasks = self.add_tasks(2)
         self.pump(0.1)
         plain = app.tree.item(tasks[0].id, "image")

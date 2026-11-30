@@ -17,6 +17,12 @@ sites. Rough sizes from the planning list.
 - **SFTP:** the paramiko package (and its cryptography dependency, about 10 MB).
 - **File-host pages** (the "wait 30 seconds, then download" sites): needs trying on real sites, one by one.
 
+## Design
+
+`design/icons/` holds the nine icon samples of November 2026 (`samples.html`, and each as an SVG) and the script
+that draws them. The one chosen is number 4, Fold: `downstream/ui/logo.py` draws it in the app and
+`tools/make_icons.py` in the icon files. The legacy look keeps the original logo in its window icon and About page.
+
 ## Other languages (groundwork in)
 
 Since 1.19.0 the interface's text can come from translation tables, but no translation ships yet.

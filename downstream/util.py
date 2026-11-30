@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import mimetypes
+import datetime
 import os
 import re
 import time
@@ -69,6 +70,19 @@ def format_timestamp(ts: float | None) -> str:
     if not ts:
         return ""
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+def day_and_time(ts: float, now: float, twelve: bool) -> tuple[str, str]:
+    """A moment as people say it: ("today" | "yesterday", "4:35 AM"), ("Nov 28", "") this year, or
+    ("Nov 28, 2025", "") before. The caller puts the words together (and into the interface's language)."""
+    t, n = time.localtime(ts), time.localtime(now)
+    hour = f"{t.tm_hour % 12 or 12}:{t.tm_min:02d} {'AM' if t.tm_hour < 12 else 'PM'}" if twelve else \
+        f"{t.tm_hour:02d}:{t.tm_min:02d}"
+    days = (datetime.date(n.tm_year, n.tm_mon, n.tm_mday) - datetime.date(t.tm_year, t.tm_mon, t.tm_mday)).days
+    if days in (0, 1):
+        return ("yesterday" if days else "today"), hour
+    date = f"{time.strftime('%b', t)} {t.tm_mday}"
+    return (date if t.tm_year == n.tm_year else f"{date}, {t.tm_year}"), ""
 
 
 # --------------------------------------------------------------------------- file names

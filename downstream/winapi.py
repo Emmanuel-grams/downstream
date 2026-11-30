@@ -455,6 +455,27 @@ def wait_for_process(pid: int, timeout: float) -> bool:
         return True
 
 
+def end_process(pid: int) -> bool:
+    """End a program at once (one that has been asked to quit, and hasn't)."""
+    if not IS_WINDOWS or pid <= 0:
+        return False
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = k32.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
+        if not handle:
+            return False
+        try:
+            return bool(k32.TerminateProcess(handle, 0))
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:
+        return False
+
+
 def file_version(path: str) -> tuple[int, int, int, int] | None:
     """The version in a program file's Properties (its version resource), or None if it has none."""
     if not IS_WINDOWS:

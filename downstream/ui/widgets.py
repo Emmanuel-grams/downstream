@@ -411,7 +411,7 @@ class ToastManager:
 
     def show(self, title: str, message: str, kind: str = "info", actions: list[tuple[str, Callable]] | None = None,
              duration: int = 6000):
-        c, px, f = self.theme.legacy, self.theme.px, self.theme.fonts
+        c, px, f = self.theme.legacy, self.theme.px, self.theme.toast_fonts
         win = tk.Toplevel(self.root)
         win.withdraw()
         win.overrideredirect(True)
@@ -488,6 +488,10 @@ class ToastManager:
             pass
         self._layout()
 
+    def close_all(self):
+        for win in list(self.toasts):
+            self._close(win)
+
     def _layout(self):
         px = self.theme.px
         area = winapi.work_area()
@@ -523,6 +527,19 @@ def make_button(parent, text: str, command: Callable | None = None, style: str =
                         danger="Danger" in style, small="Small" in style, bg_key="bg", reveal=reveal)
 
 
+def order_buttons(theme: Theme, row) -> None:
+    """Put a dialog's buttons in Windows' order, the main one first and the way out last, with Tab following. (The
+    legacy look keeps its own: the main one last.)"""
+    if not theme.modern:
+        return
+    buttons = row.pack_slaves()[::-1]
+    for b in buttons:
+        b.pack_forget()
+    for i, b in enumerate(buttons):
+        b.pack(side="left", padx=(theme.px(8) if i else 0, 0))
+        b.tk.call("raise", b._w)  # (not b.lift(): on a canvas that raises what's drawn on it)
+
+
 def make_notebook(parent) -> ttk.Notebook:
     """Tabs for a dialog. In the modern look the line under the chosen tab glides to the next one picked
     (modern.TabGlide); in the legacy look they're ttk's own, as they always were."""
@@ -538,17 +555,21 @@ def make_notebook(parent) -> ttk.Notebook:
     return nb
 
 
-def style_window(win, theme: Theme) -> None:
+def style_window(win, theme: Theme, caption: bool = True) -> None:
     """Dark or light title bar; in the modern look, also a title bar and border in the window's colours
-    (Windows 11)."""
+    (Windows 11). caption False: the title is there (for Alt+Tab and screen readers) but not shown, as the window
+    says it itself just below."""
     winapi.set_dark_titlebar(win, theme.dark)
     if theme.modern:
-        winapi.set_window_colors(win, caption=theme.c["bg"], text=theme.c["text"], border=theme.c["border"])
+        c = theme.c
+        winapi.set_window_colors(win, caption=c["bg"], text=c["text"] if caption else c["bg"], border=c["border"])
     else:
         winapi.set_window_colors(win)
 
 
 class Dialog(tk.Toplevel):
+    CAPTION = False  # the modern look: whether the title bar shows the title (most say it in a heading)
+
     def __init__(self, master, theme: Theme, title: str, modal: bool = True, resizable: bool = False):
         super().__init__(master)
         self.withdraw()
@@ -599,7 +620,7 @@ class Dialog(tk.Toplevel):
 
     def show(self, focus=None, wait: bool | None = None):
         self.update_idletasks()
-        style_window(self, self.theme)
+        style_window(self, self.theme, self.CAPTION)
         master = self.master.winfo_toplevel()
         w, h = self.winfo_reqwidth(), self.winfo_reqheight()
         if master.winfo_viewable():
@@ -608,7 +629,12 @@ class Dialog(tk.Toplevel):
         else:
             x = (self.winfo_screenwidth() - w) // 2
             y = (self.winfo_screenheight() - h) // 3
-        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+        area = winapi.monitor_work_area(x + w // 2, max(0, y)) or (0, 0, self.winfo_screenwidth(),
+                                                                  self.winfo_screenheight())
+        frame = self.theme.px(40)  # (the title bar and the edge, which aren't in h)
+        x = max(area[0], min(x, area[2] - w - self.theme.px(8)))
+        y = max(area[1], min(y, area[3] - h - frame))  # its buttons are at its foot: they must be reachable
+        self.geometry(f"+{x}+{y}")
         self.deiconify()
         self.lift()
         self.attributes("-topmost", True)

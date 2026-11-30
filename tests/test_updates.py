@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -226,6 +228,36 @@ class InstallTests(unittest.TestCase):
                 updates.install(self.new, self.exe)
         self.assertEqual(self.exe.read_bytes(), b"old version")
         self.assertEqual(self.new.read_bytes(), b"new version")
+
+    def test_an_old_copy_that_wont_quit_is_ended(self):
+        exe = self.exe
+        for path, ours in ((exe, True), (str(exe) + ".old", True), (str(exe).upper(), True),
+                           (r"C:\Windows\notepad.exe", False), ("", False)):
+            self.assertEqual(updates.is_old_copy(str(path), exe), ours, path)
+        self.assertFalse(updates.is_old_copy(str(exe), None))
+        for path, ended in ((str(exe) + ".old", [4321]), (r"C:\Windows\notepad.exe", [])):
+            killed = []
+            with mock.patch.object(updates.winapi, "wait_for_process", return_value=False), \
+                    mock.patch.object(updates.winapi, "process_path", return_value=path), \
+                    mock.patch.object(updates.winapi, "end_process", killed.append), \
+                    mock.patch.object(updates, "running_exe", return_value=exe), \
+                    self.assertLogs("downstream.updates", "WARNING"):
+                updates.after_update(4321, patience=0)
+            self.assertEqual(killed, ended, "only a copy of Downstream, never another program")
+        with mock.patch.object(updates.winapi, "wait_for_process", return_value=True), \
+                mock.patch.object(updates.winapi, "end_process") as end:
+            updates.after_update(4321)
+        end.assert_not_called()
+
+    def test_waiting_for_and_ending_a_program(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            self.assertFalse(updates.winapi.wait_for_process(child.pid, 0.2), "still running")
+            self.assertTrue(updates.winapi.end_process(child.pid))
+            self.assertTrue(updates.winapi.wait_for_process(child.pid, 5))
+        finally:
+            child.kill()
+            child.wait()
 
     def test_from_the_source_code(self):
         self.assertIsNone(updates.running_exe())

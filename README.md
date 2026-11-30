@@ -191,7 +191,7 @@ switch between them.
   advanced options when adding a download, or later in its Properties.
 - **Extracting archives:** zip and tar files (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`) can be
   extracted when they finish: one download at a time (When done > Extract it), or every one
-  (Settings > General, optionally deleting the archive after). Each goes into a new folder beside it,
+  (Settings > Downloads, optionally deleting the archive after). Each goes into a new folder beside it,
   named after it. Entries that would land outside that folder, and links pointing out of it, are left
   out; the space needed is checked first; and the extracted files carry the archive's
   downloaded-from-the-internet mark, as with Windows Explorer. 7z and rar files, and zips with a
@@ -212,7 +212,7 @@ switch between them.
   General offers it, or follows Windows' own language. For translators, `python -m tools.strings` lists
   every text and checks a table; `DOWNSTREAM_LANGUAGE=pseudo` shows the interface in a made-up language,
   to spot text that isn't translatable yet. What's left is in `ROADMAP.md`.
-- Two looks, each in dark or light, chosen under **View > Theme** or in Settings > General:
+- Two looks, each in dark or light, chosen under **View > Theme** or in Settings > Appearance:
   - **Modern** (the default):
     - Light in a violet-blue-cyan gradient drifts slowly behind the toolbar, along a bright line
       that flows faster while something is downloading.
@@ -227,7 +227,12 @@ switch between them.
       - The list's headings sit on a slightly raised band with a hairline under it.
       - A selected download is marked by a small gradient bar at the left end of its row.
       - The scroll bar appears only when there's something to scroll.
-      - An empty list or details pane shows the logo, faded, above its message.
+      - An empty list or details pane shows the logo, faded, above its message; an empty list says what
+        to do, with a button that does it.
+    - It's laid out to Windows' own design guidelines and the accessibility ones (WCAG 2.2 AA): text of at
+      least 12 pixels that holds 4.5:1 against what it stands on, control outlines that hold 3:1, one
+      colour for the main button of each window, and buttons in Windows' order. Settings lists its pages
+      down the side, and every window fits a 1366 x 768 screen.
     - Menus fade and slide in, and fade out when they close.
       - Their highlight glides from item to item.
       - Items reveal the gradient near the pointer, and ripple when pressed.
@@ -287,7 +292,7 @@ each browser. It comes back once it can be installed from the browsers' stores; 
 `ROADMAP.md`. Its source stays in `browser_extension\`.
 
 Until then, to get a link from the browser into Downstream:
-- **Copy it.** With clipboard watching on (Settings > General), copying a link to a `.zip`, `.iso`,
+- **Copy it.** With clipboard watching on (Settings > Downloads), copying a link to a `.zip`, `.iso`,
   `.mp4` and so on makes Downstream offer to download it. Right-click a link and choose **Copy link
   address**.
 - **Paste it:** Ctrl+V in the list, or **Add URL** (Ctrl+N).
@@ -367,7 +372,7 @@ Unfinished downloads sit next to their final name as `name.ext.dspart`.
 
 **The local API (for second launches)**
 - A second launch of Downstream hands its links to the one already running through a small API on
-  the local port (Settings > Connection).
+  the local port (Settings > Advanced).
 - It listens only on `127.0.0.1`. Every request must carry a custom header, which a web page
   can't send without a CORS preflight, and Downstream refuses every preflight. It refuses any
   `Host` header other than its own (this blocks DNS rebinding), and, while the browser extension is
@@ -410,7 +415,7 @@ Unfinished downloads sit next to their final name as `name.ext.dspart`.
 python -m unittest discover -s tests -t .
 ```
 
-There are 277 tests. Most run against a local test server that imitates difficult servers: no
+There are 299 tests. Most run against a local test server that imitates difficult servers: no
 range support, no length, dropped connections, a cap on connections, throttling, connections that
 go silent, redirects, `Content-Disposition`, files with no name, and files that change between
 pause and resume. The security tests check:

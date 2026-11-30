@@ -16,7 +16,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, ttk
 
-from .. import APP_NAME, VERSION, i18n, metalink, shortcuts, updates, winapi
+from .. import APP_NAME, VERSION, clock, i18n, metalink, shortcuts, updates, winapi
 from ..browsers import ContactLog
 from ..i18n import N_, ntr, tr
 from ..categories import CATEGORY_NAMES
@@ -27,7 +27,7 @@ from ..integration import BROWSER_EXTENSION
 from ..integration.pairing import load_or_create_key, prepare_extension
 from ..integration.server import IntegrationServer
 from ..tray import TrayIcon
-from ..util import format_timestamp, human_duration, human_size, human_speed, url_extension
+from ..util import day_and_time, format_timestamp, human_duration, human_size, human_speed, url_extension
 from .dialogs import (
     SPEED_PRESETS,
     AddDialog,
@@ -57,6 +57,7 @@ from .modern import (
     Reveal,
     RevealButton,
     Splash,
+    logo_image,
     quiet_logo,
     ring_image,
     tile_image,
@@ -72,6 +73,7 @@ from .widgets import (
     ToolButton,
     ask_yes_no,
     make_button,
+    order_buttons,
     show_message,
     style_window,
 )
@@ -96,7 +98,12 @@ COLUMNS = [
     ("status", N_("Status"), 220, "w", True),
     ("added", N_("Added"), 116, "w", False),
 ]
+# The modern look's widths, for its larger type.
+MODERN_WIDTHS = {"size": 92, "progress": 68, "speed": 100, "eta": 92, "status": 230, "added": 148}
 PIE_STEPS = 24
+
+STATUS_GAP = "\u2002"  # an en space: Status stands clear of the column before it, which is set to the right
+DETAILS_HEIGHT = 250  # the modern look's details pane
 
 SORT_LABELS = {
     None: N_("Queue order"), "name": N_("Name"), "size": N_("Size"), "progress": N_("Progress"),
@@ -155,10 +162,14 @@ class App:
         self._shown_ids: list[str] = []
         self._tk_widgets: list[tuple[tk.Widget, str, str]] = []
         self._awake = False
+        self._quitting = False  # quit() has begun: the window is going, or gone
         self._last_clip = None
         self._clip_tick = 0
         self._details_task_id: str | None = None
         self._dots: dict[str, tk.PhotoImage] = {}
+        self._fits: dict[tuple[str, int], str] = {}  # text cut to a column's width (see _fitted)
+        self._fit_name = self._fit_status = 10_000
+        self._now, self._twelve = time.time(), False
 
         root.title(APP_NAME)
         self._make_icons()
@@ -240,9 +251,16 @@ class App:
     # ================================================================== construction
 
     def _make_icons(self):
-        accent = self.theme.legacy["accent"]  # the same icon in either look, as on the desktop shortcut
-        self.root._app_icons = (app_icon(self.root, self.theme.px(32), accent), app_icon(self.root, 16, accent))
-        self.root.iconphoto(True, *self.root._app_icons)
+        """The window's own icon, in the title bar and on the taskbar: the logo, or the original one in the
+        legacy look."""
+        root, px = self.root, self.theme.px
+        if self.theme.modern:
+            sizes = sorted({16, px(16), px(24), px(32)}, reverse=True)
+            root._app_icons = tuple(logo_image(root, size) for size in sizes)
+        else:
+            accent = self.theme.legacy["accent"]
+            root._app_icons = (app_icon(root, px(32), accent), app_icon(root, 16, accent))
+        root.iconphoto(True, *root._app_icons)
 
     def _make_dots(self):
         self._dots = {}  # drawn lazily by _pie: (state, step) -> image
@@ -301,10 +319,10 @@ class App:
         body.rowconfigure(0, weight=1)
         if theme.modern:
             cats = [(f"cat:{cat}", CATEGORY_GLYPHS[cat], tr(cat)) for cat in CATEGORY_NAMES]
-            sections = [(tr("DOWNLOADS"), [(key, glyph, tr(text)) for key, glyph, text in FILTERS]),
-                        (tr("CATEGORIES"), cats)]
+            sections = [(tr("Downloads"), [(key, glyph, tr(text)) for key, glyph, text in FILTERS]),
+                        (tr("Categories"), cats)]
             if self.settings.queues:  # (only once there's more than the main queue)
-                sections.append((tr("QUEUES"), [(f"queue:{qid}", "queue", name) for qid, name in self._queue_list()]))
+                sections.append((tr("Queues"), [(f"queue:{qid}", "queue", name) for qid, name in self._queue_list()]))
             side = ModernSidebar(body, theme, self.clock, sections, self.set_filter, width=px(206), reveal=self.reveal)
             side.grid(row=0, column=0, sticky="ns")
             self.side_items = side.items
@@ -319,9 +337,9 @@ class App:
         if theme.modern:
             # The list and the details stand on the backdrop as raised cards (see modern.Card), so no line
             # is needed between them and the sidebar.
-            list_card = Card(self.paned, theme)
+            list_card = Card(self.paned, theme, bottom=px(6))
             self._build_list(list_card.inner)
-            self.details = Card(self.paned, theme, inner_height=px(236))
+            self.details = Card(self.paned, theme, inner_height=px(DETAILS_HEIGHT), top=px(4))
             self._build_details(self.details.inner)
             list_frame = list_card
             self.cards = [list_card, self.details]  # their edges light up while downloads run
@@ -392,7 +410,7 @@ class App:
             if item is None:
                 header.add_separator()
             else:
-                self.buttons[item[0]] = header.add_button(*item)
+                self.buttons[item[0]] = header.add_button(*item, primary=item[0] == "add")
         why = {"resume": self._why_resume, "pause": self._why_pause, "pause_all": self._why_pause_all,
                "remove": tr("Select the downloads to remove first.")}
         for key, reason in why.items():
@@ -415,7 +433,7 @@ class App:
                                      selectforeground=theme.c["text"])
         self.search_entry.pack(side="left", ipady=px(5))
         self.search_hint = tk.Label(parent, text=tr("Search downloads"), font=theme.fonts["base"], bg=bg,
-                                    fg=theme.c["faint"])
+                                    fg=theme.c["muted"])
         self.search_hint.bind("<Button-1>", lambda e: self.search_entry.focus_set())
         self._place_search_hint()
         self.search_var.trace_add("write", lambda *a: (self._place_search_hint(), self.refresh()))
@@ -530,11 +548,18 @@ class App:
         cols = [c[0] for c in COLUMNS]
         self.tree = ttk.Treeview(frame, columns=cols, show="tree headings", selectmode="extended", height=4)
         widths = self.settings.column_widths or {}
+        prefix = self._width_prefix
         self.tree.heading("#0", text=tr("Name"), anchor="w", command=lambda: self.sort_by("name"))
-        self.tree.column("#0", width=widths.get("#0", px(300)), minwidth=px(160), stretch=True, anchor="w")
+        self.tree.column("#0", width=widths.get(prefix + "#0", px(300)), minwidth=px(160), stretch=True, anchor="w")
         for key, heading, width, anchor, stretch in COLUMNS:
-            self.tree.heading(key, text=tr(heading), anchor=anchor, command=lambda k=key: self.sort_by(k))
-            self.tree.column(key, width=widths.get(key, px(width)), minwidth=px(50), anchor=anchor, stretch=stretch)
+            text = tr(heading)
+            if self.theme.modern:
+                width = MODERN_WIDTHS[key]
+                if key == "status":
+                    text = STATUS_GAP + text
+            self.tree.heading(key, text=text, anchor=anchor, command=lambda k=key: self.sort_by(k))
+            self.tree.column(key, width=widths.get(prefix + key, px(width)), minwidth=px(50), anchor=anchor,
+                             stretch=stretch)
         ysb = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
         self.tree.grid(row=0, column=0, sticky="nsew")
         ysb.grid(row=0, column=1, sticky="ns")
@@ -568,9 +593,29 @@ class App:
         self.empty_label = self._tk(tk.Label(frame, justify="center", font=self.theme.fonts["base"]), "surface")
         self._tk(self.empty_label, "muted", "fg")
         self._empty_art = None
-        if self.theme.modern:  # the logo, faded, over the empty list's words
-            self._empty_art = quiet_logo(self.root, self.theme, px(56))
-            self.empty_label.configure(image=self._empty_art, compound="top")
+        if self.theme.modern:  # the logo, faded, what's missing, what to do about it, and a button that does it
+            self._empty_art = quiet_logo(self.root, self.theme, px(64))
+            self.empty_box = self._tk(tk.Frame(frame), "surface")
+            self._tk(tk.Label(self.empty_box, image=self._empty_art, bd=0), "surface").pack()
+            self.empty_title = ttk.Label(self.empty_box, style="SurfaceTitle.TLabel")
+            self.empty_title.pack(pady=(px(8), px(4)))
+            self.empty_text = ttk.Label(self.empty_box, style="SurfaceMuted.TLabel", justify="center",
+                                        wraplength=px(380))
+            self.empty_text.pack()
+            self.empty_button = RevealButton(self.empty_box, self.theme, self.clock, "", lambda: None, accent=True,
+                                             reveal=self.reveal)
+
+    @property
+    def _width_prefix(self) -> str:
+        """Each look remembers its own column widths (their type differs): the legacy look's under plain names."""
+        return "modern:" if self.theme.modern else ""
+
+    def _remember_widths(self) -> None:
+        tree, prefix = self.tree, self._width_prefix
+        kept = {k: v for k, v in (self.settings.column_widths or {}).items()
+                if k.startswith("modern:") != bool(prefix)}
+        self.settings.column_widths = {**kept, **{prefix + col: tree.column(col, "width")
+                                                  for col in ["#0"] + [c[0] for c in COLUMNS]}}
 
     def _configure_tags(self):
         c = self.theme.c
@@ -608,11 +653,12 @@ class App:
     def _build_details(self, d):
         px, theme = self.theme.px, self.theme
         # Fixed height: the pane's content changes with the selection and must not resize the list.
-        d.configure(height=px(236))
+        d.configure(height=px(DETAILS_HEIGHT if theme.modern else 236))
         d.grid_propagate(False)
         d.columnconfigure(1, weight=1)
         pad = px(18)
         modern = theme.modern
+        text_pad = (pad - px(2), pad) if modern else pad  # (labels start 2 in: so they line up with the bars)
         if modern:
             # The category's icon in white on a gradient tile.
             self._d_tile = tile_image(self.root, px(44), px(12), theme.gradient)
@@ -657,13 +703,13 @@ class App:
         self.d_pct = ttk.Label(bar, text="", style="SurfaceBold.TLabel", width=7, anchor="e")
         self.d_pct.grid(row=0, column=1, padx=(px(10), 0))
         self.d_stats = ttk.Label(d, text="", style="Surface.TLabel")
-        self.d_stats.grid(row=3, column=0, columnspan=3, sticky="w", padx=pad, pady=(px(2), px(8)))
-        seg_label = ttk.Label(d, text=tr("CONNECTIONS"), style="SurfaceSmall.TLabel")
-        seg_label.grid(row=4, column=0, columnspan=3, sticky="w", padx=pad)
+        self.d_stats.grid(row=3, column=0, columnspan=3, sticky="w", padx=text_pad, pady=(px(2), px(8)))
+        seg_label = ttk.Label(d, text=tr("Connections") if modern else tr("CONNECTIONS"), style="SurfaceSmall.TLabel")
+        seg_label.grid(row=4, column=0, columnspan=3, sticky="w", padx=text_pad)
         self.d_segments = GradientSegments(d, theme) if modern else SegmentBar(d, theme)
         self.d_segments.grid(row=5, column=0, columnspan=3, sticky="we", padx=pad, pady=(px(3), px(10)))
         info = self._tk(tk.Frame(d), "surface")
-        info.grid(row=6, column=0, columnspan=3, sticky="we", padx=pad, pady=(0, px(14)))
+        info.grid(row=6, column=0, columnspan=3, sticky="we", padx=text_pad, pady=(0, px(14)))
         info.columnconfigure(1, weight=1)
         self.d_url_var = tk.StringVar()
         self.d_path_var = tk.StringVar()
@@ -1059,6 +1105,8 @@ class App:
         p = t.progress
         if p is None:
             return ""
+        if self.theme.modern:
+            return "100%" if p >= 1 else f"{min(99, round(p * 100))}%"  # (never 100% before it's done)
         return "100%" if p >= 1 else f"{p * 100:.1f}%"
 
     def _dot_key(self, t: DownloadTask) -> str:
@@ -1075,24 +1123,55 @@ class App:
         else:
             size = ""
         running = t.is_running and t.status == Status.DOWNLOADING
+        name, status = t.filename, self.status_text(t)
+        if self.theme.modern:
+            name, status = self._fitted(name, self._fit_name), STATUS_GAP + self._fitted(status, self._fit_status)
         values = (
             size,
             self._progress_text(t),
             human_speed(t.speed) if running else "",
             human_duration(t.eta) if running else "",
-            self.status_text(t),
-            format_timestamp(t.created),
+            status,
+            self._when(t.created) if self.theme.modern else format_timestamp(t.created),
         )
         state = self._dot_key(t)
         fraction = 1.0 if state in ("failed", "completed") else (t.progress or 0)
         step = PIE_STEPS if fraction >= 1 else min(PIE_STEPS - 1, int(fraction * PIE_STEPS))
         tag = {"failed": "failed", "paused": "paused", "completed": "completed"}.get(state, "normal")
-        return t.filename, values, (state, step), tag
+        return name, values, (state, step), tag
+
+    def _when(self, ts: float) -> str:
+        day, hour = day_and_time(ts, self._now, self._twelve)
+        if day == "today":
+            return tr("Today {time}", time=hour)
+        return tr("Yesterday {time}", time=hour) if day == "yesterday" else day
+
+    def _fitted(self, text: str, width: int) -> str:
+        """text, ending in an ellipsis if it's wider than its column (the list would cut it off mid-letter)."""
+        key = (text, width)
+        fitted = self._fits.get(key)
+        if fitted is None:
+            if len(self._fits) > 4000:
+                self._fits.clear()
+            fitted, measure = text, self.theme.fonts["base"].measure
+            if measure(text) > width:
+                low, high = 0, len(text)
+                while low < high:  # the most letters that fit
+                    middle = (low + high + 1) // 2
+                    low, high = (middle, high) if measure(text[:middle].rstrip() + "…") <= width else (low, middle - 1)
+                fitted = text[:low].rstrip() + "…"
+            self._fits[key] = fitted
+        return fitted
 
     def refresh(self):
         tasks = self.visible_tasks()
         ids = [t.id for t in tasks]
         tree = self.tree
+        if self.theme.modern:
+            px = self.theme.px
+            self._fit_name = tree.column("#0", "width") - px(44)  # its icon, and the padding either side
+            self._fit_status = tree.column("status", "width") - px(10) - self.theme.fonts["base"].measure(STATUS_GAP)
+            self._now, self._twelve = time.time(), clock.twelve_hour(self.settings.clock)
         if ids != self._shown_ids:
             wanted = set(ids)
             for iid in tree.get_children():
@@ -1124,6 +1203,9 @@ class App:
         self.update_details()
 
     def _update_empty(self, tasks):
+        if self.theme.modern:
+            self._update_empty_box(tasks)
+            return
         if tasks:
             self.empty_label.place_forget()
             return
@@ -1134,10 +1216,38 @@ class App:
                       "Downstream will offer to fetch it.")
         else:
             text = tr("Nothing here right now.")
-        if self._empty_art is not None:
-            text = "\n" + text  # (a line's gap under the picture)
         self.empty_label.configure(text=text)
         self.empty_label.place(relx=0.5, rely=0.45, anchor="center")
+
+    def _update_empty_box(self, tasks):
+        """The modern look's empty list: never just blank, and with the way on when there is one."""
+        if tasks:
+            self.empty_box.place_forget()
+            return
+        action = None
+        if self.search_var.get().strip():
+            title = tr("No downloads match your search")
+            text = tr("Check the spelling, or look through all of your downloads.")
+            action = (tr("Clear the search"), lambda: self.search_var.set(""))
+        elif self.filter_key != "all":
+            title = tr("Nothing here right now")
+            text = tr("Downloads that belong here show up by themselves.")
+            if self.manager.counts()["all"]:
+                action = (tr("Show all downloads"), lambda: self.set_filter("all"))
+        else:
+            title = tr("No downloads yet")
+            text = tr("Add a link to start. Or copy one in your browser, and Downstream offers to fetch it.")
+            action = (tr("Add a download"), self.add_dialog)
+        if self.empty_title.cget("text") != title:
+            self.empty_title.configure(text=title)
+            self.empty_text.configure(text=text)
+            if action is None:
+                self.empty_button.pack_forget()
+            else:
+                self.empty_button.configure(text=action[0], command=action[1])
+                self.empty_button.pack(pady=(self.theme.px(16), 0))
+        if not self.empty_box.winfo_ismapped():
+            self.empty_box.place(relx=0.5, rely=0.52, anchor="center")
 
     def _update_sidebar(self):
         with self.manager.lock:
@@ -1165,7 +1275,10 @@ class App:
             parts.append(tr("{n} paused", n=c["paused"]))
         if c["failed"]:
             parts.append(tr("{n} failed", n=c["failed"]))
-        parts.append(tr("{n} completed", n=c["completed"]))
+        if c["completed"] or not self.theme.modern:
+            parts.append(tr("{n} completed", n=c["completed"]))
+        elif not parts:
+            parts.append(tr("No downloads"))
         self._set_text(self.status_left, "   ·   ".join(parts))
         speed = self.manager.total_speed()
         self._set_text(self.status_speed, f"↓  {human_speed(speed)}" if speed > 0 else "")
@@ -1253,7 +1366,8 @@ class App:
             else:
                 n = self.manager.counts()["all"]
                 text = ntr("{n} download in your list. Select one to see its details.",
-                           "{n} downloads in your list. Select one to see its details.", n) if n else ""
+                           "{n} downloads in your list. Select one to see its details.", n) if n else \
+                    tr("The download you select shows its details here.") if self.theme.modern else ""
             if self._details_art is not None:  # the modern look: the logo, faded, over the words
                 self.d_empty.configure(image=self._details_art if text else "", compound="top")
                 text = "\n" + text if text else ""
@@ -1640,7 +1754,7 @@ class App:
             "top": tree.yview()[0],
             "sash": self.paned.sashpos(0) if self.settings.show_details else None,
         }
-        self.settings.column_widths = {col: tree.column(col, "width") for col in ["#0"] + [c[0] for c in COLUMNS]}
+        self._remember_widths()
         self._rebuilding = True
         try:
             for widget in self.root.winfo_children():
@@ -1651,6 +1765,7 @@ class App:
                 between()
         finally:
             self._rebuilding = False
+        self._make_icons()
         for row in range(6):
             self.root.rowconfigure(row, weight=0)
         self._row_cache.clear()
@@ -1703,6 +1818,7 @@ class App:
         row.pack(anchor="e", pady=(px(16), 0))
         make_button(row, text="Cancel", command=d.destroy).pack(side="left")
         make_button(row, text="Set limit", style="Accent.TButton", command=ok).pack(side="left", padx=(px(8), 0))
+        order_buttons(self.theme, row)
         d.bind("<Return>", ok)
         entry.select_range(0, "end")
         d.show(focus=entry)
@@ -1867,6 +1983,8 @@ class App:
                              "Your browsers keep their own downloads until you turn this back on.", "info")
         elif command == "quit":
             self.on_close()
+            if self._quitting:
+                return  # the window is gone: nothing left to refresh
         self._update_tray()
         self.refresh()
 
@@ -1946,6 +2064,8 @@ class App:
         try:
             self._drain_events()
             self._drain_api()
+            if self._quitting:  # (Quit from the tray menu, say)
+                return
             self.refresh()
             self._clip_tick += 1
             if self._clip_tick % 3 == 0:
@@ -2055,7 +2175,7 @@ class App:
         self.ui_queue.put((kind, payload))  # called on the server thread; handled on the UI thread
 
     def _drain_api(self):
-        while True:
+        while not self._quitting:
             try:
                 kind, payload = self.ui_queue.get_nowait()
             except queue.Empty:
@@ -2168,10 +2288,13 @@ class App:
         self.quit()
 
     def quit(self):
+        if self._quitting:
+            return
+        self._quitting = True
         s = self.settings
         if self.root.state() == "normal":
             s.geometry = self.root.winfo_geometry()
-        s.column_widths = {col: self.tree.column(col, "width") for col in ["#0"] + [c[0] for c in COLUMNS]}
+        self._remember_widths()
         self._save_settings()
         self.server.stop()
         if self.contacts is not None:
@@ -2181,13 +2304,25 @@ class App:
             self.tray = None
         self.manager.close()
         winapi.keep_system_awake(False)
+        self._take_down()
+
+    def _take_down(self):
+        """Close the window and whatever is open over it, so mainloop ends."""
+        root = self.root
+        self.toasts.close_all()
         try:  # nothing left to run: cancel every timer (the refresh poll, animations) before the window goes
-            self.root.update_idletasks()  # (ttk's own theme-change notice included)
-            for timer in self.root.tk.splitlist(self.root.tk.call("after", "info")):
-                self.root.after_cancel(timer)
+            root.update_idletasks()  # (ttk's own theme-change notice included)
+            for timer in root.tk.splitlist(root.tk.call("after", "info")):
+                # Not after_cancel(): that also deletes the timer's command, which belongs to the widget that set
+                # it. A dialog still open would then fail to delete it, and the window would never finish closing.
+                root.tk.call("after", "cancel", timer)
         except tk.TclError:
             pass
-        self.root.destroy()
+        try:
+            root.destroy()
+        except tk.TclError:
+            log.exception("Closing the window")
+            root.quit()  # mainloop ends all the same: nothing must keep Downstream running unseen
 
 
 def run(settings: Settings, settings_path: Path, manager: DownloadManager, start_minimized: bool = False,

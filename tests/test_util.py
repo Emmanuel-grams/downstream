@@ -1,9 +1,11 @@
 import os
 import tempfile
+import time
 import unittest
 
 from downstream.categories import category_for
 from downstream.util import (
+    day_and_time,
     expand_pattern,
     guess_filename,
     human_duration,
@@ -20,6 +22,18 @@ from downstream.util import (
 
 
 class FormatTests(unittest.TestCase):
+    def test_day_and_time(self):
+        def at(*when):
+            return time.mktime((*when, 0, 0, 0, -1))
+
+        now = at(2026, 3, 1, 0, 30)
+        self.assertEqual(day_and_time(at(2026, 3, 1, 0, 5), now, True), ("today", "12:05 AM"))
+        self.assertEqual(day_and_time(at(2026, 2, 28, 23, 59), now, True), ("yesterday", "11:59 PM"), "by the calendar")
+        self.assertEqual(day_and_time(at(2026, 2, 28, 13, 7), now, False), ("yesterday", "13:07"))
+        self.assertEqual(day_and_time(at(2026, 2, 27, 23, 59), now, False)[0].split()[1], "27")
+        self.assertIn("2025", day_and_time(at(2025, 12, 31, 9, 0), now, False)[0])
+        self.assertIn("2026", day_and_time(at(2026, 3, 4, 9, 0), at(2025, 3, 1, 9, 0), False)[0], "a clock put back")
+
     def test_human_size(self):
         self.assertEqual(human_size(0), "0 B")
         self.assertEqual(human_size(1023), "1023 B")
