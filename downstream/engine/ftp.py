@@ -24,6 +24,7 @@ import re
 import socket
 import urllib.parse
 
+from . import route
 from .errors import DownloadError, FatalDownloadError
 
 
@@ -62,11 +63,24 @@ class FtpStream:
     def __init__(self, url: str, opts, start: int = 0, end: int | None = None, creds=None):
         from . import http  # (http imports this module)
 
-        if opts.proxy_mode == "custom" and opts.proxy.strip():
-            raise FatalDownloadError("FTP downloads can't go through a proxy yet: choose “No proxy” or “Use "
-                                     "Windows settings” in Settings > Connection to get this one")
+        source = None
+        try:
+            if opts.hide in ("tor", "proxy"):
+                raise FatalDownloadError("FTP downloads can't go through Tor or a proxy, so this one isn't started "
+                                         "while your address is hidden (Settings > Privacy)")
+            if opts.hide == "vpn":
+                source = (route.adapter_named(opts.adapter).address(socket.AF_INET), 0)
+                if not source[0]:
+                    raise route.RouteError(f"“{opts.adapter}” has no address FTP can use")
+        except route.RouteError as e:
+            raise DownloadError(str(e), problem="route") from e
+        if opts.hide == "none" and ((opts.proxy_mode == "custom" and opts.proxy.strip())
+                                    or (opts.proxy_mode == "system" and route.windows_proxy("ftp"))):
+            raise FatalDownloadError("FTP downloads can't go through a proxy yet: choose “No proxy” in Settings > "
+                                     "Connection to get this one straight from its server")
         p = urllib.parse.urlsplit(url)
         self.url = url
+        self.public = False
         self.status = 200
         self.headers = email.message.Message()
         self._sock: socket.socket | None = None
@@ -75,9 +89,10 @@ class FtpStream:
         user, password = _login(url, creds)
         try:
             if secure:
-                self.ftp = ftplib.FTP_TLS(context=http.tls_context(opts.verify_tls), timeout=opts.timeout)
+                self.ftp = ftplib.FTP_TLS(context=http.tls_context(opts.verify_tls), timeout=opts.timeout,
+                                          source_address=source)
             else:
-                self.ftp = ftplib.FTP(timeout=opts.timeout)
+                self.ftp = ftplib.FTP(timeout=opts.timeout, source_address=source)
             self.ftp.connect(p.hostname or "", p.port or 21, timeout=opts.timeout)
             self.ftp.login(user, password)
             if secure:

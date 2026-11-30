@@ -7,7 +7,7 @@ import logging
 import logging.handlers
 import sys
 
-from . import APP_NAME, VERSION, updates
+from . import APP_NAME, VERSION, updates, winapi
 from .config import Settings, data_dir
 from .engine import DownloadManager
 from .integration.pairing import load_or_create_key
@@ -24,6 +24,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--updated-from", default="", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
+    winapi.protect_dll_loading()
     home = data_dir()
     handler = logging.handlers.RotatingFileHandler(home / "downstream.log", maxBytes=1_000_000, backupCount=2,
                                                    encoding="utf-8")
@@ -47,14 +48,6 @@ def main(argv: list[str] | None = None) -> int:
         else:
             call_running_instance(settings.server_port, "/show", {}, key=key)
         return 0
-
-    reset = settings.reset_on_startup()
-    if reset:
-        logging.getLogger(__name__).info("Turned back on at startup: %s", ", ".join(reset))
-        try:
-            settings.save(settings_path)
-        except OSError:
-            pass
 
     manager = DownloadManager(settings, home / "downloads.json")
     manager.load()

@@ -12,6 +12,7 @@ from tkinter import ttk
 
 from .. import winapi
 from . import fx
+from .access import Access, colors
 
 LOOKS = ("modern", "legacy")
 
@@ -35,6 +36,7 @@ PALETTES: dict[str, dict[str, str]] = {
         "success": "#3fb950",
         "warning": "#d6a234",
         "danger": "#f26a64",
+        "outline": "#6f7681",  # the edge of a check box
         "bar_bg": "#30353d",
         "bar_done": "#3a7de0",
         "bar_active": "#8ab4ff",
@@ -57,6 +59,7 @@ PALETTES: dict[str, dict[str, str]] = {
         "success": "#1f883d",
         "warning": "#b07a00",
         "danger": "#cf222e",
+        "outline": "#868d97",
         "bar_bg": "#e2e5ea",
         "bar_done": "#2f6fe4",
         "bar_active": "#86aef5",
@@ -136,7 +139,7 @@ MODERN_TYPE = {"base": 14, "small": 12, "small_bold": (12, "semibold"), "bold": 
 _MODERN_LAYOUTS = ("TButton", "Accent.TButton", "Danger.TButton", "Link.TButton", "TEntry", "TCombobox",
                    "TSpinbox", "Horizontal.TProgressbar", "Success.Horizontal.TProgressbar",
                    "Danger.Horizontal.TProgressbar", "Muted.Horizontal.TProgressbar", "TNotebook.Tab", "TNotebook",
-                   "Treeview.Heading", "Horizontal.TSeparator")
+                   "Treeview.Heading")
 
 # Button styles that fade between normal and hovered in the modern look.
 FADE_STYLES = ("TButton", "Small.TButton", "Surface.TButton", "Accent.TButton", "Surface.Accent.TButton",
@@ -166,7 +169,7 @@ GLYPHS = {
     "warning": "", "info": "", "download": "", "video": "", "music": "",
     "document": "", "package": "", "apps": "", "picture": "", "page": "",
     "all": "", "queue": "", "speed": "", "menu": "", "clear": "",
-    "lock": "\ue72e", "paint": "\ue790",
+    "lock": "\ue72e", "shield": "\uea18", "paint": "\ue790", "person": "\ue776",
     "paused": "", "done": "", "failed": "", "active": "", "copy": "",
 }
 
@@ -176,7 +179,7 @@ FALLBACK_GLYPHS = {
     "down": "▼", "refresh": "↻", "search": "⌕", "globe": "◍", "check": "✓", "error": "✕", "warning": "!",
     "info": "i", "download": "↓", "video": "▶", "music": "♪", "document": "▤", "package": "▦",
     "apps": "▣", "picture": "▨", "page": "▯", "all": "≡", "queue": "☰", "speed": "»", "menu": "☰",
-    "lock": "⚿", "paint": "◑", "clear": "✕", "paused": "॥", "done": "✓", "failed": "✕", "active": "↓", "copy": "⎘", "chevron": "›",
+    "lock": "⚿", "shield": "⛉", "paint": "◑", "person": "☺", "clear": "✕", "paused": "॥", "done": "✓", "failed": "✕", "active": "↓", "copy": "⎘", "chevron": "›",
 }
 
 CATEGORY_GLYPHS = {
@@ -197,12 +200,14 @@ def _over(dst: bytes | bytearray, src: bytes | bytearray) -> bytearray:
 
 
 class Theme:
-    def __init__(self, root: tk.Tk, name: str = "dark", look: str = "modern"):
+    def __init__(self, root: tk.Tk, name: str = "dark", look: str = "modern", access: Access = Access()):
         self.root = root
+        self.access = access
         self.name = name if name in PALETTES else "dark"
         self.look = look if look in LOOKS else "modern"
         self._set_colors()
-        self.scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
+        self.dpi_scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
+        self._first_zoom = access.zoom
         families = set(tkfont.families(root))
         self.icon_family = next((f for f in ("Segoe Fluent Icons", "Segoe MDL2 Assets") if f in families), None)
         self.ui_family = "Segoe UI" if "Segoe UI" in families else tkfont.nametofont("TkDefaultFont").actual("family")
@@ -211,15 +216,20 @@ class Theme:
         self.fonts = {name: tkfont.Font(root) for name in LEGACY_TYPE}
         # Notifications keep the legacy look's type in either look, as they keep its colours.
         self.toast_fonts = {name: tkfont.Font(root) for name in ("base", "bold", "small", "icon")}
+        self.link_font = tkfont.Font(root)
         self._set_type()
         # Only the modern look's own pieces (the startup animation, the toolbar) use these.
         display = next((f for f in ("Segoe UI Variable Display", "Segoe UI Semibold") if f in families),
                        self.ui_family)
-        self.fonts["display"] = tkfont.Font(root, family=display, size=22, weight="bold")
-        self.fonts["display_small"] = tkfont.Font(root, family=self.ui_family, size=10)
+        self.fonts["display"] = tkfont.Font(root, family=display, size=self._points(22), weight="bold")
+        self.fonts["display_small"] = tkfont.Font(root, family=self.ui_family, size=self._points(10))
         self._listeners: list = []
         self._images: dict[str, tk.PhotoImage] = {}  # the modern look's ttk pictures, redrawn in place
         self._fading: dict[str, list] = {}  # buttons mid hover transition: path -> [0..1 now, target]
+
+    def _points(self, size: int) -> int:
+        """A font size in points: in pixels (as Tk takes them, below 0) when everything's size has been changed."""
+        return size if self.access.zoom == 1.0 else -round(size * 96 / 72 * self.scale)
 
     def _set_type(self) -> None:
         """The look's type ramp, put on the fonts everything already uses."""
@@ -229,16 +239,22 @@ class Theme:
                 self.mono_family if name == "mono" else self.ui_family
             if weight == "semibold":
                 family, weight = (self.semibold_family, "normal") if self.semibold_family else (family, "bold")
-            font.configure(family=family, size=-self.px(size) if modern else size, weight=weight)
+            font.configure(family=family, size=-self.px(size) if modern else self._points(size), weight=weight)
 
         for name, spec in (MODERN_TYPE if self.modern else LEGACY_TYPE).items():
             put(self.fonts[name], name, spec, self.modern)
         for name, font in self.toast_fonts.items():
             put(font, name, LEGACY_TYPE[name], False)
+        put(self.link_font, "base", (MODERN_TYPE if self.modern else LEGACY_TYPE)["base"], self.modern)
+        self.link_font.configure(underline=self.access.underline)
+        if "display" in self.fonts:
+            self.fonts["display"].configure(size=self._points(22))
+            self.fonts["display_small"].configure(size=self._points(10))
 
     def _set_colors(self) -> None:
-        self.legacy = dict(PALETTES[self.name])
-        self.c = dict(MODERN_PALETTES[self.name] if self.look == "modern" else PALETTES[self.name])
+        self.legacy = colors(PALETTES[self.name], self.name, "legacy", self.access)
+        self.c = colors((MODERN_PALETTES if self.look == "modern" else PALETTES)[self.name], self.name, self.look,
+                        self.access)
         c = self.c
         self.gradient = fx.Gradient([c.get("grad_a", c["accent"]), c.get("grad_b", c["accent"]),
                                      c.get("grad_c", c["accent_hover"])])
@@ -252,6 +268,15 @@ class Theme:
     @property
     def modern(self) -> bool:
         return self.look == "modern"
+
+    @property
+    def scale(self) -> float:
+        return self.dpi_scale * self.access.zoom
+
+    @property
+    def focus_line(self) -> float:
+        """How thick the outline is around what has the keyboard."""
+        return max(1.4, 1.4 * self.scale) * (2 if self.access.focus else 1)
 
     def px(self, n: float) -> int:
         return int(round(n * self.scale))
@@ -268,12 +293,13 @@ class Theme:
         if callback in self._listeners:
             self._listeners.remove(callback)
 
-    def switch(self, name: str | None = None, look: str | None = None) -> None:
+    def switch(self, name: str | None = None, look: str | None = None, access: Access | None = None) -> None:
         name = name if name in PALETTES else self.name
         look = look if look in LOOKS else self.look
-        if name == self.name and look == self.look:
+        access = self.access if access is None else access
+        if name == self.name and look == self.look and access == self.access:
             return
-        self.name, self.look = name, look
+        self.name, self.look, self.access = name, look, access
         self._set_colors()
         self.apply()
         for cb in list(self._listeners):
@@ -281,6 +307,12 @@ class Theme:
                 cb()
             except tk.TclError:
                 self.off_change(cb)
+
+    def refresh(self) -> None:
+        """Take up self.access, at the start (later, see switch)."""
+        self._first_zoom = self.access.zoom
+        self._set_colors()
+        self.apply()
 
     # ------------------------------------------------------------------ ttk styling
 
@@ -338,18 +370,24 @@ class Theme:
         style.configure("SurfacePage.TLabel", background=c["surface"], font=f["title"])
         style.configure("SurfaceBold.TLabel", font=f["bold"])
 
+        focus = c.get("focus", c["accent"])
         pad = (px(14), px(5))
+        # (On the light window the raised surface barely shows, so a button there is a step darker instead.)
+        fill = c["surface2"] if self.dark else fx.mix(c["bg"], c["border"], 0.55)
+        over, down = (c["hover"], c["border"]) if self.dark else (c["border"], fx.mix(c["border"], c["text"], 0.12))
+        off = c["surface"] if self.dark else fx.mix(c["bg"], c["border"], 0.2)
         style.configure(
-            "TButton", background=c["surface2"], foreground=c["text"], bordercolor=c["border"],
-            lightcolor=c["surface2"], darkcolor=c["surface2"], padding=pad, relief="flat", anchor="center",
+            "TButton", background=fill, foreground=c["text"], bordercolor=c["border"],
+            lightcolor=fill, darkcolor=fill, padding=pad, relief="flat", anchor="center",
         )
         style.map(
             "TButton",
-            background=[("disabled", c["surface"]), ("pressed", c["border"]), ("active", c["hover"])],
-            lightcolor=[("pressed", c["border"]), ("active", c["hover"])],
-            darkcolor=[("pressed", c["border"]), ("active", c["hover"])],
-            bordercolor=[("focus", c["accent"])],
+            background=[("disabled", off), ("pressed", down), ("active", over)],
+            lightcolor=[("disabled", off), ("pressed", down), ("active", over)],
+            darkcolor=[("disabled", off), ("pressed", down), ("active", over)],
+            bordercolor=[("focus", focus)],
         )
+        danger = c.get("danger_fill", c["danger"])
         style.configure(
             "Accent.TButton", background=c["accent"], foreground=c["accent_text"], bordercolor=c["accent"],
             lightcolor=c["accent"], darkcolor=c["accent"], font=f["bold"],
@@ -363,15 +401,22 @@ class Theme:
             bordercolor=[("focus", c["accent_text"])],
         )
         style.configure(
-            "Danger.TButton", background=c["danger"], foreground="#ffffff", bordercolor=c["danger"],
-            lightcolor=c["danger"], darkcolor=c["danger"], font=f["bold"],
+            "Danger.TButton", background=danger, foreground="#ffffff", bordercolor=danger,
+            lightcolor=danger, darkcolor=danger, font=f["bold"],
         )
-        style.map("Danger.TButton", background=[("active", c["danger"]), ("pressed", c["danger"])],
+        style.map("Danger.TButton", background=[("active", danger), ("pressed", danger)],
                   bordercolor=[("focus", c["text"])])
+        # Their edges, which the legacy look's flat buttons don't show, when edges are asked for.
+        edges = not self.modern and (self.access.contrast or self.access.focus)
+        style.configure("TButton", relief="raised" if edges else "flat")
+        for name in ("TButton", "Accent.TButton", "Danger.TButton") if self.access.focus and not self.modern else ():
+            for option in ("lightcolor", "darkcolor"):  # (inside its edge: twice as thick)
+                style.map(name, **{option: [("focus", c["text"])] + style.map(name, option)})
         style.configure("Small.TButton", padding=(px(8), px(2)), font=f["small"])
         style.configure("Link.TButton", background=c["bg"], foreground=c.get("link", c["accent"]), bordercolor=c["bg"],
-                        lightcolor=c["bg"], darkcolor=c["bg"], padding=(0, 0))
+                        lightcolor=c["bg"], darkcolor=c["bg"], padding=(0, 0), font=self.link_font)
         style.map("Link.TButton", background=[("active", c["bg"])],
+                  bordercolor=[("focus", c["focus"] if self.access.focus else c["bg"])],
                   foreground=[("active", c["text"] if self.modern else c["accent_hover"])],
                   lightcolor=[("active", c["bg"])], darkcolor=[("active", c["bg"])])
 
@@ -382,10 +427,13 @@ class Theme:
         )
         style.map(
             "TEntry",
-            bordercolor=[("focus", c["accent"])], lightcolor=[("focus", c["accent"])],
+            bordercolor=[("focus", focus)], lightcolor=[("focus", focus)],
+            darkcolor=[("focus", focus)] if self.access.focus else [],
             fieldbackground=[("readonly", c["surface2"]), ("disabled", c["surface"])],
+            background=[("readonly", c["bg"]), ("disabled", c["bg"])],  # (clam's is light grey, and shows at the corners)
         )
-        style.configure("Search.TEntry", fieldbackground=c["surface2"], lightcolor=c["surface2"], darkcolor=c["surface2"])
+        style.configure("Search.TEntry", background=c["surface"], fieldbackground=c["surface2"],
+                        lightcolor=c["surface2"], darkcolor=c["surface2"])  # (Settings' search box, on its side panel)
         for widget in ("TCombobox", "TSpinbox"):
             style.configure(
                 widget, fieldbackground=c["field"], background=c["surface2"], foreground=c["text"],
@@ -397,7 +445,8 @@ class Theme:
                 fieldbackground=[("readonly", c["field"]), ("disabled", c["surface"])],
                 foreground=[("readonly", c["text"]), ("disabled", c["faint"])],
                 selectbackground=[("readonly", c["field"])], selectforeground=[("readonly", c["text"])],
-                bordercolor=[("focus", c["accent"])], lightcolor=[("focus", c["accent"])],
+                bordercolor=[("focus", focus)], lightcolor=[("focus", focus)],
+                darkcolor=[("focus", focus)] if self.access.focus else [],
                 background=[("active", c["hover"]), ("pressed", c["border"])], arrowcolor=[("active", c["text"])],
             )
         root.option_add("*TCombobox*Listbox.background", c["field"])
@@ -409,7 +458,8 @@ class Theme:
 
         self._make_indicators(style)
         for widget in ("TCheckbutton", "TRadiobutton"):
-            style.configure(widget, background=c["bg"], foreground=c["text"], padding=(0, px(2)), focuscolor=c["bg"])
+            style.configure(widget, background=c["bg"], foreground=c["text"], padding=(0, px(2)),
+                            focuscolor=c["focus"] if self.access.focus else c["bg"], focusthickness=px(2))
             style.map(widget, background=[("active", c["bg"])], foreground=[("disabled", c["faint"])])
 
         style.configure("TNotebook", background=c["bg"], bordercolor=c["border"], lightcolor=c["bg"],
@@ -418,7 +468,12 @@ class Theme:
                         bordercolor=c["border"], lightcolor=c["surface2"], darkcolor=c["surface2"])
         style.map("TNotebook.Tab", background=[("selected", c["bg"]), ("active", c["hover"])],
                   foreground=[("selected", c["text"])], lightcolor=[("selected", c["bg"])],
-                  expand=[("selected", (0, 0, 0, 0))])
+                  expand=[("selected", (0, 0, 0, 0))],
+                  padding=[])  # (clam gives the chosen tab other padding, which sets its words lower than the rest)
+        # Bare.TNotebook: pages only, chosen from a list beside them (Settings).
+        style.layout("Bare.TNotebook", [])
+        style.layout("Bare.TNotebook.Tab", [])
+        style.configure("Bare.TNotebook", padding=0, borderwidth=0, background=c["bg"])
 
         style.configure(
             "Treeview", background=c["surface"], fieldbackground=c["surface"], foreground=c["text"],
@@ -433,7 +488,7 @@ class Theme:
             ("Treeitem.text", {"side": "left", "sticky": ""})]})])
         style.configure(
             "Treeview.Heading", background=c["surface"], foreground=c["muted"], bordercolor=c["border"],
-            lightcolor=c["surface"], darkcolor=c["surface"], relief="flat", padding=(px(8), px(6)),
+            lightcolor=c["surface"], darkcolor=c["surface"], relief="flat", padding=(px(2), px(6)),  # (over their cells)
             font=f["small_bold"],
         )
         style.map("Treeview.Heading", background=[("active", c["hover"])], lightcolor=[("active", c["hover"])],
@@ -463,7 +518,10 @@ class Theme:
         style.configure("Muted.Horizontal.TProgressbar", background=c["faint"], lightcolor=c["faint"],
                         darkcolor=c["faint"])
 
-        style.configure("TSeparator", background=c["border"])
+        # A hairline (clam's divider is a bright groove).
+        separator = self._element(style, "DS.Separator.line", self._picture("divider", 240, 1, fx.solid_rows(
+            240, 1, fx.rgb(c["border"]))), [], sticky="we", width=8, height=1)
+        style.layout("Horizontal.TSeparator", [(separator, {"sticky": "we"})])
         style.configure("TLabelframe", background=c["bg"], bordercolor=c["border"], lightcolor=c["bg"],
                         darkcolor=c["bg"], padding=px(10))
         style.configure("TLabelframe.Label", background=c["bg"], foreground=c["muted"], font=f["small_bold"])
@@ -496,10 +554,15 @@ class Theme:
         self._images[key] = fx.photo(self.root, width, height, rows, self._images.get(key))
         return self._images[key]
 
-    def _element(self, style: ttk.Style, name: str, default: tk.PhotoImage, states: list, **options) -> None:
-        if name in style.element_names():
-            return  # made on an earlier apply: its pictures were just redrawn
-        style.element_create(name, "image", default, *states, **options)
+    def _named(self, name: str) -> str:
+        """An element's name at this size: one can't be made again, and its options hold sizes."""
+        return name if self.access.zoom == self._first_zoom else f"Z{round(self.access.zoom * 100)}.{name}"
+
+    def _element(self, style: ttk.Style, name: str, default: tk.PhotoImage, states: list, **options) -> str:
+        name = self._named(name)
+        if name not in style.element_names():  # (made on an earlier apply: its pictures were just redrawn)
+            style.element_create(name, "image", default, *states, **options)
+        return name
 
     def _apply_modern(self, style: ttk.Style) -> None:
         """Rounded buttons, fields, progress bars and scroll bars, and underlined notebook tabs."""
@@ -507,7 +570,10 @@ class Theme:
         r = px(4)
         size = 2 * (r + 1) + 2
         line = max(1.0, self.scale)
-        focus_line = max(1.4, 1.4 * self.scale)
+        focus_line = self.focus_line
+        focus = c.get("focus", c["accent"])
+        danger = c.get("danger_fill", c["danger"])
+        n = self._named
         # ttk fills a control by repeating the middle of its picture, one copy at a time, so a tiny middle
         # means hundreds of copies per redraw (about 10 ms a button). The pictures are drawn with a big
         # middle instead (one or two copies, about 1 ms), and width/height keep the control's size what
@@ -531,8 +597,8 @@ class Theme:
             "hover": box("btn_hover", c["hover"], fx.mix(c["border"], c["text"], 0.18)),
             "pressed": box("btn_pressed", c["border"], c["border"]),
             "disabled": box("btn_disabled", c["surface"], c["border"]),
-            "focus": box("btn_focus", c["surface2"], c["accent"], focus_line),
-            "focus_hover": box("btn_focus_hover", c["hover"], c["accent"], focus_line),
+            "focus": box("btn_focus", c["surface2"], focus, focus_line),
+            "focus_hover": box("btn_focus_hover", c["hover"], focus, focus_line),
         }
         accent_edge = fx.lighten(c["accent"], 0.12)
         a = {
@@ -543,29 +609,29 @@ class Theme:
             "focus": box("acc_focus", c["accent"], c["accent_text"], focus_line),
         }
         d = {
-            "normal": box("dng", c["danger"], fx.lighten(c["danger"], 0.12)),
-            "hover": box("dng_hover", fx.lighten(c["danger"], 0.1), fx.lighten(c["danger"], 0.2)),
-            "pressed": box("dng_pressed", fx.mix(c["danger"], "#000000", 0.12), c["danger"]),
-            "focus": box("dng_focus", c["danger"], c["text"], focus_line),
+            "normal": box("dng", danger, fx.lighten(danger, 0.12)),
+            "hover": box("dng_hover", fx.lighten(danger, 0.1), fx.lighten(danger, 0.2)),
+            "pressed": box("dng_pressed", fx.mix(danger, "#000000", 0.12), danger),
+            "focus": box("dng_focus", danger, c["text"], focus_line),
         }
         # Hover transitions: a ttk button is hovered or not, so the moments in between are five more
         # pictures per kind of button, from its normal look (0) to its hovered one (4). A button shows
         # picture n while it has the spare states FADE_STATES[n] (see _button_hover): changing a state only
         # redraws the button, where changing its style would rebuild it.
         kinds = {
-            "Plain": (c["surface2"], c["border"], c["hover"], fx.mix(c["border"], c["text"], 0.18), c["accent"]),
+            "Plain": (c["surface2"], c["border"], c["hover"], fx.mix(c["border"], c["text"], 0.18), focus),
             "Accent": (c["accent"], accent_edge, c["accent_hover"], fx.lighten(c["accent_hover"], 0.12),
                        c["accent_text"]),
-            "Danger": (c["danger"], fx.lighten(c["danger"], 0.12), fx.lighten(c["danger"], 0.1),
-                       fx.lighten(c["danger"], 0.2), c["text"]),
+            "Danger": (danger, fx.lighten(danger, 0.12), fx.lighten(danger, 0.1),
+                       fx.lighten(danger, 0.2), c["text"]),
         }
         fades = {}
         for kind, (fill0, edge0, fill1, edge1, focus_edge) in kinds.items():
             focused, plain = [], []
-            for n, spec in enumerate(FADE_STATES):
-                fill, edge = fx.mix(fill0, fill1, n / 4), fx.mix(edge0, edge1, n / 4)
-                focused.append((f"focus {spec}", box(f"fade_{kind}_{n}_focus", fill, focus_edge, focus_line)))
-                plain.append((spec, box(f"fade_{kind}_{n}", fill, edge)))
+            for i, spec in enumerate(FADE_STATES):
+                fill, edge = fx.mix(fill0, fill1, i / 4), fx.mix(edge0, edge1, i / 4)
+                focused.append((f"focus {spec}", box(f"fade_{kind}_{i}_focus", fill, focus_edge, focus_line)))
+                plain.append((spec, box(f"fade_{kind}_{i}", fill, edge)))
             fades[kind] = focused + plain
         opts = {"border": r + 1, "padding": px(2), "sticky": "nsew", "width": size, "height": size}
         self._element(style, "Modern.Button.border", b["normal"], [
@@ -587,11 +653,14 @@ class Theme:
             return [(element, {"sticky": "nswe", "children": [
                 ("Button.padding", {"sticky": "nswe", "children": [("Button.label", {"sticky": "nswe"})]})]})]
 
-        style.layout("TButton", button_layout("Modern.Button.border"))
-        style.layout("Accent.TButton", button_layout("Modern.Accent.border"))
-        style.layout("Danger.TButton", button_layout("Modern.Danger.border"))
-        style.layout("Link.TButton", [("Button.padding", {"sticky": "nswe", "children": [
-            ("Button.label", {"sticky": "nswe"})]})])
+        style.layout("TButton", button_layout(n("Modern.Button.border")))
+        style.layout("Accent.TButton", button_layout(n("Modern.Accent.border")))
+        style.layout("Danger.TButton", button_layout(n("Modern.Danger.border")))
+        link = [("Button.padding", {"sticky": "nswe", "children": [("Button.label", {"sticky": "nswe"})]})]
+        if self.access.focus:
+            link = [("Button.focus", {"sticky": "nswe", "children": link})]
+            style.configure("Link.TButton", focuscolor=c["focus"], focusthickness=px(2))
+        style.layout("Link.TButton", link)
         # A widget's background shows through the rounded corners: make it the colour around the button.
         for name in ("TButton", "Accent.TButton", "Danger.TButton"):
             style.configure(name, background=c["bg"])
@@ -600,17 +669,13 @@ class Theme:
             style.configure(name, background=c["surface"])
         style.configure("TButton", padding=(px(14), px(4)))
         style.map("TButton", foreground=[("disabled", c["faint"])])
-        # ---- dividers: a hairline (clam's is a bright groove)
-        self._element(style, "Modern.Separator.line", self._picture("divider", 240, 1, fx.solid_rows(
-            240, 1, fx.rgb(c["border"]))), [], sticky="we", width=8, height=1)
-        style.layout("Horizontal.TSeparator", [("Modern.Separator.line", {"sticky": "we"})])
         style.map("Accent.TButton", foreground=[("disabled", c["muted"])])
 
         # ---- text fields
         e = {
             "normal": field_box("field", c["field"], c["border"], c["outline"]),
             "hover": field_box("field_hover", c["field"], fx.mix(c["border"], c["text"], 0.2), c["muted"]),
-            "focus": box("field_focus", c["field"], c["accent"], focus_line),
+            "focus": box("field_focus", c["field"], focus, focus_line),
             "disabled": box("field_disabled", c["surface"], c["border"]),
             "readonly": box("field_readonly", c["surface2"], c["border"]),
         }
@@ -620,17 +685,16 @@ class Theme:
         self._element(style, "Modern.Combobox.field", e["normal"], [
             ("disabled", e["disabled"]), ("focus", e["focus"]), ("hover", e["hover"])],
             border=r + 1, padding=px(2), sticky="nsew", width=size, height=size)
-        style.layout("TEntry", [("Modern.Entry.field", {"sticky": "nswe", "border": "1", "children": [
+        style.layout("TEntry", [(n("Modern.Entry.field"), {"sticky": "nswe", "border": "1", "children": [
             ("Entry.padding", {"sticky": "nswe", "children": [("Entry.textarea", {"sticky": "nswe"})]})]})])
-        style.layout("TCombobox", [("Modern.Combobox.field", {"sticky": "nswe", "children": [
+        style.layout("TCombobox", [(n("Modern.Combobox.field"), {"sticky": "nswe", "children": [
             ("Combobox.downarrow", {"side": "right", "sticky": "ns"}),
             ("Combobox.padding", {"sticky": "nswe", "children": [("Combobox.textarea", {"sticky": "nswe"})]})]})])
-        style.layout("TSpinbox", [("Modern.Entry.field", {"side": "top", "sticky": "we", "children": [
+        style.layout("TSpinbox", [(n("Modern.Entry.field"), {"side": "top", "sticky": "we", "children": [
             ("null", {"side": "right", "sticky": "", "children": [
                 ("Spinbox.uparrow", {"side": "top", "sticky": "e"}),
                 ("Spinbox.downarrow", {"side": "bottom", "sticky": "e"})]}),
             ("Spinbox.padding", {"sticky": "nswe", "children": [("Spinbox.textarea", {"sticky": "nswe"})]})]})])
-        style.map("TEntry", background=[("readonly", c["bg"]), ("disabled", c["bg"])])  # clam's is light grey
         for widget in ("TCombobox", "TSpinbox"):
             # The arrow buttons sit inside the rounded field, in its colour.
             style.configure(widget, background=c["field"], lightcolor=c["field"], darkcolor=c["field"],
@@ -654,8 +718,8 @@ class Theme:
             element = f"Modern.Progress.{name}.pbar"
             self._element(style, element, stadium(f"pbar_{name}", color), [], border=(cap, 0), sticky="nsew",
                           width=width)
-            style.layout(f"{name}.TProgressbar", [("Modern.Progress.trough", {"sticky": "nswe", "children": [
-                (element, {"side": "left", "sticky": "ns"})]})])
+            style.layout(f"{name}.TProgressbar", [(n("Modern.Progress.trough"), {"sticky": "nswe", "children": [
+                (n(element), {"side": "left", "sticky": "ns"})]})])
             style.configure(f"{name}.TProgressbar", background=c["bg"])  # shows at the rounded ends
 
         # ---- scroll bars: a thin rounded thumb that widens under the pointer
@@ -676,7 +740,7 @@ class Theme:
                           border=tl, sticky="nsew", **size_opt)
             sticky = "ns" if orient == "Vertical" else "we"
             style.layout(f"{orient}.TScrollbar", [(f"{orient}.Scrollbar.trough", {"sticky": sticky, "children": [
-                (element, {"expand": "1", "sticky": "nswe"})]})])
+                (n(element), {"expand": "1", "sticky": "nswe"})]})])
             style.configure(f"{orient}.TScrollbar", troughcolor=c["surface"], bordercolor=c["surface"],
                             lightcolor=c["surface"], darkcolor=c["surface"])
 
@@ -708,7 +772,7 @@ class Theme:
         client_rows[0] = bytearray(fx.solid_rows(cw, 1, fx.rgb(c["border"]))[0])
         self._element(style, "Modern.Notebook.client", self._picture("client", cw, ch, client_rows), [],
                       border=(1, 2, 1, 1), sticky="nsew", width=8, height=8)
-        style.layout("TNotebook.Tab", [("Modern.Notebook.tab", {"sticky": "nswe", "children": [
+        style.layout("TNotebook.Tab", [(n("Modern.Notebook.tab"), {"sticky": "nswe", "children": [
             ("Notebook.padding", {"side": "top", "sticky": "nswe", "children": [
                 ("Notebook.label", {"side": "top", "sticky": ""})]})]})])
         # Glide.TNotebook: the chosen tab draws no line of its own; modern.TabGlide draws one that glides
@@ -716,19 +780,14 @@ class Theme:
         self._element(style, "Modern.Notebook.glidetab", tab["normal"], [("selected", tab["normal"]),
                                                                          ("active", tab["active"])],
                       border=px(6), sticky="nsew", width=ts, height=ts)
-        style.layout("Glide.TNotebook.Tab", [("Modern.Notebook.glidetab", {"sticky": "nswe", "children": [
+        style.layout("Glide.TNotebook.Tab", [(n("Modern.Notebook.glidetab"), {"sticky": "nswe", "children": [
             ("Notebook.padding", {"side": "top", "sticky": "nswe", "children": [
                 ("Notebook.label", {"side": "top", "sticky": ""})]})]})])
         self.tab_line = (px(4), under, px(1))  # the line: in from the tab's sides, thick, up from its foot
-        style.layout("TNotebook", [("Modern.Notebook.client", {"sticky": "nswe"})])
-        # Bare.TNotebook: pages only, chosen from a list beside them (Settings).
-        style.layout("Bare.TNotebook", [])
-        style.layout("Bare.TNotebook.Tab", [])
-        style.configure("Bare.TNotebook", padding=0, borderwidth=0, background=c["bg"])
+        style.layout("TNotebook", [(n("Modern.Notebook.client"), {"sticky": "nswe"})])
         style.configure("TNotebook", tabmargins=(0, 0, 0, 0))
         style.configure("TNotebook.Tab", padding=(px(14), px(7)), font=f["base"])
-        # (clam gives the chosen tab other padding, which would set its words lower than the rest; and bold would
-        # make it wider, and move its neighbours.)
+        # (Bold would make the chosen tab wider, and move its neighbours.)
         style.map("TNotebook.Tab", foreground=[("selected", c["text"]), ("active", c["text"])], font=[], padding=[])
 
         style.configure("Sash", sashthickness=px(3))  # (between the cards, whose shadows make up the rest of the gap)
@@ -757,7 +816,7 @@ class Theme:
         self._element(style, "Modern.Treeheading.cell", self._picture("heading", hw, hh, heading_rows(lift[0])),
                       [("active", self._picture("heading_active", hw, hh, heading_rows(lift[1])))],
                       border=(0, 0, 0, 1), sticky="nsew", width=8, height=8)
-        style.layout("Treeview.Heading", [("Modern.Treeheading.cell", {"sticky": "nswe"}), (
+        style.layout("Treeview.Heading", [(n("Modern.Treeheading.cell"), {"sticky": "nswe"}), (
             "Treeheading.padding", {"sticky": "nswe", "children": [
                 ("Treeheading.image", {"side": "right", "sticky": ""}), ("Treeheading.text", {"sticky": "we"})]})])
 
@@ -846,9 +905,12 @@ class Theme:
         for widget in ("Checkbutton", "Radiobutton"):
             # The modern look's check box draws its tick in (see _tick); its pictures are otherwise the same.
             prefix = "DSM" if self.modern and widget == "Checkbutton" else "DS"
+            label = (f"{widget}.label", {"side": "left", "sticky": "nswe"})
+            if self.access.focus:
+                label = (f"{widget}.focus", {"side": "left", "sticky": "w", "children": [
+                    (f"{widget}.label", {"sticky": "nswe"})]})
             style.layout(f"T{widget}", [(f"{widget}.padding", {"sticky": "nswe", "children": [
-                (f"{prefix}.{widget}.indicator", {"side": "left", "sticky": ""}),
-                (f"{widget}.label", {"side": "left", "sticky": "nswe"})]})])
+                (f"{prefix}.{widget}.indicator", {"side": "left", "sticky": ""}), label]})])
 
     # The tick drawing itself into a check box: (how much of the tick, how much of the box's colour), for the
     # pictures shown on the way (while the box has the spare state user1, user2 or user3).
@@ -897,9 +959,9 @@ class Theme:
     def _draw_ticks(self) -> None:
         from .images import checkbox_image
 
-        if not self.modern or self._ticks_for == (self.name, self.scale):
+        if not self.modern or self._ticks_for == (self.name, self.access):
             return
-        self._ticks_for = (self.name, self.scale)
+        self._ticks_for = (self.name, self.access)
         size, gap = self.px(16), self.px(7)
         for img, (tick, fill) in zip(self._tick_pics, self.TICK_STEPS):
             checkbox_image(self.root, size, "check", True, self.c, self.c["bg"], False, gap, img=img, tick=tick,

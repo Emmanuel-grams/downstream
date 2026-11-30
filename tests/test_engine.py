@@ -106,6 +106,81 @@ class DownloadTests(EngineTestCase):
         self.assertFalse(task.resumable)
         self.assertEqual(len(task.segments), 1)
 
+    def asked(self, name: str) -> list[str | None]:
+        """The ranges asked for a file, in order (None: asked for without one)."""
+        return [headers.get("range") for path, headers in self.server.httpd.seen if f"/{name}?" in path]
+
+    def test_a_server_that_sends_one_byte_for_a_range(self):
+        data = payload(400_000, seed=21)
+        task = self.download("/file/400000/onebyte.bin?seed=21&onebyte=1", timeout=15)
+        self.assertDownloaded(task, data)
+        self.assertFalse(task.resumable)
+        self.assertEqual(self.asked("onebyte.bin"), ["bytes=0-", None])  # (and not eight times over)
+        self.mgr.redownload(task)  # the next time, it may know better
+        time.sleep(0.3)
+        self.wait(task)
+        self.assertDownloaded(task, data)
+        self.assertEqual(self.asked("onebyte.bin"), ["bytes=0-", None] * 2)
+
+    def test_cut_off_where_it_cannot_resume(self):
+        self.settings.retry_delay = 1.0
+        data = payload(500_000, seed=22)
+        start = time.monotonic()
+        task = self.download("/file/500000/cut.bin?seed=22&norange=1&drop=200000", timeout=15)
+        self.assertDownloaded(task, data)
+        self.assertEqual(self.asked("cut.bin"), ["bytes=0-", None])
+        self.assertLess(time.monotonic() - start, 1.9)  # (it waits once before starting over, not twice)
+        self.assertTrue(any("closed before the data was complete. The site can't resume, so it starts over. "
+                            "Retrying" in line for _, line in task.log_lines), list(task.log_lines))
+
+    def test_a_site_that_always_hangs_up(self):
+        self.settings.max_retries = 2
+        task = self.download("/file/400000/always.bin?seed=24&norange=1&flaky=1", timeout=15)
+        self.assertEqual(task.status, Status.FAILED)
+        self.assertIn("gave up after 2 retries", task.error)
+        task = self.mgr.create_task(self.server.url("/file/400000/mid.bin?norange=1&drop=100000&seed=25"))
+        self.settings.retry_delay = 30
+        self.mgr.add(task, "now")
+        deadline = time.monotonic() + 10
+        while task.retry_at is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual((task.problem, task.resumable), ("cut", False))
+        self.mgr.pause(task)
+
+    def test_what_stopping_would_lose(self):
+        for name, options, loses in (("no", "norange=1&", True), ("yes", "", False)):
+            task = self.mgr.create_task(self.server.url(f"/file/2000000/{name}.bin?{options}seed=26&rate=400000"),
+                                        connections=1)
+            self.assertEqual(task.lost_if_stopped, 0, "not started")
+            self.mgr.add(task, "now")
+            deadline = time.monotonic() + 10
+            while task.downloaded < 200_000 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertEqual(task.lost_if_stopped > 100_000, loses)
+            self.mgr.pause(task)
+            self.assertEqual(task.lost_if_stopped, 0, "already stopping")
+            self.wait(task)
+            self.assertEqual((task.status, task.lost_if_stopped), (Status.PAUSED, 0))
+        task = self.download("/file/5000/done.bin?norange=1")
+        self.assertEqual((task.resumable, task.lost_if_stopped), (False, 0), "it's complete")
+
+    def test_reserving_space_writes_nothing(self):
+        # (truncate() would write all of it: 5 GB of zeros, with the server's connection waiting)
+        task = self.mgr.create_task(self.server.url("/file/10/big.bin"))
+        os.makedirs(task.folder, exist_ok=True)
+        task.size, task.resumable = 5 * 1024 ** 3, True
+        start = time.perf_counter()
+        task._open_file(create=True)
+        self.addCleanup(task._close_file)
+        self.assertLess(time.perf_counter() - start, 1.0)
+        self.assertEqual(os.fstat(task._file.fileno()).st_size, 5 * 1024 ** 3)
+        if os.name == "nt":
+            from ctypes import c_wchar_p, windll, wintypes
+
+            windll.kernel32.GetCompressedFileSizeW.restype = wintypes.DWORD
+            on_disk = windll.kernel32.GetCompressedFileSizeW(c_wchar_p(task.part_path), None)
+            self.assertLess(on_disk, 10 * 1024 ** 2)
+
     def test_unknown_length(self):
         data = payload(300_000)
         task = self.download("/file/300000/s.bin?norange=1&nolength=1")
@@ -162,6 +237,70 @@ class DownloadTests(EngineTestCase):
         self.assertEqual(task.filename, "data (1).bin")
         with open(os.path.join(folder, "data.bin"), "rb") as f:
             self.assertEqual(f.read(), b"keep me")
+
+    def test_a_web_page_instead_of_the_file(self):
+        self.server.httpd.pages["/html/game.7z"] = "\n <!doctype html><title>Please wait</title>"
+        task = self.download("/html/game.7z")
+        self.assertEqual((task.status, task.problem), (Status.FAILED, "page"))
+        self.assertEqual(task.error, "The site sent a web page instead of the file")
+        self.assertFalse(os.path.exists(task.part_path), "nothing of it is kept")
+        self.assertFalse(any("Retrying" in m for _, m in task.log_lines), "trying again wouldn't help")
+        # a page that's meant to be one is downloaded, and so is a file the server has the wrong type for
+        for name in ("page.html", "readme.txt", "www.example.org", "Python_3.12", "get.php"):
+            self.server.httpd.pages[f"/html/{name}"] = "<html>hello</html>"
+            self.assertEqual(self.download(f"/html/{name}").status, Status.COMPLETED, name)
+        task = self.download("/file/50000/wrong.zip?seed=71&ctype=text/html&head=504b0304")
+        self.assertDownloaded(task, with_head(payload(50_000, seed=71), "504b0304"))
+
+    def test_a_page_never_replaces_what_is_downloaded(self):
+        data = payload(2_000_000, seed=72)
+        self.server.httpd.pages["/html/e.zip"] = "<html>This link has expired</html>"
+        task = self.mgr.create_task(self.server.url("/file/2000000/e.zip?seed=72&rate=300000"), connections=2)
+        self.mgr.add(task, "now")
+        deadline = time.monotonic() + 10
+        while task.downloaded < 200_000 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.mgr.pause(task)
+        self.wait(task)
+        got, url, size = task.downloaded, task.url, os.path.getsize(task.part_path)
+        task.url = self.server.url("/html/e.zip")
+        self.mgr.resume(task)
+        self.wait(task)
+        self.assertEqual((task.status, task.problem), (Status.FAILED, "page"))
+        self.assertEqual((task.downloaded, os.path.getsize(task.part_path)), (got, size), "it's all still there")
+        self.mgr.close()  # (and what went wrong is remembered)
+        self.mgr = self.make_manager()
+        task = self.mgr.tasks[0]
+        self.assertEqual((task.status, task.problem, task.error),
+                         (Status.FAILED, "page", "The site sent a web page instead of the file"))
+        task.url = url.replace("&rate=300000", "")
+        self.mgr.resume(task)
+        self.wait(task)
+        self.assertDownloaded(task, data)
+        self.assertFalse(any("Starting over" in m for _, m in task.log_lines))
+        self.assertEqual((task.error, task.problem), ("", ""))
+
+    def test_why_it_is_trying_again(self):
+        self.settings.retry_delay, self.settings.max_retries = 0.3, 1
+        for status, text, problem in ((503, "The site is busy or limits downloads (503)", "busy"),
+                                      (429, "The site says there were too many requests (429)", "busy"),
+                                      (502, "The site's server has a problem (502)", "server"),
+                                      (522, "The site's server isn't answering (522)", "server")):
+            with self.subTest(status):
+                task = self.mgr.create_task(self.server.url(f"/status/{status}"))
+                self.mgr.add(task, "now")
+                deadline = time.monotonic() + 5
+                while task.retry_at is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual((task.error, task.problem, task.attempt), (text, problem, 1))
+                self.wait(task)
+                self.assertEqual(task.error, f"{text} (gave up after 1 retry)")
+        task = self.download("/status/403")
+        self.assertEqual((task.status, task.problem), (Status.FAILED, "denied"))
+        task = self.mgr.create_task("http://127.0.0.1:9/nothing-there.zip")
+        self.mgr.add(task, "now")
+        self.wait(task, 30)
+        self.assertIn(task.problem, ("reset", "network"))
 
     def test_flaky_connections(self):
         data = payload(2_000_000, seed=7)
@@ -356,6 +495,57 @@ class DownloadTests(EngineTestCase):
         self.mgr.start_queue()
         self.wait(task)
         self.assertDownloaded(task, payload(1000))
+
+
+@unittest.skipUnless(os.name == "nt", "Windows' certificate stores")
+class CertificateTests(unittest.TestCase):
+    """Old certificates left in Windows' stores made sites with good ones fail."""
+
+    def setUp(self):
+        import ssl
+
+        from downstream.engine import http
+
+        self.http, self.ssl = http, ssl
+        self.stored = [der for store in ("CA", "ROOT") for der, kind, _ in ssl.enum_certificates(store)
+                       if kind == "x509_asn"]
+
+    def test_when_a_certificate_ends(self):
+        read = 0
+        for der in set(self.stored):
+            ctx = self.ssl.SSLContext(self.ssl.PROTOCOL_TLS_CLIENT)
+            try:
+                ctx.load_verify_locations(cadata=der)
+                (known,) = ctx.get_ca_certs()
+            except (self.ssl.SSLError, ValueError):
+                continue
+            self.assertEqual(self.http.valid_until(der), self.ssl.cert_time_to_seconds(known["notAfter"]),
+                             known["subject"])
+            read += 1
+        self.assertGreater(read, 10)
+
+    def test_what_cannot_be_read(self):
+        der = self.stored[0]
+        for bad in (b"", b"\x30", b"\x30\x82", der[:40], der[:100], b"\xff" * 300, b"\x30\x84\xff\xff\xff\xff" + der):
+            self.assertIsNone(self.http.valid_until(bad))
+
+    def test_expired_ones_are_left_out_and_the_rest_kept(self):
+        now = time.time()
+        ctx = self.http._new_tls_context()
+        kept = set(ctx.get_ca_certs(binary_form=True))
+        usual = set(self.ssl.create_default_context().get_ca_certs(binary_form=True))
+        self.assertEqual(kept, {der for der in usual if self.http.valid_until(der) > now})
+        self.assertGreater(len(kept), 10)
+
+    def test_it_still_checks(self):
+        ctx = self.http.tls_context(True)
+        self.assertTrue(ctx.check_hostname)
+        self.assertEqual(ctx.verify_mode, self.ssl.CERT_REQUIRED)
+        self.assertGreaterEqual(ctx.minimum_version, self.ssl.TLSVersion.TLSv1_2)
+        self.assertEqual(ctx.options, self.ssl.create_default_context().options)
+        # (not Python 3.13's stricter rules, which refuse certificates that browsers take)
+        self.assertEqual(ctx.verify_flags, self.ssl.VerifyFlags.VERIFY_X509_TRUSTED_FIRST)
+        self.assertEqual(self.http.tls_context(False).verify_mode, self.ssl.CERT_NONE)
 
 
 class SocksTests(EngineTestCase):

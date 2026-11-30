@@ -15,6 +15,11 @@ sites. Rough sizes from the planning list.
 - **Installer:** Inno Setup to build it. See *Installer rollout* below. (Updates came in 1.20.0, from the
   GitHub releases, signed: see `downstream/updates.py` and README > Making a release.)
 - **SFTP:** the paramiko package (and its cryptography dependency, about 10 MB).
+- **Tk 9 and Python 3.14:** 1.25 is built with Python 3.13, the last with Tk 8.6 (security fixes until October 2029).
+  Tk 9 draws and scales differently, so both looks need going over.
+- **Screen readers:** Tk tells Windows' UI Automation nothing about its widgets, so Narrator and NVDA can't read the
+  windows (notifications can be read aloud since 1.24.0). Doing it properly means a UI Automation provider for the
+  list, the buttons and the fields, by hand, or another toolkit.
 - **File-host pages** (the "wait 30 seconds, then download" sites): needs trying on real sites, one by one.
 
 ## Design
@@ -62,6 +67,11 @@ Since 1.19.0 the interface's text can come from translation tables, but no trans
 Taken out of the app in 1.15.0. Installing it meant turning on Developer mode and loading an unpacked
 folder in each browser, which isn't fit for everyone. It comes back once it can be installed from the
 browsers' stores.
+
+Until then (since 1.22.0), Downstream takes downloads from extensions made for aria2, such as Aria2 Explorer, through
+the part of aria2's JSON-RPC they use: `downstream/integration/aria2.py`, off until turned on in Settings > Browser.
+Their author controls them, their setup has a few steps, and their cookies come without the scope the browser gave
+them; our own extension does better on all three.
 
 ### Where it is now
 

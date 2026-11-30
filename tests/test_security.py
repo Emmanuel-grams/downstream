@@ -158,6 +158,7 @@ class SavedLoginTests(EngineTestCase):
 @unittest.skipUnless(sys.platform == "win32", "the zone mark is an NTFS stream")
 class MarkOfTheWebTests(EngineTestCase):
     def test_finished_downloads_are_marked(self):
+        self.settings.guard_local = False  # (a web page's link to this PC)
         task = self.download("/file/50000/marked.zip", referer="https://example.com/page")
         self.assertDownloaded(task, payload(50_000))
         mark = quarantine.read_mark(task.path)
@@ -170,8 +171,13 @@ class MarkOfTheWebTests(EngineTestCase):
             f.write(b"test")
         quarantine.mark_downloaded(path, "https://me:pw@files.example.com/file.bin?x=1")
         mark = quarantine.read_mark(path)
-        self.assertIn("HostUrl=https://files.example.com/file.bin?x=1", mark)
+        self.assertIn("HostUrl=https://files.example.com/file.bin", mark)
         self.assertNotIn("pw", mark)
+        self.assertNotIn("x=1", mark, "nor codes in the address")
+        quarantine.mark_downloaded(path, "https://files.example.com/file.bin", "https://example.com/", say_where=False)
+        mark = quarantine.read_mark(path)
+        self.assertIn("ZoneId=3", mark)
+        self.assertNotIn("example.com", mark)
 
     def test_a_file_windows_security_removes_fails_the_download(self):
         with mock.patch.object(task_module, "mark_downloaded",

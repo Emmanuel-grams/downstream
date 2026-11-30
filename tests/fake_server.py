@@ -3,6 +3,8 @@
 GET /file/<size>[/<name>]?options
     seed=N        content seed (default 1)
     norange=1     ignore Range headers (always 200, whole body)
+    onebyte=1     no Range support, and one from 0 on gets the first byte only (of what's said to be all)
+    drop=N        the first request for this URL is cut off at byte N
     nolength=1    chunked transfer, no Content-Length
     rate=N        bytes per second per connection
     flaky=P       drop the connection with probability P per 16 KB chunk
@@ -104,7 +106,7 @@ class _Handler(BaseHTTPRequestHandler):
             total = len(data)
             start, end, status = 0, total - 1, 200
             rng = self.headers.get("Range")
-            if rng and not q.get("norange"):
+            if rng and not (q.get("norange") or q.get("onebyte")):
                 m = re.match(r"bytes=(\d+)-(\d*)", rng)
                 start = int(m.group(1))
                 end = int(m.group(2)) if m.group(2) else total - 1
@@ -125,7 +127,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self.send_header("ETag", q["etag"])
             if status == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
-            if not q.get("norange"):
+            if not (q.get("norange") or q.get("onebyte")):
                 self.send_header("Accept-Ranges", "bytes")
             chunked = bool(q.get("nolength"))
             if chunked:
@@ -134,7 +136,13 @@ class _Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(end - start + 1))
             self.end_headers()
 
+            if q.get("onebyte") and rng:
+                self.wfile.write(data[:1])
+                self.close_connection = True
+                return
+
             rate = int(q.get("rate", 0))
+            drop = int(q.get("drop", -1))
             flaky = float(q.get("flaky", 0))
             hang = int(q.get("hang", -1))
             rnd = random.Random()
@@ -144,6 +152,13 @@ class _Handler(BaseHTTPRequestHandler):
                 if flaky and rnd.random() < flaky:
                     self.close_connection = True  # hang up mid-body
                     return
+                if 0 <= drop <= pos:
+                    with srv.lock:
+                        first = self.path not in srv.hung
+                        srv.hung.add(self.path)
+                    if first:
+                        self.close_connection = True
+                        return
                 if 0 <= hang <= pos:
                     with srv.lock:
                         first = self.path not in srv.hung

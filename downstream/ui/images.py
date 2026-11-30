@@ -24,6 +24,8 @@ def blend(fg: str, bg: str, a: float) -> str:
 
 def render(img: tk.PhotoImage, width: int, height: int, bg: str, shader: Shader, n: int = 4) -> tk.PhotoImage:
     img.blank()
+    if (img.width(), img.height()) not in ((width, height), (0, 0)):  # (redrawn at another size)
+        img.configure(width=width, height=height)
     bg_rgb = _rgb(bg)
     rows: list[str] = []
     transparent: list[tuple[int, int]] = []

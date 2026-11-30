@@ -1,8 +1,8 @@
 # Downstream
 
 A download manager for Windows 10/11. It splits each file across several parallel connections,
-pauses and resumes (even after restarting the PC), and runs a queue with a scheduler. A browser
-extension is in the works (see [Downloads from your browser](#downloads-from-your-browser)).
+pauses and resumes (even after restarting the PC), and runs a queue with a scheduler. It can take over
+your browser's downloads (see [Downloads from your browser](#downloads-from-your-browser)).
 
 It comes as a single program file, `Downstream.exe`, which runs without Python: get the newest from
 the [releases page](https://github.com/Emmanuel-grams/downstream/releases/latest), or build it into
@@ -21,7 +21,7 @@ unsigned programs packed this way. If yours does, rebuild it from source (see be
 with Python.
 
 **From source:** you need Python 3.10 or newer from python.org, with "tcl/tk" ticked (it is by
-default). It was built and tested on Python 3.12.
+default). It's built and tested on Python 3.13.
 
 - Double-click **`Downstream.pyw`** (or `run.bat`). No console window appears.
 - Or, from a terminal in this folder:
@@ -70,6 +70,18 @@ switch between them.
 - Up to 32 connections per file, with dynamic splitting: when a connection finishes its piece,
   the largest piece still in progress is split in two and the new half gets a fresh connection.
   Every connection stays busy until the end.
+- **Automatic connections** (the default): Downstream works out how many each download should have.
+  - It starts with a number that suits the file, whether the server can send parts of it, how fast your
+    internet connection has been lately, and what suited the same server earlier. The Add window says
+    what it recommends.
+  - While downloading, it tries a few more and keeps them if everything gets faster. If not, it goes back,
+    and sees whether fewer do as well. It tries again now and then, and at once when your speed changes.
+  - Several downloads at once take turns, and only what makes all of them together faster counts, so they
+    don't outbid each other.
+  - When a site refuses a connection, it settles for what the site allows and remembers that for a while.
+    If a site turns the whole download away, the next tries use fewer connections, then one.
+  - Or choose the number yourself, from 1 to 32: for every download in Settings > Connection, or for one in
+    the Add window or its Properties, even while it downloads.
 - Pause and resume, including after closing the app or a crash. Progress is saved every few
   seconds, and positions are never saved ahead of the data on disk.
 - Before resuming, the server's size, ETag and Last-Modified are checked. If the file changed on
@@ -82,6 +94,14 @@ switch between them.
   with the same certificate checks as https.
 - Some servers limit connections per client (they answer 503, 429 or 403). Downstream notices this
   and carries on with fewer connections.
+- While a download waits to try again, the list and the details pane say why ("Retrying in 8s · The site
+  is busy or limits downloads (503)"), with what may help. Some failures offer **Open in browser**.
+- A web page sent instead of the file (a sign-in page, or "this link has expired") is recognised: the
+  download stops and says so, rather than saving the page, and what's already downloaded is kept.
+- A site that can't resume and hangs up midway is asked again for the whole file without a byte range, as a
+  browser asks: some servers answer a range with its first byte and stop there.
+- Before pausing such a download, stopping its queue, quitting or updating would lose what it has, Downstream
+  asks, and can pause just the others. (A schedule, a data cap or Windows shutting down stops it all the same.)
 - Automatic retries with growing waits, honouring `Retry-After`. A connection that goes silent is
   dropped and reopened at the same byte: after 3 seconds while the others are still receiving, or
   10 seconds if they've all gone quiet (then it's more likely the network).
@@ -118,22 +138,26 @@ switch between them.
   checked as soon as it finishes. MD5 and SHA-1 catch damaged files but not deliberate tampering;
   use SHA-256 when a site offers it.
 - Disk space is checked first, and again while downloading: a download stops with 256 MB still
-  free, so it can't fill the disk. Partial files (`.dspart`) are sparse, so starting a large
-  download doesn't stall the disk.
+  free, so it can't fill the disk. Partial files (`.dspart`) are sparse and nothing is written to
+  reserve their space, so a large download starts at once and is written to the drive once.
 - Custom headers, cookies, referer, username and password, user agent, and proxy (Windows
   settings, none, or custom).
 - **Saved logins:** tick **Remember this login for the site** when adding a download (under Show
   advanced options), or add one in **Settings > Logins**. A download from that site, or one of its
-  subdomains, then uses it unless it has its own, and the Add download window fills it in. The
-  password is encrypted for your Windows account, and is sent only to the download's own site.
+  subdomains, then uses it unless it has its own, and the Add download window fills it in. It's
+  encrypted for your Windows account, and sent only to the download's own site, and only encrypted (https,
+  ftps) unless you allow that login to be sent otherwise.
 - SOCKS5 proxies, such as Tor or an SSH tunnel: enter `socks5h://127.0.0.1:9050` as a custom proxy
   (with `user:password@` if it needs them). With `socks5h://` the proxy looks up each site's name,
   so nothing about the sites leaves through your own DNS; with `socks5://` Downstream looks names up
   itself. An address that isn't a SOCKS5 proxy, or a refused password, stops the download at once
   with a message saying so, rather than retrying.
-- You can turn off TLS certificate checks to get past a site with a broken or expired
-  certificate. They turn back on every time Downstream starts, so they can't stay off by
-  accident.
+- Servers' certificates are checked against the ones Windows trusts. Expired ones left in Windows' stores are
+  ignored, so they can't fail a site whose own certificate is fine.
+- A site whose certificate really is broken can be trusted for one download (in its Properties), until
+  Downstream closes. Saved logins aren't sent then. It can't be turned off for everything.
+- Links that start with `http://` are tried over https first (Settings > Advanced). If the site has no https,
+  the details pane says "not encrypted".
 - **Refresh address:** if a link expires, paste a new one into Properties. Progress is kept when
   it points to the same file.
 - **Mirrors:** a download can have other addresses for the same file (in its Properties, one per
@@ -232,7 +256,7 @@ switch between them.
     - It's laid out to Windows' own design guidelines and the accessibility ones (WCAG 2.2 AA): text of at
       least 12 pixels that holds 4.5:1 against what it stands on, control outlines that hold 3:1, one
       colour for the main button of each window, and buttons in Windows' order. Settings lists its pages
-      down the side, and every window fits a 1366 x 768 screen.
+      down the side, with a search over them, and every window fits a 1366 x 768 screen.
     - Menus fade and slide in, and fade out when they close.
       - Their highlight glides from item to item.
       - Items reveal the gradient near the pointer, and ripple when pressed.
@@ -274,8 +298,9 @@ switch between them.
       It doesn't play when Downstream starts hidden at sign-in.
     - The moving effects and the startup animation can each be turned off. The look stays; it just
       holds still.
-  - **Legacy:** the original flat look. Switching between looks is instant and keeps your
-    selection, filter and search.
+  - **Legacy:** the original flat look: square, quiet and still, in its own colours and smaller type. Its windows are
+    laid out as the modern look's are, so everything is in the same place in both.
+  - Switching between looks is instant and keeps your selection, filter and search.
 - Notifications look the same in either look.
 - The version is at the right end of the status bar. Click it, or use **Help > About**, for
   **Settings > About**: the version, the look in use, the Python and Windows versions, and where
@@ -286,12 +311,26 @@ switch between them.
 
 ## Downloads from your browser
 
-The browser extension, which handed every download started in a browser over to Downstream, is work
-in progress. It's out of the app for now, because installing it meant turning on Developer mode in
-each browser. It comes back once it can be installed from the browsers' stores; the plan is in
-`ROADMAP.md`. Its source stays in `browser_extension\`.
+**With an extension.** Downstream understands extensions made for aria2, another download program, such as
+[Aria2 Explorer](https://chromewebstore.google.com/detail/aria2-explorer/mpkodccbngfoacfalldjimigbofkhgjn)
+for Chrome, Edge, Comet and other Chromium browsers. It isn't part of Downstream, and like any extension
+that catches downloads it can see the sites you visit and their cookies. Settings > Browser has the steps:
+1. Tick **Accept downloads from the extension**, and add the extension to the browser.
+2. In the extension's options, put Downstream's **RPC URL** and **Secret Key** in the first entry of its
+   Download Engine List.
+3. Set the download size it catches to 0 MB (it starts at 100), and press Save there.
+4. **Try it** opens a small test file in your browser, and Settings says whether the extension handed it
+   over, and what to check if it didn't.
 
-Until then, to get a link from the browser into Downstream:
+If Downstream isn't running, the extension lets the browser download the file itself. It passes on the
+address, so a download made by submitting a form, or a link that works only once, can fail; files a page
+makes by itself stay in the browser.
+
+Downstream's own extension is work in progress: it's out of the app until it can be installed from the
+browsers' stores, as installing it meant turning on Developer mode in each browser. The plan is in
+`ROADMAP.md`, and its source in `browser_extension\`.
+
+**Without an extension:**
 - **Copy it.** With clipboard watching on (Settings > Downloads), copying a link to a `.zip`, `.iso`,
   `.mp4` and so on makes Downstream offer to download it. Right-click a link and choose **Copy link
   address**.
@@ -303,9 +342,28 @@ Until then, to get a link from the browser into Downstream:
   download window, and paste the site's cookies into **Cookies** and the page you came from into
   **Referer**.
 
-If you loaded the extension into a browser before, remove it from the browser's extensions page.
+If you loaded Downstream's own extension into a browser before, remove it from the browser's extensions page.
 Downstream no longer answers it, so that browser keeps its downloads. You can then delete
 `%APPDATA%\Downstream\browser_extension`.
+
+## Accessibility
+
+Settings > Accessibility (or View > Accessibility) has these, for both looks and both themes. They apply at
+once.
+
+- **Size of text and buttons:** 100%, 110%, 125% or 150%, as far as your screen has room for every window.
+- **Contrast:** higher (7:1 for text, and edges around everything), standard, or the same as Windows: higher
+  while one of its contrast themes is on.
+- **Blue and orange instead of green and red**, which common kinds of colour blindness confuse.
+- **Underline links.**
+- **Reduce movement:** no fades, moving colours or startup animation. The same as Windows' "Animation
+  effects" unless you choose.
+- **A thick outline around what the keyboard is on,** check boxes and links included.
+- **Notifications** can stay for 10 or 20 seconds or until you close them (Esc in the main window), and be
+  **read aloud** with Windows' own voice.
+
+Downstream's windows are drawn with Tk, which tells screen readers little about what's in them, so Narrator
+and NVDA can't read the download list. Reading notifications aloud is there partly for that.
 
 ## Keyboard
 
@@ -320,6 +378,7 @@ Downstream no longer answers it, so that browser keeps its downloads. You can th
 | Ctrl+H | Check the file's MD5 and SHA-256 |
 | Ctrl+Up / Ctrl+Down | Move in the queue |
 | Ctrl+F, Ctrl+A, Ctrl+C | Search, select all, copy the address |
+| Esc | Close the notifications |
 | Ctrl+, / Ctrl+Q | Settings / quit |
 
 ## Where things are kept
@@ -327,7 +386,8 @@ Downstream no longer answers it, so that browser keeps its downloads. You can th
 `%APPDATA%\Downstream` holds:
 - `settings.json`
 - `downloads.json`, the list and resume positions. Addresses, cookies, passwords, errors and each
-  download's log are encrypted for your Windows account.
+  download's log are encrypted for your Windows account. It also holds the fastest your internet connection
+  has been lately, for automatic connections. (What suits each server is only remembered until you quit.)
 - `usage.json`, how much was downloaded each day and how many downloads finished (about the last 13
   months), for the data cap and the statistics. No addresses or names.
 - `pairing.key`, the key that guards the local API (keep it private)
@@ -348,6 +408,27 @@ Unfinished downloads sit next to their final name as `name.ext.dspart`.
 
 ## Security and privacy
 
+**Hiding your IP address** (Settings > Privacy)
+- A site sees the address a connection comes from, so it takes a computer in between to hide yours. Downstream has
+  none of its own. It can send every download, and its own update check, through:
+  - **Tor:** Tor Browser or the Tor service on this PC, with at most 4 connections per download (Tor's relays are
+    run by volunteers). Sites' names are looked up by Tor.
+  - **A proxy** (Settings > Connection). With a SOCKS5 one, names are looked up at its end.
+  - **One network connection only,** such as your VPN's. Each download is tied to it. (Windows looks the names up,
+    so use a VPN that covers that too, as most do.)
+- While that way out isn't there, downloads wait. They never go out another way. FTP can't go through Tor or a
+  proxy, so those downloads don't start.
+- **Check what sites see** looks up your address (IPv4 and IPv6), and the place and provider that go with it, and
+  compares it with what they saw before: check, connect your VPN, and check again. It says if only one of the
+  two addresses changed. Addresses are dots until you press **Reveal**, and are forgotten when Downstream closes.
+  It asks ipinfo.io (and for Tor, the Tor Project's check.torproject.org), only when you press it.
+- **Private requests** send no cookies from your browser, saved logins, referring page, or headers that tell one
+  browser from another, and give the browser name that every Tor Browser gives. What you type for a download is
+  still sent.
+- What this can't hide: that you're signed in, if you type a login; that it's a download manager (the way a secure
+  connection is set up differs from a browser's); and anything from whoever runs the VPN or proxy, who sees your
+  address and which sites you use.
+
 **Downloaded files**
 - Every finished file goes through Windows' Attachment Manager, as in Chrome and Edge. It gets the
   "Mark of the Web" (`ZoneId=3`, the address it came from, any user name and password removed),
@@ -358,6 +439,11 @@ Unfinished downloads sit next to their final name as `name.ext.dspart`.
 - Invisible right-to-left characters are removed from file names. Otherwise a program named
   `photo` + (right-to-left mark) + `gpj.exe` would show in Explorer as `photoexe.jpg`. Folder
   separators and reserved names (`CON`, `NUL`, …) are removed too.
+- Names Windows acts on when their folder is merely opened (`desktop.ini`, shortcuts, `.library-ms`, …) are
+  changed, as browsers do: a shortcut becomes `name.lnk.download`.
+- The mark doesn't hold what follows a `?` in the address, where codes meant for you go. It can leave out
+  the address altogether (Settings > Privacy).
+- Links inside archives aren't extracted: a file written through one could land anywhere.
 
 **What each server sees**
 - Cookies keep the scope the browser gave them (domain, path, https-only). Each request,
@@ -367,6 +453,9 @@ Unfinished downloads sit next to their final name as `name.ext.dspart`.
   redirect leads elsewhere, and come back only if it leads back.
 - A redirect from `https` down to plain `http` is refused, so nothing (and no file) travels
   where it could be read or tampered with.
+- A site on the internet can't lead a download to a device on your own network (a router, say), by a redirect, a
+  link, or a name that comes to mean a local address.
+- Windows' proxy script ("Use setup script") is followed. FTP, which can't use a proxy, doesn't go round one.
 - The Referer header follows the browser's default rule: the full page address to the same site,
   only the site's name elsewhere, nothing from `https` to `http`.
 
@@ -375,14 +464,24 @@ Unfinished downloads sit next to their final name as `name.ext.dspart`.
   the local port (Settings > Advanced).
 - It listens only on `127.0.0.1`. Every request must carry a custom header, which a web page
   can't send without a CORS preflight, and Downstream refuses every preflight. It refuses any
-  `Host` header other than its own (this blocks DNS rebinding), and, while the browser extension is
-  out of the app, every request from a browser extension. This was checked in a real browser: a
-  web page could not add a download.
+  `Host` header other than its own (this blocks DNS rebinding), and, while Downstream's own extension is
+  out of the app, every request from a browser extension but the ones below. This was checked in a real
+  browser: a web page could not add a download.
 - **The key:** Downstream makes a random key, `pairing.key`. Adding downloads and the other actions
   require it, so other programs and other Windows accounts on the same PC can't use the API.
 - Before it hands over a link, a second launch asks the running Downstream to prove it holds the
   key (an HMAC of a random challenge, which doesn't reveal the key), so something else listening
   on the port gets no links and no key.
+
+**Extensions made for aria2**
+- Off until you tick the box in Settings > Browser. Then `POST /jsonrpc` on the local port answers requests that
+  come from a browser extension (by their `Origin`, which a web page can't fake) and carry the secret shown
+  there. It's a secret of its own: it opens nothing else, and **Generate new secret** ends the old one.
+- An extension can add a download, with its address, file name, referring page, cookies and request headers.
+  It can't choose the folder, see your list, or pause, change or remove anything. It can ask how many
+  downloads are running and how fast, and how the ones it added are doing.
+- The cookies and headers it sends go only to the download's own site.
+- The secret isn't stored: it's worked out from `pairing.key` and a random value in `settings.json`.
 
 **Updates**
 - An update is installed only if it's signed with Downstream's release key (Ed25519). The app carries
@@ -396,9 +495,12 @@ Unfinished downloads sit next to their final name as `name.ext.dspart`.
   certificates, even when they're turned off for downloads.
 
 **Saved data**
-- Download addresses (which often contain one-time access codes), cookies, passwords, custom
-  headers, errors and each download's log are encrypted with Windows DPAPI for your account. So
-  is a proxy password in `settings.json`.
+- Download addresses (which often contain one-time access codes), file names, folders, cookies, passwords,
+  custom headers, errors and each download's log are encrypted with Windows DPAPI for your account. So are saved
+  logins and a proxy password in `settings.json`. (File names and folders aren't with `DOWNSTREAM_HOME` set, so
+  a USB stick works on other PCs, or with that turned off in Settings > Privacy.)
+- Links you copy are only watched if you turn that on, and not when a password manager marks what it copies as
+  private. Notifications needn't name the file.
 - DPAPI protects against other accounts and against someone reading the disk. It doesn't protect
   against malware running as you, which could read anything you can, including `pairing.key`.
 
@@ -406,8 +508,13 @@ Unfinished downloads sit next to their final name as `name.ext.dspart`.
 - `Downstream.exe` isn't code-signed. That needs a code-signing certificate, which is bought in a
   publisher's name. So Windows warns the first time, and nobody can check the file is the one you
   built.
-- Security fixes in the Python runtime inside the .exe arrive with the next release built on a newer
-  Python.
+- Security fixes in the Python and OpenSSL inside the .exe arrive with the next release built on a newer
+  Python (3.13.17 with OpenSSL 3.5 as of 1.25).
+- Any account on the PC can replace a program in a folder it may write to. Folders made at the top of a drive
+  other than C: usually allow that: keep `Downstream.exe` in your own user folder, or one only you can change.
+- Windows looks beside a program for some of its libraries before Downstream's own code runs (from then on it
+  loads them from Windows' folder). Keep `Downstream.exe` in a folder of its own, not in Downloads.
+- Anything Aria2 Explorer or another extension sees: it's made by others, and handles your links and cookies.
 
 ## Tests
 
@@ -415,10 +522,10 @@ Unfinished downloads sit next to their final name as `name.ext.dspart`.
 python -m unittest discover -s tests -t .
 ```
 
-There are 299 tests. Most run against a local test server that imitates difficult servers: no
-range support, no length, dropped connections, a cap on connections, throttling, connections that
-go silent, redirects, `Content-Disposition`, files with no name, and files that change between
-pause and resume. The security tests check:
+There are 449 tests. Most run against a local test server that imitates difficult servers: no
+range support (or a wrong idea of it), no length, dropped connections, a cap on connections, throttling,
+connections that go silent, redirects, `Content-Disposition`, files with no name, and files that change
+between pause and resume. The security tests check:
 - what reaches a second site after a redirect;
 - cookie scope;
 - refused https-to-http redirects;
@@ -426,6 +533,12 @@ pause and resume. The security tests check:
 - pairing;
 - encryption of saved data;
 - the full-disk stop.
+
+Hiding your address is tried with a stand-in for Tor, and on one network connection: nothing may reach the test
+server while the way out is missing.
+
+Automatic connections are tried on simulated links of many kinds (fast, slow, noisy, shared, changing, and
+servers that refuse), and the accessibility colours are measured, colour blindness included.
 
 The menu tests open real menus on screen for a moment, to check the keyboard, submenus, clicks
 and where menus open near the screen edge. They run twice: once on the legacy look's menus and once
@@ -501,8 +614,8 @@ creates the GitHub release `v<VERSION>` with it and the .exe, using the GitHub C
 - HTTP, HTTPS, FTP and FTPS only: no SFTP, BitTorrent, or saving videos from streaming sites. FTP
   doesn't go through a custom proxy (a download that would is stopped, with a message, rather than
   sent around it).
-- No browser extension for now (see [Downloads from your browser](#downloads-from-your-browser)).
-  Links come in by copying, pasting or adding them, so a download that only exists after clicking a
-  button, or that needs you signed in, takes a little more work.
+- No browser extension of its own for now; extensions made for aria2 can be used instead (see
+  [Downloads from your browser](#downloads-from-your-browser)). Downloads made by submitting a form stay out of
+  reach of either.
 - It is designed for Windows. It runs on macOS and Linux with Tk, but the Windows extras (tray
   icon, shortcuts, keep awake, shutdown, DPAPI, start at sign-in) do nothing there.

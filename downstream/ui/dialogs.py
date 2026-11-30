@@ -17,15 +17,16 @@ from pathlib import Path
 from tkinter import filedialog, ttk
 from typing import TYPE_CHECKING
 
-from .. import APP_NAME, VERSION, browsers, clock, grabber, i18n, shortcuts, updates, winapi
+from .. import APP_NAME, VERSION, browsers, clock, grabber, i18n, privacy, shortcuts, updates, winapi
 from ..categories import CATEGORY_NAMES, category_for
-from ..config import Settings, data_dir, site_of
-from ..engine import http
+from ..config import PRIVATE_USER_AGENT, Settings, data_dir, is_encrypted, site_of
+from ..engine import http, route
 from ..engine.errors import DownloadError
-from ..engine.task import CHECKSUM_TYPES, WHEN_DONE, Status, compute_checksum
+from ..engine.task import CHECKSUM_TYPES, IDENTIFYING, WHEN_DONE, Status, compute_checksum
+from ..engine.tuner import MOST, STEPS
 from ..hashes import NAMES as HASH_NAMES
 from ..hashes import Cancelled, compute_hashes, parse_hash
-from ..integration import BROWSER_EXTENSION
+from ..integration import BROWSER_EXTENSION, aria2
 from ..util import (
     existing_ancestor,
     expand_pattern,
@@ -41,8 +42,9 @@ from ..util import (
     sanitize_filename,
 )
 from ..winapi import protect_secret, unprotect_secret
-from . import fx
-from .widgets import Dialog, ask_yes_no, make_button, make_notebook, order_buttons, show_message
+from . import access, fx
+from .settings_search import SettingsSearch
+from .widgets import Dialog, SideNav, ask_yes_no, make_button, make_notebook, order_buttons, show_message
 
 if TYPE_CHECKING:
     from .main_window import App
@@ -62,6 +64,16 @@ def parse_speed(text: str) -> int:
     return parse_size(text.replace("/s", "").replace("ps", ""))
 
 
+def browser_name(exe: str) -> str:
+    """A program on this PC, as people call it."""
+    if not exe:
+        return "a browser"
+    for b in browsers.installed_browsers():
+        if b.owns(exe):
+            return b.name
+    return Path(exe).stem.capitalize()
+
+
 def release_date(iso: str) -> str:
     """GitHub's "2026-11-26T12:00:00Z" as "November 26, 2026" on this PC's calendar ("" if it can't be read)."""
     try:
@@ -78,6 +90,32 @@ def int_value(var: tk.Variable, lo: int, hi: int, default: int) -> int:
         return default
 
 
+# The number of connections, as it's chosen: a list to pick from, or any number typed in.
+AUTOMATIC = "Automatic"
+CONNECTION_CHOICES = [AUTOMATIC] + [str(n) for n in STEPS]
+
+
+def connections_label(n: int) -> str:
+    """As shown: 0 (or less) is automatic."""
+    return str(n) if n > 0 else AUTOMATIC
+
+
+def connections_choice(parent, var: tk.StringVar, width: int = 10) -> ttk.Combobox:
+    return ttk.Combobox(parent, textvariable=var, values=CONNECTION_CHOICES, width=width)
+
+
+def chosen_connections(var: tk.StringVar, default: int) -> int:
+    """As chosen: 0 for automatic, or the number (the default, for anything else)."""
+    if var.get().strip().lower() in (AUTOMATIC.lower(), "auto", "0"):
+        return 0
+    return int_value(var, 1, MOST, default)
+
+
+def task_connections(chosen: int, setting: int) -> int:
+    """What to keep for one download: 0 follows the setting, -1 is automatic whatever the setting."""
+    return 0 if chosen == setting else chosen or -1
+
+
 def http_only(url: str) -> bool:
     return is_url(url) and url.lower().startswith(("http://", "https://"))
 
@@ -88,8 +126,14 @@ def downloadable(url: str) -> bool:
 
 
 def request_parts(settings: Settings, url: str, referer: str, cookies: str, user: str, password: str, extra: dict,
-                  browser_cookies: list | None = None) -> tuple[dict, http.Credentials]:
-    """Public headers, and the credentials that only the right server gets (see engine.http)."""
+                  browser_cookies: list | None = None, saved_login: bool = False) -> tuple[dict, http.Credentials]:
+    """Public headers, and the credentials that only the right server gets (see engine.http). With private requests,
+    only what was typed for this download (as in DownloadTask.credentials)."""
+    if settings.private_requests:
+        cookies, user = "" if browser_cookies else cookies, "" if saved_login else user
+        extra = {k: v for k, v in extra.items() if not k.lower().startswith(IDENTIFYING)}
+        return ({"User-Agent": PRIVATE_USER_AGENT, "Accept": "*/*"},
+                http.Credentials.build(url, cookies, None, user, password, extra))
     h = {"User-Agent": settings.user_agent, "Accept": "*/*"}
     if referer:
         h["Referer"] = referer
@@ -229,7 +273,7 @@ def _browse_folder(parent, var: tk.StringVar):
 
 class AddDialog(Dialog):
     def __init__(self, app: "App", url: str = "", referer: str = "", cookies: str = "", filename: str = "",
-                 cookie_list: list | None = None):
+                 cookie_list: list | None = None, headers: dict | None = None):
         super().__init__(app.root, app.theme, "Add download", modal=False)
         self.app = app
         theme, px = app.theme, app.theme.px
@@ -245,7 +289,7 @@ class AddDialog(Dialog):
         self.name_var = tk.StringVar(value=sanitize_filename(filename) if filename else "")
         self.folder_var = tk.StringVar()
         self.cat_var = tk.StringVar()
-        self.conn_var = tk.StringVar(value=str(settings.connections))
+        self.conn_var = tk.StringVar(value=connections_label(settings.connections))
         self.limit_var = tk.StringVar(value="Unlimited")
         self.referer_var = tk.StringVar(value=referer)
         self.cookies_var = tk.StringVar(value=cookies)
@@ -269,7 +313,7 @@ class AddDialog(Dialog):
         b.columnconfigure(1, weight=1)
         ttk.Label(b, text="Add download", style="Title.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
         ttk.Label(b, text="Paste a link. Downstream checks it before you start.", style="Muted.TLabel").grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(px(2), px(10 if theme.modern else 14)))
+            row=1, column=0, columnspan=3, sticky="w", pady=(px(2), px(10)))
 
         ttk.Label(b, text="Address").grid(row=2, column=0, sticky="w", padx=(0, px(12)))
         url_entry = ttk.Entry(b, textvariable=self.url_var, width=56 if theme.modern else 64)
@@ -277,7 +321,7 @@ class AddDialog(Dialog):
         make_button(b, text="Paste", command=self._paste).grid(row=2, column=2, sticky="we", padx=(px(8), 0))
 
         info = ttk.Frame(b)
-        info.grid(row=3, column=1, columnspan=2, sticky="we", pady=(px(2), px(6 if theme.modern else 10)))
+        info.grid(row=3, column=1, columnspan=2, sticky="we", pady=(px(2), px(6)))
         self.info_icon = tk.Label(info, font=theme.fonts["icon_small"], bg=theme.c["bg"])
         self.info_icon.pack(side="left")
         self.info_label = ttk.Label(info, text="", style="Muted.TLabel")
@@ -297,30 +341,28 @@ class AddDialog(Dialog):
         cat.pack(side="left")
         cat.bind("<<ComboboxSelected>>", self._category_chosen)
         ttk.Label(opts, text="Connections").pack(side="left", padx=(px(18), px(8)))
-        ttk.Spinbox(opts, from_=1, to=32, textvariable=self.conn_var, width=4).pack(side="left")
+        connections_choice(opts, self.conn_var).pack(side="left")
         ttk.Label(opts, text="Speed limit").pack(side="left", padx=(px(18), px(8)))
         ttk.Combobox(opts, textvariable=self.limit_var, values=SPEED_PRESETS, width=11).pack(side="left")
         self.queue_choice = _QueueChoice(app, b, row=7, current=app.filter_key[6:]
                                          if app.filter_key.startswith("queue:") else "")
 
         self.adv_button = make_button(b, text="Show advanced options ▾", style="Link.TButton", command=self._toggle_adv)
-        self.adv_button.grid(row=8, column=1, sticky="w", pady=(px(6 if theme.modern else 10), px(4)))
+        self.adv_button.grid(row=8, column=1, sticky="w", pady=(px(6), px(4)))
         self.adv = ttk.Frame(b)
         self.adv.columnconfigure(1, weight=1)
         self.adv.columnconfigure(3, weight=1)
-        modern = theme.modern
-        if modern:  # the same left edge for both halves of the form
-            edge = theme.fonts["base"].measure("When done") + px(18)
-            b.columnconfigure(0, minsize=edge)
-            self.adv.columnconfigure(0, minsize=edge)
+        edge = theme.fonts["base"].measure("When done") + px(18)  # the same left edge for both halves of the form
+        b.columnconfigure(0, minsize=edge)
+        self.adv.columnconfigure(0, minsize=edge)
         r = 0
         for label, var, show in (("Referer", self.referer_var, ""), ("Cookies", self.cookies_var, "")):
-            side = modern and label == "Cookies"  # (beside Referer, as Password is beside Username)
+            side = label == "Cookies"  # (beside Referer, as Password is beside Username)
             ttk.Label(self.adv, text=label).grid(row=r, column=2 if side else 0, sticky="w",
                                                  padx=(px(12), px(8)) if side else (0, px(12)), pady=px(3))
-            ttk.Entry(self.adv, textvariable=var, show=show, **({"width": 18} if modern else {})).grid(
-                row=r, column=3 if side else 1, columnspan=1 if modern else 3, sticky="we", pady=px(3))
-            r += 0 if modern and label == "Referer" else 1
+            ttk.Entry(self.adv, textvariable=var, show=show, width=18).grid(row=r, column=3 if side else 1, sticky="we",
+                                                                           pady=px(3))
+            r += 1 if side else 0
         ttk.Label(self.adv, text="Username").grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
         ttk.Entry(self.adv, textvariable=self.user_var, width=18).grid(row=r, column=1, sticky="we", pady=px(3))
         ttk.Label(self.adv, text="Password").grid(row=r, column=2, sticky="w", padx=(px(12), px(8)))
@@ -335,7 +377,9 @@ class AddDialog(Dialog):
         self.login_note.pack(side="left", padx=(px(10), 0))
         r += 1
         ttk.Label(self.adv, text="Headers").grid(row=r, column=0, sticky="nw", padx=(0, px(12)), pady=px(3))
-        self.headers_text = _ScrolledText(self.adv, theme, height=2 if modern else 3, width=50, mono=True)
+        self.headers_text = _ScrolledText(self.adv, theme, height=2, width=50, mono=True)
+        if headers:  # (from a browser extension)
+            self.headers_text.set(format_header_lines(headers))
         self.headers_text.grid(row=r, column=1, columnspan=3, sticky="we", pady=px(3))
         r += 1
         ttk.Label(self.adv, text="One per line, e.g.  Authorization: Bearer …", style="Small.TLabel").grid(
@@ -455,7 +499,9 @@ class AddDialog(Dialog):
         finally:
             self._quiet_login = False
         self._login_from = site
-        self.login_note.configure(text=f"Your saved login for {site}" if site else "")
+        kept_back = None if saved else self.app.manager.settings.login_for(url, withheld=True)
+        self.login_note.configure(text=f"Your saved login for {site}" if site else
+                                  f"Your saved login for {kept_back['site']} isn't sent unencrypted" if kept_back else "")
 
     def _toggle_adv(self):
         self._adv_shown = not self._adv_shown
@@ -499,7 +545,7 @@ class AddDialog(Dialog):
         headers, creds = request_parts(
             self.app.manager.settings, url, self.referer_var.get().strip(), self.cookies_var.get().strip(),
             self.user_var.get().strip(), self.pass_var.get(), parse_header_lines(self.headers_text.get()),
-            self._browser_cookies(),
+            self._browser_cookies(), self._login_from is not None,
         )
         opts = self.app.manager.transport_options()
         opts.timeout = min(opts.timeout, 20)
@@ -537,6 +583,8 @@ class AddDialog(Dialog):
         parts.append("resumable" if r.resumable else "can't be resumed if paused")
         if r.content_type:
             parts.append(r.content_type)
+        n = self.app.manager.recommended_connections(self.url_var.get().strip(), r.size, r.resumable)
+        parts.append(f"{n} connection{'s' if n != 1 else ''} recommended")
         if r.content_type.startswith("text/html"):
             self._info(" · ".join(parts) + " — this looks like a web page, not a file", "warning", "warning")
         else:
@@ -597,7 +645,8 @@ class AddDialog(Dialog):
             headers=parse_header_lines(self.headers_text.get()),
             auth_user=self.user_var.get().strip(),
             auth_password=self.pass_var.get(),
-            connections=int_value(self.conn_var, 1, 32, manager.settings.connections),
+            connections=task_connections(chosen_connections(self.conn_var, manager.settings.connections),
+                                         manager.settings.connections),
             speed_limit=limit,
             checksum_type=kind,
             checksum_value=self.sum_var.get() if kind else "",
@@ -609,8 +658,7 @@ class AddDialog(Dialog):
         if not explicit_folder and os.path.normcase(task.folder) != os.path.normcase(folder):
             task.folder = folder
         task.category = self.cat_var.get() or task.category
-        if task.connections == manager.settings.connections:
-            task.connections = 0  # follow the global setting
+        task.login_saved = self._login_from is not None and bool(task.auth_user)
         if self.remember_var.get() and self.user_var.get().strip():
             manager.settings.remember_login(url, self.user_var.get().strip(), self.pass_var.get())
             self.app._save_settings()
@@ -631,7 +679,7 @@ class BatchDialog(Dialog):
         self._items = {i["url"]: i for i in (items or []) if i.get("url")}
         self.folder_var = tk.StringVar(value=settings.download_dir)
         self.sort_var = tk.BooleanVar(value=settings.category_subfolders)
-        self.conn_var = tk.StringVar(value=str(settings.connections))
+        self.conn_var = tk.StringVar(value=connections_label(settings.connections))
         self.referer_var = tk.StringVar()
         self.mode_var = tk.StringVar(value="start")
         self._after = None
@@ -667,7 +715,7 @@ class BatchDialog(Dialog):
         opts = ttk.Frame(b)
         opts.grid(row=7, column=1, columnspan=2, sticky="w", pady=px(3))
         ttk.Label(b, text="Connections").grid(row=7, column=0, sticky="w", padx=(0, px(12)))
-        ttk.Spinbox(opts, from_=1, to=32, textvariable=self.conn_var, width=4).pack(side="left")
+        connections_choice(opts, self.conn_var).pack(side="left")
         self.queue_choice = _QueueChoice(app, opts, None, app.filter_key[6:] if app.filter_key.startswith("queue:")
                                          else "")
         ttk.Label(b, text="Then").grid(row=8, column=0, sticky="nw", padx=(0, px(12)), pady=(px(8), 0))
@@ -736,7 +784,8 @@ class BatchDialog(Dialog):
                                                f"You are about to add {len(links)} downloads.", yes="Add them"):
             return
         manager = self.app.manager
-        conns = int_value(self.conn_var, 1, 32, manager.settings.connections)
+        setting = manager.settings.connections
+        conns = task_connections(chosen_connections(self.conn_var, setting), setting)
         mode = self.mode_var.get()
         referer = self.referer_var.get().strip()
         last = None
@@ -747,8 +796,7 @@ class BatchDialog(Dialog):
             folder = os.path.join(base, category) if self.sort_var.get() else base
             task = manager.create_task(url, filename=name, folder=folder, referer=item.get("referer") or referer,
                                        cookies=item.get("cookies", ""), browser_cookies=item.get("cookie_list"),
-                                       connections=0 if conns == manager.settings.connections else conns,
-                                       queue=self.queue_choice.value())
+                                       connections=conns, queue=self.queue_choice.value())
             task.folder_auto = False
             last = manager.add(task, "paused" if mode == "paused" else "queue")
         if mode == "start":
@@ -820,7 +868,7 @@ class GrabDialog(Dialog):
         table.columnconfigure(0, weight=1)
         table.rowconfigure(0, weight=1)
         self.list = ttk.Treeview(table, columns=("name", "kind", "address"), show="headings",
-                                 height=8 if app.theme.modern else 14,
+                                 height=8 if app.theme.modern else 10,
                                  selectmode="extended")
         for col, title, width in (("name", "Name", 230), ("kind", "Type", 100), ("address", "Address", 420)):
             self.list.heading(col, text=title, anchor="w")
@@ -875,7 +923,7 @@ class GrabDialog(Dialog):
         def headers_for(address):
             saved = settings.login_for(address)
             user, password = (saved["user"], unprotect_secret(saved["secret"])) if saved else ("", "")
-            return request_parts(settings, address, "", "", user, password, {})
+            return request_parts(settings, address, "", "", user, password, {}, None, True)
 
         def work():
             try:
@@ -974,7 +1022,8 @@ class GrabDialog(Dialog):
 
 
 class LoginDialog(Dialog):
-    """A login to save for a site. show() returns (site, user, password), or None."""
+    """A login to save for a site. show() returns (site, user, password, whether it may be sent unencrypted), or
+    None."""
 
     def __init__(self, master, theme):
         super().__init__(master, theme, "Save a login")
@@ -994,8 +1043,11 @@ class LoginDialog(Dialog):
             first = first or entry
         ttk.Label(b, text="e.g. files.example.com, or example.com for all of its subdomains", style="Small.TLabel").grid(
             row=5, column=1, sticky="w")
+        self.plain_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(b, text="Also send it unencrypted (http, ftp), where others could read it",
+                        variable=self.plain_var).grid(row=6, column=0, columnspan=2, sticky="w", pady=(px(10), 0))
         buttons = ttk.Frame(b)
-        buttons.grid(row=6, column=0, columnspan=2, sticky="e", pady=(px(16), 0))
+        buttons.grid(row=7, column=0, columnspan=2, sticky="e", pady=(px(16), 0))
         make_button(buttons, text="Cancel", command=self.cancel).pack(side="left")
         make_button(buttons, text="Save", style="Accent.TButton", command=self._ok).pack(side="left", padx=(px(8), 0))
         order_buttons(theme, buttons)
@@ -1010,13 +1062,24 @@ class LoginDialog(Dialog):
         if not site or not user:
             show_message(self, self.theme, "Save a login", "Enter the site and the username.", "warning")
             return
-        self.result = (site, user, self.pass_var.get())
+        self.result = (site, user, self.pass_var.get(), self.plain_var.get())
         self.destroy()
 
 
-# The icons of the modern look's Settings pages.
-PAGE_GLYPHS = {"general": "settings", "downloads": "download", "appearance": "paint", "connection": "globe",
-               "limits": "speed", "logins": "lock", "browser": "link", "scheduler": "calendar", "advanced": "apps",
+# What can hide this PC's address from sites (Settings.hide_with), and what each means.
+HIDE_LABELS = {"none": "Nothing: sites see it", "tor": "Tor", "proxy": "The proxy in Connection",
+               "vpn": "My VPN's connection only"}
+HIDE_NOTES = {
+    "none": "Sites see this PC's address, as they do in a browser.",
+    "tor": "Through Tor on this PC, 4 connections at most. Downloads wait while it isn't open.",
+    "proxy": "Through that proxy (a SOCKS one looks up names too), and no other way.",
+    "vpn": "Downloads wait while it's down. Use a VPN that covers name lookups (DNS) too.",
+}
+
+# The icons of the Settings pages.
+PAGE_GLYPHS = {"general": "settings", "downloads": "download", "appearance": "paint", "accessibility": "person",
+               "connection": "globe",
+               "limits": "speed", "privacy": "shield", "logins": "lock", "browser": "link", "scheduler": "calendar", "advanced": "apps",
                "updates": "refresh", "about": "info"}
 
 
@@ -1036,32 +1099,21 @@ class SettingsDialog(Dialog):
             self.v[name] = v
             return v
 
-        modern = self.theme.modern
         tabs = {}
-        pages = [("general", "General"), ("connection", "Connection"), ("limits", "Limits"), ("logins", "Logins"),
-                 ("browser", "Browser"), ("scheduler", "Scheduler"), ("updates", "Updates"), ("about", "About")]
-        if modern:
-            pages[1:1] = [("downloads", "Downloads"), ("appearance", "Appearance")]
-            pages.insert([key for key, _ in pages].index("updates"), ("advanced", "Advanced"))
-        if not BROWSER_EXTENSION:  # (work in progress, off for now: see integration/__init__.py)
-            pages.remove(("browser", "Browser"))
-        if modern:
-            nb = self.notebook = self._modern_shell(pages)
-        else:
-            ttk.Label(self.body, text="Settings", style="Title.TLabel").pack(anchor="w", pady=(0, px(12)))
-            nb = self.notebook = make_notebook(self.body)
-            nb.pack(fill="both", expand=True)
+        pages = [("general", "General"), ("downloads", "Downloads"), ("appearance", "Appearance"),
+                 ("accessibility", "Accessibility"), ("connection", "Connection"), ("limits", "Limits"),
+                 ("privacy", "Privacy"), ("logins", "Logins"), ("browser", "Browser"), ("scheduler", "Scheduler"), ("advanced", "Advanced"),
+                 ("updates", "Updates"), ("about", "About")]
+        nb = self.notebook = self._shell(pages)
         for key, label in pages:
-            frame = ttk.Frame(nb, padding=0 if modern else px(16))
+            frame = ttk.Frame(nb)
             frame.columnconfigure(1, weight=1)
             nb.add(frame, text=label)
             tabs[key] = frame
 
-        if modern:
-            self._modern_pages(tabs, var)
-        else:
-            self._general_page(tabs["general"], var)
-            self._connection_page(tabs["connection"], var)
+        self._fill_pages(tabs, var)
+        self._fill_accessibility(tabs["accessibility"], var)
+        self._fill_privacy(tabs["privacy"], var)
 
         # ---- Limits: speed by time of day, and a data cap
         lm = tabs["limits"]
@@ -1073,10 +1125,9 @@ class SettingsDialog(Dialog):
             row=1, column=0, columnspan=2, sticky="w", pady=(px(2), px(8)))
         self._rules = [dict(r) for r in s.speed_rules]
         self.rules_list = ttk.Treeview(lm, columns=("days", "hours", "limit"), show="headings",
-                                       height=4 if modern else 5,
+                                       height=4,
                                        selectmode="browse")
-        for col, title, width in (("days", "Days", 140 if modern else 170), ("hours", "Hours", 160 if modern else 190),
-                                  ("limit", "Speed", 100 if modern else 110)):
+        for col, title, width in (("days", "Days", 140), ("hours", "Hours", 160), ("limit", "Speed", 100)):
             self.rules_list.heading(col, text=title, anchor="w")
             self.rules_list.column(col, width=px(width))
         self.rules_list.grid(row=2, column=0, sticky="nsew")
@@ -1110,14 +1161,14 @@ class SettingsDialog(Dialog):
         ttk.Label(lg, justify="left", style="Small.TLabel", wraplength=px(500),
                   text="A saved login is used for downloads from its site and the site's subdomains, unless the "
                        "download has its own. Save one here, or tick “Remember this login” when adding a download. "
-                       "Passwords are encrypted for your Windows account.").grid(
+                       "Logins are encrypted for your Windows account, and only sent encrypted unless you allow more.").grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, px(10)))
         self._logins = [dict(e) for e in s.site_logins]
         self.logins_list = ttk.Treeview(lg, columns=("site", "user"), show="headings", height=7, selectmode="browse")
         self.logins_list.heading("site", text="Site", anchor="w")
         self.logins_list.heading("user", text="Username", anchor="w")
-        self.logins_list.column("site", width=px(230 if modern else 250))
-        self.logins_list.column("user", width=px(170 if modern else 190))
+        self.logins_list.column("site", width=px(230))
+        self.logins_list.column("user", width=px(170))
         self.logins_list.grid(row=1, column=0, sticky="nsew")
         self._logins_note = self._empty_note(self.logins_list, "No saved logins yet.")
         side = ttk.Frame(lg)
@@ -1126,13 +1177,15 @@ class SettingsDialog(Dialog):
         make_button(side, text="Remove", command=self._remove_login).pack(fill="x", pady=(px(6), 0))
         self._fill_logins()
 
-        # ---- Browser (work in progress, off for now: see integration/__init__.py)
+        # ---- Browser: extensions made for aria2, and Downstream's own (work in progress, off for now: see
+        # integration/__init__.py)
+        self._fill_catcher(tabs["browser"], var("aria2_enabled"), var("browser_show_dialog"))
         if BROWSER_EXTENSION:
-            br = tabs["browser"]
+            br = ttk.Frame(tabs["browser"])
+            br.grid(row=30, column=0, columnspan=3, sticky="we", pady=(px(16), 0))
+            br.columnconfigure(1, weight=1)
             ttk.Checkbutton(br, text="Accept downloads from the browser extension",
                             variable=var("browser_integration")).grid(row=0, column=0, columnspan=3, sticky="w")
-            ttk.Checkbutton(br, text="Show the Add download window for links from the browser",
-                            variable=var("browser_show_dialog")).grid(row=1, column=0, columnspan=3, sticky="w", pady=px(2))
             ttk.Separator(br).grid(row=4, column=0, columnspan=3, sticky="we", pady=px(12))
             ttk.Label(br, text="Your browsers", style="Bold.TLabel").grid(row=5, column=0, columnspan=3, sticky="w")
             ttk.Label(br, justify="left", style="Small.TLabel", wraplength=px(500),
@@ -1193,7 +1246,7 @@ class SettingsDialog(Dialog):
             ttk.Checkbutton(days, text=name, variable=dv).pack(side="left", padx=(0, px(8)))
             self.day_vars.append(dv)
         # The computer's own clock and time zone, live: the schedule runs by it.
-        self.clock_note = ttk.Label(sc, style="Small.TLabel", wraplength=px(395 if modern else 470), justify="left")
+        self.clock_note = ttk.Label(sc, style="Small.TLabel", wraplength=px(395), justify="left")
         self.clock_note.grid(row=5, column=1, columnspan=2, sticky="w", pady=(px(6), 0))
         self._tick_clock()
         ttk.Separator(sc).grid(row=6, column=0, columnspan=3, sticky="we", pady=px(12))
@@ -1201,18 +1254,14 @@ class SettingsDialog(Dialog):
         self.after_var = tk.StringVar(value=AFTER_LABELS[s.on_queue_complete])
         ttk.Combobox(sc, textvariable=self.after_var, values=list(AFTER_LABELS.values()), state="readonly",
                      width=28).grid(row=7, column=1, columnspan=2, sticky="w")
-        ttk.Label(sc, style="Small.TLabel", wraplength=px(395 if modern else 460), justify="left",
+        ttk.Label(sc, style="Small.TLabel", wraplength=px(395), justify="left",
                   text="Sleep and shut down give you 60 seconds to cancel, then switch back to “Do nothing”.").grid(
             row=8, column=1, columnspan=2, sticky="w", pady=(px(6), 0))
 
         self._fill_updates(tabs["updates"], var("check_updates"))
         self._fill_about(tabs["about"])
 
-        if modern:
-            buttons = self._footer
-        else:
-            buttons = ttk.Frame(self.body)
-            buttons.pack(anchor="e", pady=(px(16), 0))
+        buttons = self._footer
         make_button(buttons, text="Cancel", command=self.cancel).pack(side="left")
         make_button(buttons, text="Save", style="Accent.TButton", command=self._save).pack(side="left", padx=(px(8), 0))
         order_buttons(self.theme, buttons)
@@ -1221,208 +1270,65 @@ class SettingsDialog(Dialog):
             self.after(150, self._update_action)
         self.show()
 
-    # ---- the legacy look's General and Connection pages
+    # ---- the window: the pages down the left, the one chosen on the right
 
-    def _general_page(self, g: ttk.Frame, var) -> None:
-        app, s, px = self.app, self.app.manager.settings, self.app.theme.px
-        ttk.Label(g, text="Download folder").grid(row=0, column=0, sticky="w", padx=(0, px(12)))
-        folder = var("download_dir")
-        ttk.Entry(g, textvariable=folder, width=46).grid(row=0, column=1, sticky="we", pady=px(3))
-        make_button(g, text="Browse…", command=lambda: _browse_folder(self, folder)).grid(row=0, column=2, padx=(px(8), 0))
-        ttk.Checkbutton(g, text="Sort downloads into category folders (Video, Music, Documents, …)",
-                        variable=var("category_subfolders")).grid(row=1, column=1, columnspan=2, sticky="w", pady=px(2))
-        ttk.Label(g, text="If the file exists").grid(row=2, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
-        self.exists_var = tk.StringVar(value="Rename the new file" if s.on_exists == "rename" else "Overwrite it")
-        ttk.Combobox(g, textvariable=self.exists_var, values=["Rename the new file", "Overwrite it"],
-                     state="readonly", width=22).grid(row=2, column=1, sticky="w", pady=px(3))
-        ttk.Label(g, text="Look").grid(row=3, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
-        self.look_var = tk.StringVar(value=LOOK_LABELS[s.look])
-        ttk.Combobox(g, textvariable=self.look_var, values=list(LOOK_LABELS.values()), state="readonly",
-                     width=26).grid(row=3, column=1, sticky="w", pady=px(3))
-        ttk.Label(g, text="Theme").grid(row=4, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
-        self.theme_var = tk.StringVar(value=s.theme.capitalize())
-        ttk.Combobox(g, textvariable=self.theme_var, values=["Dark", "Light"], state="readonly", width=26).grid(
-            row=4, column=1, sticky="w", pady=px(3))
-        motion = []
-        for r, (name, label) in enumerate((("animations", "Moving gradients and effects"),
-                                           ("startup_animation", "Play the startup animation")), start=5):
-            box = ttk.Checkbutton(g, text=label, variable=var(name))
-            box.grid(row=r, column=1, columnspan=2, sticky="w", pady=px(1))
-            motion.append(box)
-
-        def sync_motion(*_):  # only the modern look moves
-            for box in motion:
-                box.state(["!disabled"] if self.look_var.get() == LOOK_LABELS["modern"] else ["disabled"])
-
-        self.look_var.trace_add("write", sync_motion)
-        sync_motion()
-        # The interface's language: shown once there's a language besides English to choose (see i18n).
-        self.languages = [("auto", "Same as Windows")] + i18n.available()
-        self.language_var = None
-        if len(self.languages) > 2:
-            ttk.Label(g, text="Language").grid(row=7, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
-            names = dict(self.languages)
-            self.language_var = tk.StringVar(value=names.get(s.language, names["auto"]))
-            lang_row = ttk.Frame(g)
-            lang_row.grid(row=7, column=1, columnspan=2, sticky="w", pady=px(3))
-            ttk.Combobox(lang_row, textvariable=self.language_var, values=[n for _, n in self.languages],
-                         state="readonly", width=26).pack(side="left")
-            ttk.Label(lang_row, text="Takes effect when Downstream starts again", style="Muted.TLabel").pack(
-                side="left", padx=(px(10), 0))
-        ttk.Separator(g).grid(row=8, column=0, columnspan=3, sticky="we", pady=px(10))
-        checks = [
-            ("notify_complete", "Show a notification when a download finishes"),
-            ("notify_failed", "Show a notification when a download fails"),
-            ("sound", "Play a sound with notifications"),
-            ("prevent_sleep", "Keep the computer awake while downloading"),
-            ("preserve_timestamp", "Give files the date the server reports"),
-            ("clipboard_monitor", "Offer to download links I copy"),
-        ]
-        r = 9
-        for name, label in checks:
-            ttk.Checkbutton(g, text=label, variable=var(name)).grid(row=r, column=0, columnspan=3, sticky="w", pady=px(1))
-            r += 1
-        unpack = ttk.Frame(g)
-        unpack.grid(row=r, column=0, columnspan=3, sticky="w", pady=px(1))
-        ttk.Checkbutton(unpack, text="Extract zip and tar archives when they finish", variable=var("auto_extract")).pack(
-            side="left")
-        ttk.Checkbutton(unpack, text="then delete the archive", variable=var("extract_delete")).pack(
-            side="left", padx=(px(14), 0))
-        r += 1
-        ttk.Label(g, text="Watched file types").grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
-        ttk.Entry(g, textvariable=var("clipboard_exts")).grid(row=r, column=1, columnspan=2, sticky="we", pady=px(3))
-        r += 1
-        ttk.Separator(g).grid(row=r, column=0, columnspan=3, sticky="we", pady=px(10))
-        r += 1
-        startup_label = ("Start Downstream when I sign in to Windows (it waits in the notification area)"
-                         if s.tray_icon else "Start Downstream when I sign in to Windows")
-        for name, label in (("confirm_exit", "Ask before quitting while downloads are running"),
-                            ("confirm_delete", "Ask before removing downloads"),
-                            ("launch_at_startup", startup_label)):
-            ttk.Checkbutton(g, text=label, variable=var(name)).grid(row=r, column=0, columnspan=3, sticky="w", pady=px(1))
-            r += 1
-        if winapi.IS_WINDOWS:
-            tray_var = var("tray_icon")
-            close_var = var("close_to_tray")
-            ttk.Checkbutton(g, text="Show Downstream in the notification area (system tray)", variable=tray_var).grid(
-                row=r, column=0, columnspan=3, sticky="w", pady=px(1))
-            r += 1
-            close_box = ttk.Checkbutton(g, text="Closing the window keeps Downstream running there",
-                                        variable=close_var)
-            close_box.grid(row=r, column=0, columnspan=3, sticky="w", padx=(px(24), 0), pady=px(1))
-            r += 1
-
-            def sync_close_box(*_):
-                close_box.state(["!disabled"] if tray_var.get() else ["disabled"])
-
-            tray_var.trace_add("write", sync_close_box)
-            sync_close_box()
-        # Shortcuts aren't settings: the boxes show whether the shortcut is really there.
-        self.shortcut_vars: dict[str, tk.BooleanVar] = {}
-        if winapi.IS_WINDOWS:
-            for place, label in (("desktop", "Put a shortcut on the desktop"),
-                                 ("start_menu", "Put a shortcut in the Start menu")):
-                sv = tk.BooleanVar(value=shortcuts.has_shortcut(place))
-                ttk.Checkbutton(g, text=label, variable=sv).grid(row=r, column=0, columnspan=3, sticky="w", pady=px(1))
-                self.shortcut_vars[place] = sv
-                r += 1
-
-    def _connection_page(self, c: ttk.Frame, var) -> None:
-        app, s, px = self.app, self.app.manager.settings, self.app.theme.px
-        rows = [
-            ("max_concurrent", "Downloads at the same time", 1, 50, ""),
-            ("connections", "Connections per download", 1, 32, "More connections are faster on most servers"),
-            ("min_segment_kb", "Smallest piece (KB)", 64, 1048576, "Pieces are split down to this size"),
-            ("max_retries", "Retries", 0, 100, "After a failure, with growing waits"),
-            ("retry_delay", "First retry after (s)", 1, 600, ""),
-            ("timeout", "Connection timeout (s)", 5, 600, ""),
-        ]
-        for r, (name, label, lo, hi, hint) in enumerate(rows):
-            ttk.Label(c, text=label).grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
-            value = getattr(s, name)
-            ttk.Spinbox(c, from_=lo, to=hi, textvariable=var(name, str(int(value))), width=8).grid(
-                row=r, column=1, sticky="w", pady=px(3))
-            if hint:
-                ttk.Label(c, text=hint, style="Small.TLabel").grid(row=r, column=2, sticky="w", padx=(px(10), 0))
-        r = len(rows)
-        ttk.Label(c, text="Speed limit (total)").grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
-        self.limit_var = tk.StringVar(value=speed_label(s.global_speed_limit))
-        ttk.Combobox(c, textvariable=self.limit_var, values=SPEED_PRESETS, width=12).grid(row=r, column=1, sticky="w")
-        r += 1
-        ttk.Separator(c).grid(row=r, column=0, columnspan=3, sticky="we", pady=px(10))
-        r += 1
-        ttk.Label(c, text="Proxy").grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
-        self.proxy_mode_var = tk.StringVar(value={"system": "Use Windows settings", "none": "No proxy",
-                                                  "custom": "Custom"}[s.proxy_mode])
-        pm = ttk.Frame(c)
-        pm.grid(row=r, column=1, columnspan=2, sticky="we")
-        ttk.Combobox(pm, textvariable=self.proxy_mode_var, state="readonly", width=20,
-                     values=["Use Windows settings", "No proxy", "Custom"]).pack(side="left")
-        ttk.Entry(pm, textvariable=var("proxy"), width=28).pack(side="left", padx=(px(8), 0), fill="x", expand=True)
-        r += 1
-        ttk.Label(c, text="e.g. 127.0.0.1:8080, http://user:pass@proxy:3128 or socks5h://127.0.0.1:9050",
-                  style="Small.TLabel").grid(row=r, column=1, columnspan=2, sticky="w")
-        r += 1
-        ttk.Label(c, text="User agent").grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
-        ttk.Entry(c, textvariable=var("user_agent"), width=50).grid(row=r, column=1, columnspan=2, sticky="we")
-        r += 1
-        ttk.Checkbutton(c, text="Check TLS certificates (recommended)", variable=var("verify_tls")).grid(
-            row=r, column=0, columnspan=3, sticky="w", pady=(px(8), 0))
-        r += 1
-        ttk.Label(c, text="If you turn this off for a site with a broken certificate, it turns back on the next "
-                          "time Downstream starts.", style="Small.TLabel", wraplength=px(480), justify="left").grid(
-            row=r, column=0, columnspan=3, sticky="w", padx=(px(24), 0))
-        r += 1
-        ttk.Separator(c).grid(row=r, column=0, columnspan=3, sticky="we", pady=px(10))
-        r += 1
-        # The local API: how a second launch hands its links to the Downstream already open (and the
-        # browser extension, when it's part of the app).
-        ttk.Label(c, text="Local port").grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
-        ttk.Spinbox(c, from_=1024, to=65535, textvariable=var("server_port", str(s.server_port)), width=8).grid(
-            row=r, column=1, sticky="w", pady=px(3))
-        ttk.Label(c, text=app.server_status_text(), style="Small.TLabel").grid(row=r, column=2, sticky="w",
-                                                                              padx=(px(10), 0))
-
-    # ---- the modern look's window: the pages down the left, the one chosen on the right
-
-    def _modern_shell(self, pages: list[tuple[str, str]]) -> ttk.Notebook:
+    def _shell(self, pages: list[tuple[str, str]]) -> ttk.Notebook:
         """Build the frame of the window; returns the notebook (its own tabs hidden) the pages go in."""
-        from . import fx
-        from .modern import ModernSidebar
-
         theme, px, c = self.theme, self.theme.px, self.theme.c
         self.body.configure(padding=0)
         self.body.columnconfigure(1, weight=1)
         self.body.rowconfigure(0, weight=1)
         left = tk.Frame(self.body, bg=c["surface"])
         left.grid(row=0, column=0, sticky="ns")
-        left.rowconfigure(1, weight=1)
+        left.rowconfigure(2, weight=1)
         ttk.Label(left, text="Settings", style="SurfacePage.TLabel").grid(row=0, column=0, sticky="w",
                                                                          padx=px(18), pady=(px(18), px(2)))
         order = [key for key, _ in pages]
-        nav = self.nav = ModernSidebar(
-            left, theme, fx.clock_for(self), [("", [(key, PAGE_GLYPHS[key], label) for key, label in pages])],
-            lambda key: self.notebook.select(order.index(key)), width=px(200), reveal=self.reveal)
-        nav.grid(row=1, column=0, sticky="ns")
+        items = [(key, PAGE_GLYPHS[key], label) for key, label in pages]
+
+        def choose(key):
+            self.search.close()
+            self.notebook.select(order.index(key))
+
+        if theme.modern:
+            from . import fx
+            from .modern import ModernSidebar
+
+            nav = ModernSidebar(left, theme, fx.clock_for(self), [("", items)], choose, width=px(200), reveal=self.reveal)
+            size = (570, 472)
+        else:
+            nav = SideNav(left, theme, items, choose, width=px(176))
+            tk.Frame(self.body, bg=c["border"], width=1).grid(row=0, column=0, sticky="nse")
+            size = (550, 420)
+        if theme.access.zoom > 1:  # (letters don't all grow by exactly as much)
+            size = (round(size[0] * 1.05), round(size[1] * 1.03))
+        self.nav = nav
+        nav.grid(row=2, column=0, sticky="ns", pady=(0 if theme.modern else px(10), 0))
         right = ttk.Frame(self.body, padding=(px(28), px(18), px(24), px(20)))
         right.grid(row=0, column=1, sticky="nsew")
         right.rowconfigure(1, weight=1)
         right.columnconfigure(0, weight=1)
         title = self.page_title = ttk.Label(right, style="Title.TLabel")
         title.grid(row=0, column=0, sticky="w", pady=(0, px(14)))
-        nb = ttk.Notebook(right, style="Bare.TNotebook", width=px(570), height=px(472))
+        nb = ttk.Notebook(right, style="Bare.TNotebook", width=px(size[0]), height=px(size[1]))
         nb.grid(row=1, column=0, sticky="nsew")
         self._footer = ttk.Frame(right)
         self._footer.grid(row=2, column=0, sticky="e", pady=(px(16), 0))
 
+        def show_title(text=None):
+            title.configure(text=text or pages[nb.index("current")][1])
+
         def changed(_event=None):
-            index = nb.index("current")
-            title.configure(text=pages[index][1])
-            nav.select(order[index])
+            if not self.search.active:
+                show_title()
+            nav.select(order[nb.index("current")])
 
         nb.bind("<<NotebookTabChanged>>", changed)
+        self.search = SettingsSearch(self, theme, left, nb, pages, show_title)
+        self.search.entry.grid(row=1, column=0, sticky="we", padx=px(10 if theme.modern else 12), pady=(px(10), 0))
 
         def step(by):  # Ctrl+Tab and Ctrl+Page Up/Down, as in any tabbed window
+            self.search.close()
             nb.select((nb.index("current") + by) % len(order))
             return "break"
 
@@ -1457,7 +1363,8 @@ class SettingsDialog(Dialog):
         master.trace_add("write", sync)
         sync()
 
-    def _modern_pages(self, tabs: dict, var) -> None:
+    def _fill_pages(self, tabs: dict, var) -> None:
+        """General, Downloads, Appearance, Connection and Advanced."""
         app, s, px = self.app, self.app.manager.settings, self.theme.px
         label_pad = {"sticky": "w", "padx": (0, px(16)), "pady": px(4)}
 
@@ -1538,16 +1445,24 @@ class SettingsDialog(Dialog):
         motion = [self._check(p, r, "Moving gradients and effects", var("animations")),
                   self._check(p, r + 1, "Play the startup animation", var("startup_animation"))]
 
-        def sync_motion(*_):  # only the modern look moves
-            for box in motion:
-                box.state(["!disabled"] if self.look_var.get() == LOOK_LABELS["modern"] else ["disabled"])
+        still = ttk.Label(p, text="", style="Small.TLabel")
+        still.grid(row=r + 2, column=0, columnspan=3, sticky="w", padx=(px(24), 0))
+        self.motion_var = tk.StringVar(value=MOTION_LABELS[s.reduce_motion])
 
-        self.look_var.trace_add("write", sync_motion)
+        def sync_motion(*_):  # only the modern look moves, and only if that's not to be kept to a minimum
+            kept = {v: k for k, v in MOTION_LABELS.items()}[self.motion_var.get()]
+            less = not winapi.animations_on() if kept == "system" else kept == "on"
+            for box in motion:
+                box.state(["!disabled"] if self.look_var.get() == LOOK_LABELS["modern"] and not less else ["disabled"])
+            still.configure(text="Movement is kept to a minimum (see Accessibility)." if less else "")
+
+        for variable in (self.look_var, self.motion_var):
+            variable.trace_add("write", sync_motion)
         sync_motion()
         self.languages = [("auto", "Same as Windows")] + i18n.available()
         self.language_var = None
         if len(self.languages) > 2:  # (once there's a language besides English to choose: see i18n)
-            r = self._group(p, r + 2, "Language")
+            r = self._group(p, r + 3, "Language")
             names = dict(self.languages)
             self.language_var = tk.StringVar(value=names.get(s.language, names["auto"]))
             ttk.Combobox(p, textvariable=self.language_var, values=[n for _, n in self.languages], state="readonly",
@@ -1570,7 +1485,13 @@ class SettingsDialog(Dialog):
 
         r = self._group(c, 0, "Speed")
         number(r, "max_concurrent", "Downloads at the same time", 1, 50)
-        number(r + 1, "connections", "Connections per download", 1, 32, "More are faster on most servers")
+        ttk.Label(c, text="Connections per download").grid(row=r + 1, column=0, **label_pad)
+        connections_choice(c, var("connections", connections_label(s.connections)), width=12).grid(
+            row=r + 1, column=1, sticky="w", pady=px(3))
+        lately = app.manager.network.speed
+        ttk.Label(c, style="Small.TLabel", justify="left", text="Automatic fits the site and your speed"
+                  + (f"\n({human_speed(lately)} at its fastest lately)" if lately else "")).grid(
+            row=r + 1, column=2, sticky="w", padx=(px(12), 0))
         ttk.Label(c, text="Total speed limit").grid(row=r + 2, column=0, **label_pad)
         self.limit_var = tk.StringVar(value=speed_label(s.global_speed_limit))
         ttk.Combobox(c, textvariable=self.limit_var, values=SPEED_PRESETS, width=12).grid(
@@ -1610,10 +1531,8 @@ class SettingsDialog(Dialog):
         ttk.Label(c, text="The browser Downstream says it is.", style="Small.TLabel").grid(
             row=r + 2, column=1, columnspan=2, sticky="w")
         r = self._group(c, r + 3, "Security")
-        self._check(c, r, "Check TLS certificates (recommended)", var("verify_tls"))
-        ttk.Label(c, text="Turned off for a site with a broken certificate, it turns back on the next time "
-                          "Downstream starts.", style="Small.TLabel", wraplength=px(500), justify="left").grid(
-            row=r + 1, column=0, columnspan=3, sticky="w", padx=(px(24), 0))
+        self._check(c, r, "Try links that start with http:// over https first", var("https_first"))
+        self._check(c, r + 1, "Stop sites from leading downloads to devices on your own network", var("guard_local"))
         # The local API: how a second launch hands its links to the Downstream already open (and the
         # browser extension, when it's part of the app).
         r = self._group(c, r + 2, "Opening links from other programs")
@@ -1623,19 +1542,207 @@ class SettingsDialog(Dialog):
         stop = getattr(self, "_update_stop", None)
         if stop is not None:
             stop.set()  # an update being downloaded: closing Settings stops it
+        self.app.aria2.trial = False
         super().destroy()
 
-    def _empty_note(self, tree: ttk.Treeview, text: str) -> tk.Label | None:
-        """The modern look: what an empty list says (shown by _show_note)."""
-        if not self.theme.modern:
-            return None
+    def _empty_note(self, tree: ttk.Treeview, text: str) -> tk.Label:
+        """What an empty list says (shown by _show_note)."""
         c = self.theme.c
         return tk.Label(tree, text=text, bg=c["surface"], fg=c["muted"], font=self.theme.fonts["base"])
 
     @staticmethod
-    def _show_note(note: tk.Label | None, empty: bool) -> None:
-        if note is not None:
-            note.place(relx=0.5, rely=0.55, anchor="center") if empty else note.place_forget()
+    def _show_note(note: tk.Label, empty: bool) -> None:
+        note.place(relx=0.5, rely=0.55, anchor="center") if empty else note.place_forget()
+
+    # ---- Accessibility
+
+    def _fill_accessibility(self, a: ttk.Frame, var) -> None:
+        app, s, px = self.app, self.app.manager.settings, self.theme.px
+        a.columnconfigure(1, weight=0)
+        a.columnconfigure(2, weight=1)
+
+        def choice(row, label, variable, values, hint=""):
+            ttk.Label(a, text=label).grid(row=row, column=0, sticky="w", padx=(0, px(16)), pady=px(3))
+            ttk.Combobox(a, textvariable=variable, values=values, state="readonly", width=18).grid(
+                row=row, column=1, sticky="w", pady=px(3))
+            if hint:
+                ttk.Label(a, text=hint, style="Small.TLabel").grid(row=row, column=2, sticky="w", padx=(px(12), 0))
+
+        r = self._group(a, 0, "Seeing")
+        sizes = access.sizes_that_fit(self.theme.dpi_scale)
+        self.size_var = tk.StringVar(value=f"{max(x for x in sizes if x <= max(100, s.text_size))}%")
+        choice(r, "Size of text and buttons", self.size_var, [f"{x}%" for x in sizes],
+               f"Up to {sizes[-1]}% fits this screen" if sizes[-1] < access.SIZES[-1] else "")
+        self.contrast_var = tk.StringVar(value=CONTRAST_LABELS[s.contrast])
+        choice(r + 1, "Contrast", self.contrast_var, list(CONTRAST_LABELS.values()))
+        self._check(a, r + 2, "Blue and orange instead of green and red, for colour blindness", var("safe_colors"))
+        self._check(a, r + 3, "Underline links", var("underline_links"))
+        r = self._group(a, r + 4, "Motion")
+        choice(r, "Reduce movement", self.motion_var, list(MOTION_LABELS.values()), "No fades or moving colours")
+        r = self._group(a, r + 1, "Keyboard")
+        self._check(a, r, "Show a thick outline around what the keyboard is on", var("strong_focus"))
+        make_button(a, text="Keyboard shortcuts…", style="Link.TButton", command=app.show_shortcuts).grid(
+            row=r + 1, column=0, columnspan=3, sticky="w", pady=px(2))
+        r = self._group(a, r + 2, "Notifications")
+        self.hold_var = tk.StringVar(value=HOLD_LABELS.get(s.notify_seconds, f"{s.notify_seconds} seconds"))
+        choice(r, "Keep them on screen", self.hold_var, list(HOLD_LABELS.values()),
+               "Esc in the main window closes them")
+        row = ttk.Frame(a)
+        row.grid(row=r + 1, column=0, columnspan=3, sticky="w")
+        ttk.Checkbutton(row, text="Read them aloud", variable=var("speak")).pack(side="left")
+        make_button(row, text="Hear it", style="Small.TButton", command=lambda: app.say(
+            "Download complete", "This is how notifications sound.")).pack(side="left", padx=(px(12), 0))
+
+    def _save_accessibility(self, s: Settings) -> None:
+        s.text_size = int(self.size_var.get().rstrip("%"))
+        for attr, variable, labels in (("contrast", self.contrast_var, CONTRAST_LABELS),
+                                       ("reduce_motion", self.motion_var, MOTION_LABELS),
+                                       ("notify_seconds", self.hold_var, HOLD_LABELS)):
+            setattr(s, attr, next((k for k, label in labels.items() if label == variable.get()), getattr(s, attr)))
+
+    # ---- privacy
+
+    def _fill_privacy(self, p: ttk.Frame, var) -> None:
+        s, px = self.app.manager.settings, self.theme.px
+        p.columnconfigure(1, weight=1)
+
+        def note(row, text, indent=False):
+            label = ttk.Label(p, text=text, style="Small.TLabel", wraplength=px(500), justify="left")
+            label.grid(row=row, column=0, columnspan=3, sticky="w", padx=(px(24) if indent else 0, 0))
+            return label
+
+        r = self._group(p, 0, "Your IP address")
+        ttk.Label(p, text="Hide it with").grid(row=r, column=0, sticky="w", padx=(0, px(16)), pady=px(3))
+        self.hide_var = tk.StringVar(value=HIDE_LABELS[s.hide_with])
+        ways = ttk.Frame(p)
+        ways.grid(row=r, column=1, columnspan=2, sticky="w", pady=px(3))
+        ttk.Combobox(ways, textvariable=self.hide_var, values=list(HIDE_LABELS.values()), state="readonly",
+                     width=24).pack(side="left")
+        found = sorted((a for a in route.adapters() if not a.loopback and a.name), key=lambda a: (not a.vpn, not a.up,
+                                                                                                a.name.lower()))
+        names = [a.name for a in found]
+        if s.vpn_adapter and s.vpn_adapter not in names:
+            names.insert(0, s.vpn_adapter)
+        likely = next((a.name for a in found if a.vpn), "")
+        self.adapter_var = tk.StringVar(value=s.vpn_adapter or likely)
+        adapter = self.adapter_box = ttk.Combobox(ways, textvariable=self.adapter_var, values=names, state="readonly",
+                                                  width=18)
+        self.hide_note = note(r + 2, "")
+        row = ttk.Frame(p)
+        row.grid(row=r + 3, column=0, columnspan=3, sticky="we", pady=(px(6), 0))
+        self.see_button = make_button(row, text="Check what sites see", style="Small.TButton", command=self._look_up)
+        self.see_button.pack(side="left")
+        self.reveal_button = make_button(row, text="Reveal", style="Small.TButton", command=self._reveal)
+        self.reveal_button.pack(side="left", padx=(px(6), 0))
+        self.see_label = ttk.Label(row, text="Asks ipinfo.io (and for Tor, the Tor Project).", style="Small.TLabel",
+                                   wraplength=px(300), justify="left")
+        self.see_label.pack(side="left", padx=(px(12), 0))
+        seen = ttk.Frame(p)
+        seen.grid(row=r + 4, column=0, columnspan=3, sticky="we", pady=(px(4), 0))
+        seen.columnconfigure(1, weight=1)
+        self._revealed = False  # (each time Settings opens it's hidden again)
+        self.seen_rows = []
+        for i in range(2):
+            name = ttk.Label(seen, style="Muted.TLabel")
+            name.grid(row=i, column=0, sticky="nw", padx=(0, px(12)), pady=px(1))
+            value = ttk.Label(seen, wraplength=px(380), justify="left")
+            value.grid(row=i, column=1, sticky="w", pady=px(1))
+            self.seen_rows.append((name, value))
+        self._show_seen()
+
+        def sync(*_):
+            way = self._hiding()[0]
+            if way == "vpn":  # which one
+                adapter.pack(side="left", padx=(px(8), 0))
+            else:
+                adapter.pack_forget()
+            self.hide_note.configure(text=HIDE_NOTES[way])
+
+        self.hide_var.trace_add("write", sync)
+        sync()
+        r = self._group(p, r + 5, "What sites are told")
+        self._check(p, r, "Private requests", var("private_requests"))
+        note(r + 1, "No cookies, saved logins or referring page, and the browser name that every Tor Browser gives. "
+                    "Downloads that need you signed in won't work, except with a login you type for them.", True)
+        r = self._group(p, r + 2, "On this PC")
+        self._check(p, r, "Encrypt file names in the saved list too", var("encrypt_names"))
+        self._check(p, r + 1, "Note in each file which site it came from, as browsers do", var("mark_source"))
+        self._check(p, r + 2, "Name the file in notifications", var("notify_names"))
+
+    def _hiding(self) -> tuple[str, str]:
+        """(what's to hide the address, the VPN's connection), as chosen on the page."""
+        way = next((k for k, label in HIDE_LABELS.items() if label == self.hide_var.get()), "none")
+        return way, self.adapter_var.get().strip()
+
+    MASK = "•" * 14
+
+    def _reveal(self):
+        """Show the addresses, or hide them again. (With none yet, that looks it up first.)"""
+        self._revealed = not self._revealed
+        if self._revealed and not self.app.seen_by_sites:
+            self._look_up()
+        self._show_seen()
+
+    def _show_seen(self):
+        """What sites see now, and what they saw before to compare: dots until they're revealed."""
+        seen = self.app.seen_by_sites
+        now = seen[-1] if seen else None
+        then = privacy.before(seen)
+        for (name, value), label, sighting in zip(self.seen_rows, ("Now", "Before"), (now, then)):
+            shown = now is not None and sighting is not None
+            if label == "Now" and not shown:
+                name.configure(text="Now")
+                value.configure(text=self.MASK)
+            elif shown:
+                when = clock.show(time.strftime("%H:%M", time.localtime(sighting.at)),
+                                  clock.twelve_hour(self.app.manager.settings.clock))
+                name.configure(text=f"{label} ({when})")
+                value.configure(text="\n".join(sighting.lines()) if self._revealed else self.MASK)
+            if label == "Before":
+                (name.grid if shown else name.grid_remove)()
+                (value.grid if shown else value.grid_remove)()
+        self.reveal_button.configure(text="Hide" if self._revealed else "Reveal")
+        if now is not None:
+            text, good = privacy.compare(now, then)
+            self.see_label.configure(text=text, style="Small.TLabel" if good else "Danger.TLabel")
+
+    def _look_up(self):
+        """Ask what address sites see, the way the page is set now."""
+        opts = self.app.manager.transport_options()
+        opts.hide, opts.adapter = self._hiding()
+        opts.proxy_mode = {"Use Windows settings": "system", "No proxy": "none", "Custom": "custom"}[
+            self.proxy_mode_var.get()]
+        opts.proxy = self.v["proxy"].get().strip()
+        self.see_button.state(["disabled"])
+        self.reveal_button.state(["disabled"])
+        self.see_label.configure(text="Looking…", style="Small.TLabel")
+        answers: queue.Queue = queue.Queue()
+
+        def work():
+            try:
+                answers.put((True, privacy.what_sites_see(opts)))
+            except Exception as e:  # noqa: BLE001 - say what happened, whatever it was
+                answers.put((False, str(e) or e.__class__.__name__))
+
+        def poll():
+            if not self.winfo_exists():
+                return
+            try:
+                ok, answer = answers.get_nowait()
+            except queue.Empty:
+                self.after(120, poll)
+                return
+            self.see_button.state(["!disabled"])
+            self.reveal_button.state(["!disabled"])
+            if ok:
+                self.app.seen_by_sites = self.app.seen_by_sites[-19:] + [answer]
+                self._show_seen()
+            else:
+                self._show_seen()
+                self.see_label.configure(text=answer, style="Danger.TLabel")
+
+        threading.Thread(target=work, daemon=True).start()
+        poll()
 
     # ---- speed rules (kept here until Save)
 
@@ -1672,9 +1779,10 @@ class SettingsDialog(Dialog):
     def _add_login(self):
         result = LoginDialog(self, self.theme).show()
         if result:
-            site, user, password = result
+            site, user, password, plain = result
             self._logins = [e for e in self._logins if e["site"] != site]
-            self._logins.append({"site": site, "user": user, "secret": protect_secret(password) if password else ""})
+            self._logins.append({"site": site, "user": user, "secret": protect_secret(password) if password else "",
+                                 "plain": plain})
             self._logins.sort(key=lambda e: e["site"])
             self._fill_logins()
             self.logins_list.selection_set(site)
@@ -1700,20 +1808,27 @@ class SettingsDialog(Dialog):
             return
         for name in ("category_subfolders", "notify_complete", "notify_failed", "sound", "prevent_sleep",
                      "preserve_timestamp", "clipboard_monitor", "confirm_exit", "confirm_delete", "launch_at_startup",
-                     "verify_tls", "browser_integration", "browser_show_dialog", "sched_enabled", "tray_icon",
+                     "https_first", "guard_local", "private_requests", "mark_source", "encrypt_names",
+                     "notify_names", "browser_integration", "browser_show_dialog", "sched_enabled", "tray_icon",
                      "close_to_tray", "animations", "startup_animation", "cap_enabled", "auto_extract",
-                     "extract_delete", "check_updates"):
+                     "extract_delete", "check_updates", "aria2_enabled", "safe_colors", "underline_links",
+                     "strong_focus", "speak"):
             if name in v:
                 setattr(s, name, bool(v[name].get()))
         s.download_dir = v["download_dir"].get().strip() or s.download_dir
         s.clipboard_exts = v["clipboard_exts"].get().strip()
         s.on_exists = "rename" if self.exists_var.get().startswith("Rename") else "overwrite"
+        self._save_accessibility(s)
+        s.hide_with, s.vpn_adapter = self._hiding()
+        if s.hide_with == "vpn" and not s.vpn_adapter:
+            show_message(self, self.theme, "Privacy", "Choose which network connection is your VPN's.", "warning")
+            return
         s.theme = self.theme_var.get().lower()
         s.look = next((k for k, label in LOOK_LABELS.items() if label == self.look_var.get()), s.look)
         if self.language_var is not None:
             s.language = next((code for code, name in self.languages if name == self.language_var.get()), s.language)
         s.max_concurrent =int_value(v["max_concurrent"], 1, 50, s.max_concurrent)
-        s.connections = int_value(v["connections"], 1, 32, s.connections)
+        s.connections = chosen_connections(v["connections"], s.connections)
         s.min_segment_kb = int_value(v["min_segment_kb"], 64, 1048576, s.min_segment_kb)
         s.max_retries = int_value(v["max_retries"], 0, 100, s.max_retries)
         s.retry_delay = float(int_value(v["retry_delay"], 1, 600, int(s.retry_delay)))
@@ -1726,6 +1841,10 @@ class SettingsDialog(Dialog):
             s.global_speed_limit = parse_speed(self.limit_var.get())
         except ValueError:
             show_message(self, self.theme, "Speed limit", "Enter a speed such as 500 KB/s or 2 MB/s.", "warning")
+            return
+        if s.hide_with == "proxy" and not (s.proxy_mode == "custom" and s.proxy):
+            show_message(self, self.theme, "Privacy", "To hide behind a proxy, give its address on the Connection page: "
+                         "choose Custom there.", "warning")
             return
         if s.proxy_mode == "custom" and not s.proxy:
             show_message(self, self.theme, "Proxy", "Enter the proxy address, or choose another proxy option.", "warning")
@@ -1837,6 +1956,135 @@ class SettingsDialog(Dialog):
             self._about_images = (image,)
         return logo
 
+    # ---- browser extensions made for aria2 (see integration/aria2.py)
+
+    STORE = "https://chromewebstore.google.com/detail/aria2-explorer/mpkodccbngfoacfalldjimigbofkhgjn"
+    TRY_WAIT = 6.0  # seconds after the browser has the test file, for the extension to hand it over
+
+    def _fill_catcher(self, tab: ttk.Frame, on: tk.BooleanVar, show_dialog: tk.BooleanVar):
+        app, px = self.app, self.app.theme.px
+        if not app.settings.aria2_salt:
+            app.new_aria2_secret()
+        tab.columnconfigure(0, weight=1)
+        f = ttk.Frame(tab)
+        f.grid(row=0, column=0, sticky="we")
+        f.columnconfigure(2, weight=1)
+        wide = px(550 if app.theme.modern else 530)  # (the page's width, near enough)
+        ttk.Label(f, text="Catch downloads from your browser", style="Bold.TLabel").grid(
+            row=0, column=0, columnspan=5, sticky="w")
+        ttk.Label(f, style="Small.TLabel", justify="left", wraplength=wide, text=(
+            f"{APP_NAME} can take over downloads in Chrome, Edge, Comet and other Chromium browsers, through Aria2 "
+            f"Explorer, an extension made for another download program. It isn't part of {APP_NAME}. Like any "
+            "extension that catches downloads, it can see the sites you visit and their cookies.")).grid(
+            row=1, column=0, columnspan=5, sticky="w", pady=(px(2), px(8)))
+        ttk.Checkbutton(f, text="Accept downloads from the extension", variable=on).grid(
+            row=2, column=0, columnspan=5, sticky="w", pady=px(1))
+        box = ttk.Checkbutton(f, text="Show the Add download window for each one", variable=show_dialog)
+        box.grid(row=3, column=0, columnspan=5, sticky="w", padx=(px(24), 0), pady=px(1))
+        ttk.Label(f, text="Set it up, once in each browser", style="Bold.TLabel").grid(
+            row=4, column=0, columnspan=5, sticky="w", pady=(px(16), px(4)))
+
+        def step(row, number, text):
+            ttk.Label(f, text=f"{number}.", style="Muted.TLabel").grid(row=row, column=0, sticky="nw", padx=(0, px(8)),
+                                                                      pady=px(4))
+            ttk.Label(f, text=text, justify="left", wraplength=wide - px(30)).grid(row=row, column=1, columnspan=4,
+                                                                                  sticky="w", pady=px(4))
+
+        ttk.Label(f, text="1.", style="Muted.TLabel").grid(row=5, column=0, sticky="w", padx=(0, px(8)))
+        row = ttk.Frame(f)
+        row.grid(row=5, column=1, columnspan=4, sticky="we", pady=px(2))
+        ttk.Label(row, text="Add the extension:").pack(side="left", padx=(0, px(10)))
+        make_button(row, text="Open its page", command=lambda: webbrowser.open(self.STORE)).pack(side="left")
+        self._copy_button(row, "Copy link", lambda: self.STORE).pack(side="left", padx=(px(8), 0))
+        step(6, 2, "In its options (right-click its icon, then Options), put these in the first entry of its "
+                   "Download Engine List:")
+        self.rpc_url = tk.StringVar(value=f"http://localhost:{app.server.port}{aria2.PATH}")
+        self.rpc_secret = tk.StringVar(value=app.aria2_secret())
+        # The address runs on to its Copy; the secret's row has the button for a new one as well, at the same right edge.
+        gap = {"padx": (px(8), 0), "pady": px(2)}
+        for r, (label, variable, hidden, span) in enumerate((("RPC URL", self.rpc_url, "", 2),
+                                                             ("Secret Key", self.rpc_secret, "•", 1)), start=7):
+            ttk.Label(f, text=label, style="Muted.TLabel").grid(row=r, column=1, sticky="w", padx=(0, px(10)))
+            ttk.Entry(f, textvariable=variable, state="readonly", show=hidden, width=16).grid(
+                row=r, column=2, columnspan=span, sticky="we", pady=px(2))
+            self._copy_button(f, "Copy", variable.get).grid(row=r, column=2 + span, sticky="we", **gap)
+        make_button(f, text="Generate new secret", command=self._new_secret).grid(row=8, column=4, sticky="we", **gap)
+        step(9, 3, "Set the download size it catches to 0 MB (it starts at 100), and press Save.")
+        ttk.Label(f, text="4.", style="Muted.TLabel").grid(row=10, column=0, sticky="w", padx=(0, px(8)))
+        row = ttk.Frame(f)
+        row.grid(row=10, column=1, columnspan=4, sticky="we", pady=px(2))
+        self.try_button = make_button(row, text="Try it", style="Accent.TButton", command=self._try_catcher)
+        self.try_button.pack(side="left")
+        self.try_button.why = "Tick “Accept downloads from the extension” first."
+        self._copy_button(row, "Copy test link", self.app.aria2.start_test).pack(side="left", padx=(px(8), 0))
+        self.catcher_status = ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=wide)
+        self.catcher_status.grid(row=11, column=0, columnspan=5, sticky="w", pady=(px(6), 0))
+
+        def sync(*_):
+            app.aria2.trial = bool(on.get())  # (it works while Settings is open, to try it before saving)
+            box.state(["!disabled"] if on.get() else ["disabled"])
+            self.try_button.state(["!disabled"] if on.get() else ["disabled"])
+
+        self.catcher_on = on
+        on.trace_add("write", sync)
+        sync()
+        self._poll_catcher()
+
+    def _copy_button(self, parent, text: str, what):
+        """A button that copies what() and says so for a moment."""
+        def copy():
+            value = what()
+            self.clipboard_clear()
+            self.clipboard_append(value)
+            self.app._last_clip = value  # not a link to offer to download
+            button.configure(text="Copied")
+            self.after(1500, lambda: button.winfo_exists() and button.configure(text=text))
+
+        button = make_button(parent, text=text, command=copy)
+        return button
+
+    def _try_catcher(self):
+        webbrowser.open(self.app.aria2.start_test())
+
+    def _new_secret(self):
+        if ask_yes_no(self, self.theme, "Generate a new secret?",
+                      "Extensions set up with the old one stop working until they're given the new one.",
+                      yes="Generate"):
+            self.app.new_aria2_secret()
+            self.rpc_secret.set(self.app.aria2_secret())
+
+    def _catcher_news(self, now: float) -> tuple[str, str]:
+        """What to say about the extension just now, and in which style."""
+        receiver = self.app.aria2
+        if not self.app.server.running:
+            return f"{APP_NAME} can't listen for the extension. {self.app.server.error}", "Warning.TLabel"
+        test = receiver.test_state()
+        refused = receiver.last_refused
+        if test is not None and test["caught"]:
+            return f"It works: {browser_name(test['program'])} handed the test download to {APP_NAME}.", "Success.TLabel"
+        if refused is not None and refused[1] == "secret" and (
+                receiver.last_taken is None or refused[0] > receiver.last_taken[0]):
+            return ("An extension called with the wrong secret. Copy the Secret Key from here into its options, and "
+                    "press Save there."), "Warning.TLabel"
+        if test is not None and test["fetched"] and now - test["fetched"] > self.TRY_WAIT:
+            return ("The browser downloaded the test file itself. In the extension's options, check that catching "
+                    "downloads is on, that its size is 0 MB, and the RPC URL; then press Save there."), "Warning.TLabel"
+        if test is not None and test["fetched"]:
+            return "The browser has the test file. Waiting for the extension…", "Muted.TLabel"
+        if test is not None and now - test["started"] < aria2.TEST_LIFE:
+            return ("Waiting for the browser to open the test link. For a browser that isn't your usual one, copy the "
+                    "test link into it."), "Muted.TLabel"
+        if receiver.last_taken is not None:
+            when, program = receiver.last_taken
+            return f"Last download taken from {browser_name(program)}, {browsers.ago(now - when)}.", "Muted.TLabel"
+        return "Nothing has come from an extension since Downstream started.", "Muted.TLabel"
+
+    def _poll_catcher(self):
+        text, style = self._catcher_news(time.time())
+        if self.catcher_status.cget("text") != text:
+            self.catcher_status.configure(text=text, style=style)
+        self.after(500, self._poll_catcher)
+
     # ---- updates (from Downstream's GitHub releases: see updates.py)
 
     def _fill_updates(self, frame: ttk.Frame, daily: tk.BooleanVar):
@@ -1879,7 +2127,12 @@ class SettingsDialog(Dialog):
             if not updates.can_install():
                 self._open_release_page()
                 return
-            if self.app.manager.any_running() and not ask_yes_no(
+            losing = self.app.losing()
+            if losing:
+                if self.app.ask_about_losing("Update and lose progress?", self.app.losing_text(losing),
+                                             ("Not now", "Update anyway"), parent=self) != 1:
+                    return
+            elif self.app.manager.any_running() and not ask_yes_no(
                     self, self.theme, "Update and restart?",
                     "Downloads that are running pause, and carry on once Downstream has restarted.",
                     yes="Update and restart", no="Not now"):
@@ -2018,22 +2271,19 @@ class SettingsDialog(Dialog):
                        "speed limits, file hashes and signed updates. Built entirely on the Python standard "
                        "library.").pack(anchor="w", pady=(px(6), 0))
         ttk.Separator(frame).grid(row=1, column=0, columnspan=3, sticky="we", pady=px(14))
-        details = self.about_details()
-        if self.theme.modern:
-            details = details[1:]  # (the version is said just above)
+        details = self.about_details()[1:]  # (the version is said just above)
         folders = {"Settings and downloads": ("Open", winapi.open_path),
                    "Log file": ("Show", winapi.reveal_in_folder)}
         for r, (label, value) in enumerate(details, start=2):
             ttk.Label(frame, text=label, style="Muted.TLabel").grid(row=r, column=0, sticky="nw",
                                                                     padx=(0, px(16)), pady=px(2))
-            shown = self._shortened(value, px(300)) if self.theme.modern and label in folders else value
-            ttk.Label(frame, text=shown, wraplength=px(300 if self.theme.modern else 360), justify="left").grid(
-                row=r, column=1, sticky="w", pady=px(2))
+            shown = self._shortened(value, px(300)) if label in folders else value
+            ttk.Label(frame, text=shown, wraplength=px(300), justify="left").grid(row=r, column=1, sticky="w", pady=px(2))
             if label in folders:
                 text, action = folders[label]
                 make_button(frame, text=text, style="Small.TButton",
-                           command=lambda a=action, v=value: a(v)).grid(row=r, column=2, sticky="e",
-                                                                        padx=(px(8), 0))
+                           command=lambda a=action, v=value: a(v)).grid(row=r, column=2, sticky="e", padx=(px(8), 0),
+                                                                        pady=px(2))
         r = len(details) + 2
         ttk.Separator(frame).grid(row=r, column=0, columnspan=3, sticky="we", pady=px(14))
         row = ttk.Frame(frame)
@@ -2503,6 +2753,11 @@ LOOK_LABELS = {
 }
 
 
+CONTRAST_LABELS = {"system": "Same as Windows", "normal": "Standard", "high": "Higher"}
+MOTION_LABELS = {"system": "Same as Windows", "on": "Yes", "off": "No"}
+HOLD_LABELS = {0: "As usual", 10: "10 seconds", 20: "20 seconds", -1: "Until I close them"}
+
+
 def clock_labels() -> dict[str, str]:
     return {
         "system": f"Like Windows ({'12' if clock.twelve_hour('system') else '24'}-hour)",
@@ -2528,14 +2783,15 @@ class PropertiesDialog(Dialog):
         self.cookies_var = tk.StringVar(value=task.cookies)
         self.user_var = tk.StringVar(value=task.auth_user)
         self.pass_var = tk.StringVar(value=unprotect_secret(task.auth_secret))
-        self.conn_var = tk.StringVar(value=str(task.connections or app.manager.settings.connections))
+        self.conn_var = tk.StringVar(value=connections_label(task.connections or app.manager.settings.connections))
         self.limit_var = tk.StringVar(value=speed_label(task.speed_limit))
         self.sum_type_var = tk.StringVar(value=_KIND_TO_CHECKSUM.get(task.checksum_type, "None"))
         self.sum_var = tk.StringVar(value=task.checksum_value)
         self._results: queue.Queue = queue.Queue()
 
         ttk.Label(self.body, text=task.filename, style="Title.TLabel", wraplength=px(520)).pack(anchor="w")
-        ttk.Label(self.body, text=app.status_text(task), style="Muted.TLabel").pack(anchor="w", pady=(px(2), px(12)))
+        ttk.Label(self.body, text="\n".join(filter(None, (app.status_text(task), app.advice(task)))),
+                  style="Muted.TLabel", wraplength=px(560), justify="left").pack(anchor="w", pady=(px(2), px(12)))
         nb = make_notebook(self.body)
         nb.pack(fill="both", expand=True)
 
@@ -2569,13 +2825,8 @@ class PropertiesDialog(Dialog):
         ]
         if task.active_seconds > 1 and task.downloaded:
             facts.append(("Average speed", human_speed(task.downloaded / task.active_seconds)))
-        if theme.modern:
-            self._facts_in_columns(g, facts)
-        for i, (label, value) in enumerate([] if theme.modern else facts, start=4):
-            ttk.Label(g, text=label, style="Muted.TLabel").grid(row=i, column=0, sticky="nw", padx=(0, px(12)), pady=px(1))
-            e = ttk.Label(g, text=value, wraplength=px(440), justify="left")
-            e.grid(row=i, column=1, sticky="w", pady=px(1))
-        r = 4 + len(facts)
+        self._facts_in_columns(g, facts)
+        r = 5
         ttk.Label(g, text="When done").grid(row=r, column=0, sticky="w", padx=(0, px(12)), pady=(px(10), px(3)))
         self.when_done = _WhenDoneRow(g, theme, task.when_done, task.when_done_target)
         self.when_done.frame.grid(row=r, column=1, sticky="we", pady=(px(10), px(3)))
@@ -2589,7 +2840,13 @@ class PropertiesDialog(Dialog):
         c.columnconfigure(1, weight=1)
         nb.add(c, text="Connection")
         ttk.Label(c, text="Connections").grid(row=0, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
-        ttk.Spinbox(c, from_=1, to=32, textvariable=self.conn_var, width=5).grid(row=0, column=1, sticky="w")
+        conns = ttk.Frame(c)
+        conns.grid(row=0, column=1, sticky="we")
+        connections_choice(conns, self.conn_var).pack(side="left")
+        if task.automatic:
+            n = task.active_connections
+            ttk.Label(conns, text=f"Using {n} now" if n else "As many as make it faster",
+                      style="Small.TLabel").pack(side="left", padx=(px(10), 0))
         ttk.Label(c, text="Speed limit").grid(row=1, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
         ttk.Combobox(c, textvariable=self.limit_var, values=SPEED_PRESETS, width=12).grid(row=1, column=1, sticky="w")
         ttk.Label(c, text="Speed limit and connections apply right away, even while downloading.",
@@ -2611,6 +2868,13 @@ class PropertiesDialog(Dialog):
         ttk.Label(c, text="Other addresses for the same file, one per line: its connections are shared between them. "
                           "Logins and cookies still go only to the main address's site.", style="Small.TLabel",
                   wraplength=px(440), justify="left").grid(row=8, column=1, sticky="w")
+        self.unchecked_var = tk.BooleanVar(value=task.unchecked)
+        if is_encrypted(task.url) or task.problem == "certificate":
+            box = ttk.Checkbutton(c, text="Don't check its site's certificate, until Downstream closes (saved logins "
+                                          "aren't sent)", variable=self.unchecked_var)
+            box.grid(row=9, column=1, sticky="w", pady=(px(8), 0))
+            if running:
+                box.state(["disabled"])
         if running:
             self.headers_text.text.configure(state="disabled")
             self.mirrors_text.text.configure(state="disabled")
@@ -2659,7 +2923,7 @@ class PropertiesDialog(Dialog):
         self.show()
 
     def _facts_in_columns(self, g: ttk.Frame, facts: list[tuple[str, str]]) -> None:
-        """The modern look: what's known about the download, two to a row (the long ones have a row each)."""
+        """What's known about the download, two to a row (the long ones have a row each)."""
         px, measure = self.theme.px, self.theme.fonts["base"].measure
         edge = measure("Time downloading") + px(16)
         g.columnconfigure(0, minsize=edge)
@@ -2735,8 +2999,8 @@ class PropertiesDialog(Dialog):
         if problem:
             show_message(self, self.theme, "When done", problem, "warning")
             return
-        conns = int_value(self.conn_var, 1, 32, manager.settings.connections)
-        t.connections = 0 if conns == manager.settings.connections else conns
+        setting = manager.settings.connections
+        t.connections = task_connections(chosen_connections(self.conn_var, setting), setting)
         t.set_speed_limit(limit)
         t.when_done, t.when_done_target = self.when_done.values()
         if self.queue_choice.shown:
@@ -2755,14 +3019,17 @@ class PropertiesDialog(Dialog):
                 t.final_url = ""
                 t.log("Address changed")
                 if t.status == Status.FAILED:
-                    t.error = ""
+                    t.error = t.problem = ""
             t.referer = self.referer_var.get().strip()
             new_cookies = self.cookies_var.get().strip()
             if new_cookies != t.cookies:
                 t.cookies = new_cookies
                 t.browser_cookies = []  # edited by hand: these now apply to the download's own site only
-            t.auth_user = self.user_var.get().strip()
-            t.auth_secret = protect_secret(self.pass_var.get()) if self.pass_var.get() else ""
+            user, password = self.user_var.get().strip(), self.pass_var.get()
+            if (user, password) != (t.auth_user, unprotect_secret(t.auth_secret) if t.auth_secret else ""):
+                t.login_saved = False  # it's this download's own now
+            t.auth_user, t.auth_secret = user, protect_secret(password) if password else ""
+            t.unchecked = self.unchecked_var.get()
             t.headers = parse_header_lines(self.headers_text.get())
             mirrors = [line.strip() for line in self.mirrors_text.get().splitlines() if line.strip()]
             bad = [m for m in mirrors if not downloadable(m)]

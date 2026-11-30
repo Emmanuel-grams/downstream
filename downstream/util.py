@@ -102,6 +102,23 @@ def split_ext(name: str) -> tuple[str, str]:
     return root, ext
 
 
+# Files Windows acts on when their folder is merely opened (their icon or layout can come from another computer, which
+# then learns who's signed in here), or that start something while looking like a document. Browsers rename these too.
+_RISKY_NAMES = {"desktop.ini", "thumbs.db", "autorun.inf", "folder.htt"}
+_RISKY_EXTS = {".lnk", ".scf", ".url", ".pif", ".local", ".library-ms", ".searchconnector-ms", ".search-ms",
+               ".settingcontent-ms", ".website", ".appref-ms", ".theme", ".themepack", ".contact", ".diagcab"}
+
+
+def make_safe_name(name: str) -> str:
+    """The name, so that Windows only takes it for a file."""
+    root, ext = os.path.splitext(name)
+    if name.lower() in _RISKY_NAMES:
+        return "_" + name
+    if ext.lower() in _RISKY_EXTS or re.fullmatch(r"\.\{[0-9a-fA-F-]{36}\}", ext):  # (an ending like that is a kind)
+        return name + ".download"
+    return name
+
+
 def sanitize_filename(name: str, fallback: str = "download") -> str:
     # Invisible direction marks can make "photo‮gpj.exe" display as "photoexe.jpg": drop them.
     name = _BIDI_CONTROLS.sub("", name or "")
@@ -115,7 +132,7 @@ def sanitize_filename(name: str, fallback: str = "download") -> str:
         root, ext = split_ext(name)
         ext = ext[:20]
         name = root[: 200 - len(ext)].rstrip(". ") + ext
-    return name
+    return make_safe_name(name)
 
 
 def _fix_mojibake(value: str) -> str:

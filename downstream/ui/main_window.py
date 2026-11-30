@@ -13,21 +13,22 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, ttk
 
-from .. import APP_NAME, VERSION, clock, i18n, metalink, shortcuts, updates, winapi
+from .. import APP_NAME, VERSION, clock, i18n, metalink, shortcuts, speech, updates, winapi
 from ..browsers import ContactLog
 from ..i18n import N_, ntr, tr
 from ..categories import CATEGORY_NAMES
 from ..config import Settings, data_dir
 from ..engine import DownloadManager, Status
 from ..engine.task import ACTIVE_STATUSES, PREVIEWABLE, DownloadTask
-from ..integration import BROWSER_EXTENSION
+from ..integration import BROWSER_EXTENSION, aria2
 from ..integration.pairing import load_or_create_key, prepare_extension
 from ..integration.server import IntegrationServer
 from ..tray import TrayIcon
-from ..util import day_and_time, format_timestamp, human_duration, human_size, human_speed, url_extension
+from ..util import day_and_time, human_duration, human_size, human_speed, url_extension
 from .dialogs import (
     SPEED_PRESETS,
     AddDialog,
@@ -44,7 +45,7 @@ from .dialogs import (
     show_about,
     speed_label,
 )
-from . import fx
+from . import access, fx
 from .images import app_icon, pie_image
 from .menus import PopupMenu
 from .modern import (
@@ -71,6 +72,7 @@ from .widgets import (
     SidebarItem,
     ToastManager,
     ToolButton,
+    Tooltip,
     ask_yes_no,
     make_button,
     order_buttons,
@@ -129,6 +131,7 @@ SHORTCUTS = [
     ("Ctrl+Up / Ctrl+Down", N_("Move in the queue")),
     ("Ctrl+A", N_("Select all")),
     ("Ctrl+F", N_("Search")),
+    ("Esc", N_("Close the notifications")),
     ("Ctrl+,", N_("Settings")),
     ("Ctrl+Q", N_("Quit")),
 ]
@@ -145,9 +148,10 @@ class App:
         self.settings_path = settings_path
         self.manager = manager
         self.theme = Theme(root, settings.theme, settings.look)
-        self.theme.apply()
+        self.theme.access = access.from_settings(settings, self.theme.dpi_scale)
+        self.theme.refresh()
         self.clock = fx.clock_for(root)
-        self.clock.enabled = settings.animations
+        self.clock.enabled = access.moving(settings)
         self.reveal = Reveal(root, self.theme, self.clock)  # button edges light up near the pointer (modern look)
         self.header: AuroraHeader | None = None  # the modern look's toolbar
         self.splash: Splash | None = None
@@ -155,6 +159,8 @@ class App:
         self._rebuilding = False
         self.ui_queue: queue.Queue = queue.Queue()
         self.toasts = ToastManager(root, self.theme)
+        self.speaker = speech.Speaker()
+        self._set_up_toasts()
         self.filter_key = "all"
         self.sort_key: str | None = None
         self.sort_reverse = False
@@ -163,17 +169,24 @@ class App:
         self._tk_widgets: list[tuple[tk.Widget, str, str]] = []
         self._awake = False
         self._quitting = False  # quit() has begun: the window is going, or gone
+        self._asking = False  # about losing what's downloaded
+        self.seen_by_sites: list = []  # the addresses looked up in Settings > Privacy, until Downstream closes
         self._last_clip = None
         self._clip_tick = 0
         self._details_task_id: str | None = None
         self._dots: dict[str, tk.PhotoImage] = {}
-        self._fits: dict[tuple[str, int], str] = {}  # text cut to a column's width (see _fitted)
+        self._fits: dict[tuple[str, int, str], str] = {}  # text cut to a column's width (see _fitted)
         self._fit_name = self._fit_status = 10_000
         self._now, self._twelve = time.time(), False
 
         root.title(APP_NAME)
         self._make_icons()
         self.contacts = ContactLog(data_dir() / "browsers.json") if BROWSER_EXTENSION else None
+        self._aria2_tasks: dict[str, str] = {}  # what an extension knows a download as -> its id
+        self.aria2 = aria2.Receiver(
+            enabled=lambda: self.settings.aria2_enabled, secret=self.aria2_secret,
+            add=lambda item: self._api_request("add", {"items": [item], "client": "aria2"}),
+            stats=self._aria2_stats, status=self._aria2_status)
         self.server = self._make_server(settings.server_port)
         self.server.start()
         self.tray: TrayIcon | None = None
@@ -187,7 +200,8 @@ class App:
         root.update_idletasks()
         style_window(root, self.theme)
         self._shown = False
-        play = self.theme.modern and settings.startup_animation and not start_minimized
+        play = (self.theme.modern and settings.startup_animation and not start_minimized
+                and not access.still(settings))
         if start_minimized and self.tray_running:
             pass  # started at sign-in: wait in the notification area, out of the taskbar
         elif start_minimized:
@@ -281,7 +295,7 @@ class App:
             color = {"active": c["accent"], "queued": c["warning"], "paused": c["faint"], "completed": c["success"],
                      "failed": c["danger"]}[state]
             img = pie_image(self.root, px(14), px(30), px(13), color, c["bar_bg"], c["surface"], step / PIE_STEPS,
-                            check="#ffffff" if state == "completed" else None)
+                            check=c.get("mark", "#ffffff") if state == "completed" else None)
             self._dots[key] = img
         return img
 
@@ -393,7 +407,7 @@ class App:
             ("remove", "delete", tr("Remove"), self.remove_selected, tr("Remove the selected downloads (Delete)")),
             None,
             ("queue", "stop", tr("Stop queue"), self.toggle_queue, tr("Start or stop processing the queue")),
-            ("pause_all", "pause", tr("Pause all"), self.manager.pause_all, tr("Pause every download")),
+            ("pause_all", "pause", tr("Pause all"), self.pause_all, tr("Pause every download")),
             None,
             ("schedule", "calendar", tr("Scheduler"), lambda: self.settings_dialog("scheduler"),
              tr("Start and stop the queue at set times")),
@@ -431,7 +445,7 @@ class App:
                                      font=theme.fonts["base"], borderwidth=0, bg=bg, fg=theme.c["text"],
                                      insertbackground=theme.c["text"], selectbackground=theme.c["select"],
                                      selectforeground=theme.c["text"])
-        self.search_entry.pack(side="left", ipady=px(5))
+        self.search_entry.pack(side="left", ipady=px(5), fill="x", expand=True)
         self.search_hint = tk.Label(parent, text=tr("Search downloads"), font=theme.fonts["base"], bg=bg,
                                     fg=theme.c["muted"])
         self.search_hint.bind("<Button-1>", lambda e: self.search_entry.focus_set())
@@ -464,7 +478,7 @@ class App:
         button("remove", "delete", tr("Remove"), self.remove_selected, tr("Remove the selected downloads (Delete)"))
         sep()
         button("queue", "stop", tr("Stop queue"), self.toggle_queue, tr("Start or stop processing the queue"))
-        button("pause_all", "pause", tr("Pause all"), self.manager.pause_all, tr("Pause every download"))
+        button("pause_all", "pause", tr("Pause all"), self.pause_all, tr("Pause every download"))
         sep()
         button("schedule", "calendar", tr("Scheduler"), lambda: self.settings_dialog("scheduler"),
                tr("Start and stop the queue at set times"))
@@ -485,7 +499,7 @@ class App:
             self._tk(self.search_entry, key, opt)
         self.search_entry.pack(side="left", ipady=px(5), padx=(0, px(8)))
         self.search_hint = self._tk(tk.Label(search, text=tr("Search downloads"), font=theme.fonts["base"]), "surface2")
-        self._tk(self.search_hint, "faint", "fg")
+        self._tk(self.search_hint, "muted", "fg")
         self.search_hint.bind("<Button-1>", lambda e: self.search_entry.focus_set())
         self._place_search_hint()
         self.search_var.trace_add("write", lambda *a: (self._place_search_hint(), self.refresh()))
@@ -516,21 +530,21 @@ class App:
 
         def section(text):
             label = self._tk(tk.Label(side, text=text, font=self.theme.fonts["small_bold"], anchor="w"), "surface")
-            self._tk(label, "faint", "fg")
+            self._tk(label, "muted", "fg")
             label.pack(fill="x", padx=px(16), pady=(px(14), px(4)))
 
-        section(tr("DOWNLOADS"))
+        section(tr("Downloads"))
         for key, glyph, text in FILTERS:
             item = SidebarItem(side, self.theme, key, glyph, tr(text), self.set_filter)
             item.pack(fill="x")
             self.side_items[key] = item
-        section(tr("CATEGORIES"))
+        section(tr("Categories"))
         for cat in CATEGORY_NAMES:
             item = SidebarItem(side, self.theme, f"cat:{cat}", CATEGORY_GLYPHS[cat], tr(cat), self.set_filter)
             item.pack(fill="x")
             self.side_items[f"cat:{cat}"] = item
         if self.settings.queues:
-            section(tr("QUEUES"))
+            section(tr("Queues"))
             for qid, name in self._queue_list():
                 item = SidebarItem(side, self.theme, f"queue:{qid}", "queue", name, self.set_filter)
                 item.pack(fill="x")
@@ -547,33 +561,30 @@ class App:
         frame.columnconfigure(0, weight=1)
         cols = [c[0] for c in COLUMNS]
         self.tree = ttk.Treeview(frame, columns=cols, show="tree headings", selectmode="extended", height=4)
-        widths = self.settings.column_widths or {}
-        prefix = self._width_prefix
+        prefix, zoom = self._width_prefix, self.theme.access.zoom
+        widths = {k: round(v * zoom) for k, v in (self.settings.column_widths or {}).items()
+                  if isinstance(v, (int, float))}
         self.tree.heading("#0", text=tr("Name"), anchor="w", command=lambda: self.sort_by("name"))
         self.tree.column("#0", width=widths.get(prefix + "#0", px(300)), minwidth=px(160), stretch=True, anchor="w")
         for key, heading, width, anchor, stretch in COLUMNS:
-            text = tr(heading)
             if self.theme.modern:
                 width = MODERN_WIDTHS[key]
-                if key == "status":
-                    text = STATUS_GAP + text
-            self.tree.heading(key, text=text, anchor=anchor, command=lambda k=key: self.sort_by(k))
+            self.tree.heading(key, text=self._heading(key, heading), anchor=anchor, command=lambda k=key: self.sort_by(k))
             self.tree.column(key, width=widths.get(prefix + key, px(width)), minwidth=px(50), anchor=anchor,
                              stretch=stretch)
         ysb = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
         self.tree.grid(row=0, column=0, sticky="nsew")
         ysb.grid(row=0, column=1, sticky="ns")
-        if self.theme.modern:
-            def scrolled(first, last):  # the scroll bar only when there's something to scroll
-                ysb.set(first, last)
-                if float(first) <= 0.0 and float(last) >= 1.0:
-                    ysb.grid_remove()
-                else:
-                    ysb.grid()
 
-            self.tree.configure(yscrollcommand=scrolled)
-        else:
-            self.tree.configure(yscrollcommand=ysb.set)
+        def scrolled(first, last):  # the scroll bar only when there's something to scroll
+            ysb.set(first, last)
+            if float(first) <= 0.0 and float(last) >= 1.0:
+                ysb.grid_remove()
+            else:
+                ysb.grid()
+
+        self.tree.configure(yscrollcommand=scrolled)
+        self.tree.bind("<Configure>", lambda e: self._fit_columns(e.width))
         self._configure_tags()
         self._marked: set[str] = set()
         if self.theme.modern:
@@ -590,31 +601,52 @@ class App:
         self.tree.bind("<Return>", lambda e: self.open_selected())
         self.tree.bind("<Alt-Return>", lambda e: self.properties_selected())
 
-        self.empty_label = self._tk(tk.Label(frame, justify="center", font=self.theme.fonts["base"]), "surface")
-        self._tk(self.empty_label, "muted", "fg")
-        self._empty_art = None
-        if self.theme.modern:  # the logo, faded, what's missing, what to do about it, and a button that does it
+        # An empty list says what's missing and what to do about it, with a button that does it. (In the modern look,
+        # under the logo, faded.)
+        self.empty_box = self._tk(tk.Frame(frame), "surface")
+        if self.theme.modern:
             self._empty_art = quiet_logo(self.root, self.theme, px(64))
-            self.empty_box = self._tk(tk.Frame(frame), "surface")
             self._tk(tk.Label(self.empty_box, image=self._empty_art, bd=0), "surface").pack()
-            self.empty_title = ttk.Label(self.empty_box, style="SurfaceTitle.TLabel")
-            self.empty_title.pack(pady=(px(8), px(4)))
-            self.empty_text = ttk.Label(self.empty_box, style="SurfaceMuted.TLabel", justify="center",
-                                        wraplength=px(380))
-            self.empty_text.pack()
+        self.empty_title = ttk.Label(self.empty_box, style="SurfaceTitle.TLabel")
+        self.empty_title.pack(pady=(px(8), px(4)))
+        self.empty_text = ttk.Label(self.empty_box, style="SurfaceMuted.TLabel", justify="center", wraplength=px(380))
+        self.empty_text.pack()
+        if self.theme.modern:
             self.empty_button = RevealButton(self.empty_box, self.theme, self.clock, "", lambda: None, accent=True,
                                              reveal=self.reveal)
+        else:
+            self.empty_button = ttk.Button(self.empty_box, style="Accent.TButton")
+
+    def _fit_columns(self, width: int) -> None:
+        """In a narrow window (or with large text), the columns that matter least make way for the status."""
+        if width < 50:
+            return  # (not shown yet)
+        px, tree = self.theme.px, self.tree
+        shown = [c[0] for c in COLUMNS]
+        for spare in ("added", "eta", "size"):
+            need = px(160) + px(150) + sum(tree.column(c, "width") for c in shown if c != "status")
+            if need <= width:
+                break
+            shown.remove(spare)
+        if list(map(str, tree.cget("displaycolumns"))) != shown:
+            tree.configure(displaycolumns=shown)
+            # The name and the status share what's left (ttk doesn't work it out again for other columns).
+            left = width - sum(tree.column(c, "width") for c in shown if c != "status")
+            status = max(px(150), round(left * 0.45))
+            tree.column("status", width=status)
+            tree.column("#0", width=max(px(160), left - status))
 
     @property
     def _width_prefix(self) -> str:
-        """Each look remembers its own column widths (their type differs): the legacy look's under plain names."""
+        """Each look remembers its own column widths (their type differs): the legacy look's under plain names.
+        They're kept as they'd be at the usual size of text."""
         return "modern:" if self.theme.modern else ""
 
     def _remember_widths(self) -> None:
-        tree, prefix = self.tree, self._width_prefix
+        tree, prefix, zoom = self.tree, self._width_prefix, self.theme.access.zoom
         kept = {k: v for k, v in (self.settings.column_widths or {}).items()
                 if k.startswith("modern:") != bool(prefix)}
-        self.settings.column_widths = {**kept, **{prefix + col: tree.column(col, "width")
+        self.settings.column_widths = {**kept, **{prefix + col: round(tree.column(col, "width") / zoom)
                                                   for col in ["#0"] + [c[0] for c in COLUMNS]}}
 
     def _configure_tags(self):
@@ -658,7 +690,7 @@ class App:
         d.columnconfigure(1, weight=1)
         pad = px(18)
         modern = theme.modern
-        text_pad = (pad - px(2), pad) if modern else pad  # (labels start 2 in: so they line up with the bars)
+        text_pad = (pad - px(2), pad)  # (labels start 2 in: so they line up with the bars)
         if modern:
             # The category's icon in white on a gradient tile.
             self._d_tile = tile_image(self.root, px(44), px(12), theme.gradient)
@@ -681,7 +713,7 @@ class App:
         else:
             def button(text, command, accent=False):
                 return ttk.Button(btns, text=text, command=command, style="Accent.TButton" if accent else "TButton")
-        self.d_open = button(tr("Open"), self.open_selected)
+        self.d_open = button(tr("Open"), self._details_open)
         self.d_open.pack(side="left")
         self.d_folder = button(tr("Show in folder"), self.open_folder_selected)
         self.d_folder.pack(side="left", padx=(px(8), 0))
@@ -704,7 +736,7 @@ class App:
         self.d_pct.grid(row=0, column=1, padx=(px(10), 0))
         self.d_stats = ttk.Label(d, text="", style="Surface.TLabel")
         self.d_stats.grid(row=3, column=0, columnspan=3, sticky="w", padx=text_pad, pady=(px(2), px(8)))
-        seg_label = ttk.Label(d, text=tr("Connections") if modern else tr("CONNECTIONS"), style="SurfaceSmall.TLabel")
+        seg_label = ttk.Label(d, text=tr("Connections"), style="SurfaceSmall.TLabel")
         seg_label.grid(row=4, column=0, columnspan=3, sticky="w", padx=text_pad)
         self.d_segments = GradientSegments(d, theme) if modern else SegmentBar(d, theme)
         self.d_segments.grid(row=5, column=0, columnspan=3, sticky="we", padx=pad, pady=(px(3), px(10)))
@@ -724,6 +756,10 @@ class App:
             e.grid(row=r, column=1, sticky="we", pady=px(1))
         self.d_empty = ttk.Label(d, text="", style="SurfaceMuted.TLabel", justify="center")
         self._details_art = quiet_logo(self.root, theme, px(40)) if modern else None
+        self._d_buttons = btns
+        self._d_status_full = ""
+        Tooltip(self.d_status, lambda: self._d_status_full if self.d_status.cget("text") != self._d_status_full else "",
+                theme)
         self._details_widgets = [self.d_icon, self.d_title, self.d_status, btns, bar, self.d_stats, seg_label,
                                  self.d_segments, info]
 
@@ -752,7 +788,7 @@ class App:
         m.add_command(label=tr("Download again from the start"), command=self.redownload_selected, state=has)
         m.add_separator()
         m.add_command(label=tr("Resume all"), command=self.manager.resume_all)
-        m.add_command(label=tr("Pause all"), command=self.manager.pause_all)
+        m.add_command(label=tr("Pause all"), command=self.pause_all)
         if self.settings.queues:
             m.add_cascade(label=tr("Start or stop a queue"), menu=self._queues_menu(m))
             if tasks:
@@ -787,7 +823,7 @@ class App:
             theme.add_radiobutton(label=tr(label), value=name, variable=self._theme_var,
                                   command=lambda n=name: self.set_theme(n))
         theme.add_separator()
-        modern = "normal" if self.theme.modern else "disabled"
+        modern = "normal" if self.theme.modern and not access.still(self.settings) else "disabled"
         self._anim_var = tk.BooleanVar(value=self.settings.animations)
         theme.add_checkbutton(label=tr("Moving gradients and effects"), variable=self._anim_var, state=modern,
                               command=lambda: self.set_animations(self._anim_var.get()))
@@ -795,6 +831,7 @@ class App:
         theme.add_checkbutton(label=tr("Startup animation"), variable=self._splash_var, state=modern,
                               command=lambda: self.set_startup_animation(self._splash_var.get()))
         m.add_cascade(label=tr("Theme"), menu=theme)
+        m.add_command(label=tr("Accessibility…"), command=lambda: self.settings_dialog("accessibility"))
         sort = self.theme.make_menu(m)
         self._sort_var = tk.StringVar(value=self.sort_key or "")
         for key, label in SORT_LABELS.items():
@@ -930,6 +967,8 @@ class App:
             m.add_command(label=tr("Download again from the start"), command=self.redownload_selected)
             m.add_separator()
             m.add_command(label=tr("Copy address"), accelerator="Ctrl+C", command=self.copy_url)
+            m.add_command(label=tr("Open its page in the browser"), command=lambda: self.open_in_browser(t),
+                          state=st(one and bool(self.browser_address(t))))
             m.add_command(label=tr("Refresh address…"), command=lambda: PropertiesDialog(self, t), state=st(one))
             m.add_separator()
             move = self.theme.make_menu(m)
@@ -969,6 +1008,7 @@ class App:
         r.bind("<Control-q>", lambda e: self.on_close())
         r.bind("<Control-comma>", lambda e: show("settings", self.settings_dialog))
         r.bind("<Control-f>", lambda e: self._find())
+        r.bind("<Escape>", lambda e: self.toasts.close_all())
         r.bind("<Control-r>", guard(lambda: show("resume", self.resume_selected)))
         r.bind("<Control-p>", guard(lambda: show("pause", self.pause_selected)))
         r.bind("<Delete>", guard(lambda: show("remove", self.remove_selected)))
@@ -1078,8 +1118,12 @@ class App:
             return tr("Pausing…")
         s = t.status
         if s == Status.CONNECTING:
-            if t.retry_at:
-                return tr("Retrying in {seconds}s", seconds=max(0, int(t.retry_at - time.time() + 0.5)))
+            at = t.retry_at
+            if at:
+                if t.problem == "route":
+                    return tr("Waiting · {error}", error=t.error)
+                seconds = max(0, int(at - time.time() + 0.5))
+                return tr("Retrying in {seconds}s · {error}", seconds=seconds, error=t.error)
             return tr("Connecting…")
         if s == Status.DOWNLOADING:
             return ntr("Downloading · {n} connection", "Downloading · {n} connections", t.active_connections)
@@ -1101,13 +1145,59 @@ class App:
             return tr("Failed · {error}", error=t.error) if t.error else tr("Failed")
         return s.value
 
+    def advice(self, t: DownloadTask) -> str:
+        """What can be done about a download that failed, or why its next try may do better."""
+        waiting, failed = t.retry_at is not None, t.status == Status.FAILED
+        if not waiting and not failed:
+            return ""
+        if t.problem in ("busy", "reset"):
+            if waiting and t.automatic:
+                n = t.allowed_connections()
+                return ntr("The next try uses {n} connection.", "The next try uses at most {n} connections.", n)
+            if not t.automatic and t.connection_limit() > 1:
+                return tr("It may allow fewer connections: try Automatic, or 1, in Properties.")
+            return tr("If it keeps happening, the site may want its downloads made in a browser.")
+        if t.problem == "cut":
+            return tr("If it keeps happening, the site may want its downloads made in a browser.")
+        if t.problem == "route":
+            return tr("Nothing goes out any other way meanwhile (Settings > Privacy).")
+        if t.problem == "certificate":
+            return tr("If you trust the site anyway, its check can be turned off for this download in Properties.")
+        if t.problem == "server":
+            return tr("That's usually only for a while.")
+        if t.problem == "network":
+            return tr("Check your internet connection. If other sites work, this one may be down.")
+        if t.problem == "page":
+            return tr("It may want you to sign in, or to start the download in your browser.")
+        return ""
+
+    @staticmethod
+    def browser_address(t: DownloadTask) -> str:
+        """Where to send a browser for this download: the page it came from, if known."""
+        return next((a for a in (t.referer, t.url) if a.lower().startswith(("http://", "https://"))), "")
+
+    def open_in_browser(self, t: DownloadTask):
+        address = self.browser_address(t)
+        if address:
+            webbrowser.open(address)
+
+    def _suits_browser(self, t: DownloadTask) -> bool:
+        """It failed in a way a browser might not."""
+        return (t.status == Status.FAILED and t.problem in ("page", "busy", "reset", "cut", "denied")
+                and bool(self.browser_address(t)))
+
+    def _details_open(self):
+        sel = self.selected_tasks()
+        if len(sel) == 1 and self._suits_browser(sel[0]):
+            self.open_in_browser(sel[0])
+        else:
+            self.open_selected()
+
     def _progress_text(self, t: DownloadTask) -> str:
         p = t.progress
         if p is None:
             return ""
-        if self.theme.modern:
-            return "100%" if p >= 1 else f"{min(99, round(p * 100))}%"  # (never 100% before it's done)
-        return "100%" if p >= 1 else f"{p * 100:.1f}%"
+        return "100%" if p >= 1 else f"{min(99, round(p * 100))}%"  # (never 100% before it's done)
 
     def _dot_key(self, t: DownloadTask) -> str:
         if t.is_running or t.status in ACTIVE_STATUSES:
@@ -1123,16 +1213,15 @@ class App:
         else:
             size = ""
         running = t.is_running and t.status == Status.DOWNLOADING
-        name, status = t.filename, self.status_text(t)
-        if self.theme.modern:
-            name, status = self._fitted(name, self._fit_name), STATUS_GAP + self._fitted(status, self._fit_status)
+        name = self._fitted(t.filename, self._fit_name)
+        status = STATUS_GAP + self._fitted(self.status_text(t), self._fit_status)
         values = (
             size,
             self._progress_text(t),
             human_speed(t.speed) if running else "",
             human_duration(t.eta) if running else "",
             status,
-            self._when(t.created) if self.theme.modern else format_timestamp(t.created),
+            self._when(t.created),
         )
         state = self._dot_key(t)
         fraction = 1.0 if state in ("failed", "completed") else (t.progress or 0)
@@ -1146,14 +1235,14 @@ class App:
             return tr("Today {time}", time=hour)
         return tr("Yesterday {time}", time=hour) if day == "yesterday" else day
 
-    def _fitted(self, text: str, width: int) -> str:
+    def _fitted(self, text: str, width: int, font: str = "base") -> str:
         """text, ending in an ellipsis if it's wider than its column (the list would cut it off mid-letter)."""
-        key = (text, width)
+        key = (text, width, font)
         fitted = self._fits.get(key)
         if fitted is None:
             if len(self._fits) > 4000:
                 self._fits.clear()
-            fitted, measure = text, self.theme.fonts["base"].measure
+            fitted, measure = text, self.theme.fonts[font].measure
             if measure(text) > width:
                 low, high = 0, len(text)
                 while low < high:  # the most letters that fit
@@ -1167,11 +1256,10 @@ class App:
         tasks = self.visible_tasks()
         ids = [t.id for t in tasks]
         tree = self.tree
-        if self.theme.modern:
-            px = self.theme.px
-            self._fit_name = tree.column("#0", "width") - px(44)  # its icon, and the padding either side
-            self._fit_status = tree.column("status", "width") - px(10) - self.theme.fonts["base"].measure(STATUS_GAP)
-            self._now, self._twelve = time.time(), clock.twelve_hour(self.settings.clock)
+        px = self.theme.px
+        self._fit_name = tree.column("#0", "width") - px(44)  # its icon, and the padding either side
+        self._fit_status = tree.column("status", "width") - px(10) - self.theme.fonts["base"].measure(STATUS_GAP)
+        self._now, self._twelve = time.time(), clock.twelve_hour(self.settings.clock)
         if ids != self._shown_ids:
             wanted = set(ids)
             for iid in tree.get_children():
@@ -1203,24 +1291,7 @@ class App:
         self.update_details()
 
     def _update_empty(self, tasks):
-        if self.theme.modern:
-            self._update_empty_box(tasks)
-            return
-        if tasks:
-            self.empty_label.place_forget()
-            return
-        if self.search_var.get().strip():
-            text = tr("No downloads match your search.")
-        elif self.filter_key == "all":
-            text = tr("No downloads yet.\n\nClick Add URL, press Ctrl+N, or copy a download link —\n"
-                      "Downstream will offer to fetch it.")
-        else:
-            text = tr("Nothing here right now.")
-        self.empty_label.configure(text=text)
-        self.empty_label.place(relx=0.5, rely=0.45, anchor="center")
-
-    def _update_empty_box(self, tasks):
-        """The modern look's empty list: never just blank, and with the way on when there is one."""
+        """An empty list: never just blank, and with the way on when there is one."""
         if tasks:
             self.empty_box.place_forget()
             return
@@ -1275,7 +1346,7 @@ class App:
             parts.append(tr("{n} paused", n=c["paused"]))
         if c["failed"]:
             parts.append(tr("{n} failed", n=c["failed"]))
-        if c["completed"] or not self.theme.modern:
+        if c["completed"]:
             parts.append(tr("{n} completed", n=c["completed"]))
         elif not parts:
             parts.append(tr("No downloads"))
@@ -1367,7 +1438,7 @@ class App:
                 n = self.manager.counts()["all"]
                 text = ntr("{n} download in your list. Select one to see its details.",
                            "{n} downloads in your list. Select one to see its details.", n) if n else \
-                    tr("The download you select shows its details here.") if self.theme.modern else ""
+                    tr("The download you select shows its details here.")
             if self._details_art is not None:  # the modern look: the logo, faded, over the words
                 self.d_empty.configure(image=self._details_art if text else "", compound="top")
                 text = "\n" + text if text else ""
@@ -1386,8 +1457,20 @@ class App:
                 w.grid()
             self._details_task_id = t.id
         self.d_icon.configure(text=self.theme.glyph(CATEGORY_GLYPHS.get(t.category, "page")))
-        self._set_text(self.d_title, t.filename)
-        status = self.status_text(t)
+        self._d_status_full = status = self.status_text(t)
+        px = self.theme.px
+        title, room = t.filename, self._d_buttons.master.winfo_width() - self.d_status.winfo_x() - px(42)
+        if room > px(100):  # (once it's all laid out)
+            buttons = (self.d_open, self.d_folder, self.d_hashes, self.d_action)
+            widths = [b.winfo_reqwidth() + px(8) for b in buttons]
+            spare = room - sum(widths) < px(190)  # the button needed least makes way (it's in the menus too)
+            if spare and self.d_hashes.winfo_manager():
+                self.d_hashes.pack_forget()
+            elif not spare and not self.d_hashes.winfo_manager():
+                self.d_hashes.pack(side="left", padx=(px(8), 0), before=self.d_action)
+            room = max(px(60), room - sum(widths) + (widths[2] if spare else 0))
+            title, status = self._fitted(title, room, "heading"), self._fitted(status, room)
+        self._set_text(self.d_title, title)
         self._set_text(self.d_status, status)
         color = self.theme.c["danger"] if t.status == Status.FAILED else self.theme.c["muted"]
         if str(self.d_status.cget("foreground")) != color:
@@ -1415,7 +1498,9 @@ class App:
             stats.append(tr("Speed {speed}", speed=human_speed(t.speed) or "—"))
             if t.eta is not None:
                 stats.append(tr("{time} left", time=human_duration(t.eta)))
-            stats.append(tr("{n} of {limit} connections", n=t.active_connections, limit=t.connection_limit()))
+            n, limit = t.active_connections, t.connection_limit()
+            stats.append(tr("{n} of {limit} connections (automatic)", n=n, limit=limit) if t.automatic else
+                         tr("{n} of {limit} connections", n=n, limit=limit))
         elif t.status == Status.COMPLETED and t.active_seconds > 1:
             stats.append(tr("took {time}", time=human_duration(t.active_seconds)))
             stats.append(tr("average {speed}", speed=human_speed(t.downloaded / t.active_seconds)))
@@ -1423,6 +1508,15 @@ class App:
             stats.append(tr("resumable") if t.resumable else tr("no resume"))
         if t.speed_limit:
             stats.append(tr("limited to {speed}", speed=speed_label(t.speed_limit)))
+        if t.status in ACTIVE_STATUSES and t.via:
+            stats.append(tr("through {way}", way=t.via))
+        if t.status in ACTIVE_STATUSES and not t.encrypted:
+            stats.append(tr("not encrypted"))
+        if t.error and status != self._d_status_full:  # cut short above: there's room for it here
+            stats = [stats[0], t.error]
+        advice = self.advice(t)
+        if advice:
+            stats.append(advice)
         self._set_text(self.d_stats, "   ·   ".join(stats))
         self.d_segments.update_task(t)
         if self.d_url_var.get() != t.url:
@@ -1430,7 +1524,9 @@ class App:
         path = t.path if (t.status == Status.COMPLETED or t.file_complete) else t.part_path
         if self.d_path_var.get() != path:
             self.d_path_var.set(path)
-        self.d_open.state(["!disabled"] if t.status == Status.COMPLETED else ["disabled"])
+        in_browser = self._suits_browser(t)
+        self._set_text(self.d_open, tr("Open in browser") if in_browser else tr("Open"))
+        self.d_open.state(["!disabled"] if t.status == Status.COMPLETED or in_browser else ["disabled"])
         self.d_hashes.state(["!disabled"] if t.status == Status.COMPLETED else ["disabled"])
         if self._can_pause(t):
             label = tr("Pause")
@@ -1448,7 +1544,7 @@ class App:
             return
         t = sel[0]
         if self._can_pause(t):
-            self.manager.pause(t)
+            self.pause([t])
         elif t.status == Status.COMPLETED:
             self.redownload_selected()
         else:
@@ -1515,10 +1611,58 @@ class App:
         self.refresh()
 
     def pause_selected(self):
-        for t in self.selected_tasks():
-            if self._can_pause(t):
+        self.pause(self.selected_tasks())
+
+    def pause_all(self):
+        self.pause(list(self.manager.tasks))
+
+    def pause(self, tasks: list[DownloadTask]):
+        """Pause downloads, asking first about those that would have to start over."""
+        tasks = [t for t in tasks if self._can_pause(t)]
+        losing = self.losing(tasks)
+        if losing:
+            others = [t for t in tasks if t not in losing]
+            choice = self.ask_about_losing(
+                "Pause and lose progress?", self.losing_text(losing),
+                ("Pause the others", "Pause all anyway", "Cancel") if others else ("Keep downloading", "Pause anyway"))
+            if choice == 0 and others:
+                tasks = others
+            elif choice != 1:
+                return
+        for t in tasks:
+            if self._can_pause(t):  # (it may have finished meanwhile)
                 self.manager.pause(t)
         self.refresh()
+
+    # ---- downloads whose site can't resume
+
+    WORTH_ASKING = 1024 ** 2  # what's lost, below which it isn't worth a question
+
+    def losing(self, tasks: list[DownloadTask] | None = None) -> list[DownloadTask]:
+        """The downloads (of these, or of all) that would lose what they have if they stopped now."""
+        return [t for t in (list(self.manager.tasks) if tasks is None else tasks)
+                if t.lost_if_stopped >= self.WORTH_ASKING]
+
+    @staticmethod
+    def losing_text(losing: list[DownloadTask]) -> str:
+        lost = human_size(sum(t.lost_if_stopped for t in losing))
+        if len(losing) == 1:
+            return (f"“{losing[0].filename}” can't be resumed, because its site only sends it from the start. "
+                    f"The {lost} downloaded so far would be lost, and it would start over.")
+        return (f"{len(losing)} of these downloads can't be resumed, because their sites only send them from the "
+                f"start. The {lost} downloaded so far would be lost, and they would start over.")
+
+    def ask_about_losing(self, title: str, text: str, buttons: tuple[str, ...], parent=None) -> int | None:
+        """Ask, with the button that loses nothing first. Which one was pressed (None if none was)."""
+        if self._asking:  # (from the tray, say, with the question already open)
+            return None
+        if self.root.state() in ("withdrawn", "iconic"):
+            self.bring_to_front()  # the question belongs to the window
+        self._asking = True
+        try:
+            return MessageDialog(parent or self.root, self.theme, title, text, kind="warning", buttons=buttons).show()
+        finally:
+            self._asking = False
 
     def redownload_selected(self):
         tasks = self.selected_tasks()
@@ -1646,6 +1790,10 @@ class App:
 
     def toggle_queue(self, qid: str = ""):
         if self.manager.queue_is_running(qid):
+            losing = self.losing([t for t in list(self.manager.tasks) if self.manager.queue_of(t) == qid])
+            if losing and self.ask_about_losing("Stop the queue and lose progress?", self.losing_text(losing),
+                                                ("Keep downloading", "Stop anyway")) != 1:
+                return
             self.manager.stop_queue(qid)
         else:
             self.manager.start_queue(qid)
@@ -1678,11 +1826,15 @@ class App:
         self._update_headings()
         self.refresh()
 
+    @staticmethod
+    def _heading(key: str, heading: str) -> str:
+        return (STATUS_GAP if key == "status" else "") + tr(heading)
+
     def _update_headings(self):
         arrow = " ▼" if self.sort_reverse else " ▲"
         self.tree.heading("#0", text=tr("Name") + (arrow if self.sort_key == "name" else ""))
         for key, heading, *_ in COLUMNS:
-            self.tree.heading(key, text=tr(heading) + (arrow if self.sort_key == key else ""))
+            self.tree.heading(key, text=self._heading(key, heading) + (arrow if self.sort_key == key else ""))
 
     def toggle_details(self):
         show = not self.settings.show_details
@@ -1718,7 +1870,7 @@ class App:
 
     def set_appearance(self, theme: str | None = None, look: str | None = None, animations: bool | None = None):
         s = self.settings
-        old = (s.theme, s.look, s.animations)
+        old = self._appearance()
         if theme is not None:
             s.theme = theme
         if look is not None:
@@ -1729,18 +1881,36 @@ class App:
         self._apply_appearance(old)
         self._save_settings()
 
-    def _apply_appearance(self, old: tuple[str, str, bool]):
-        """Show the window in the current theme, look and animation settings, which were `old`."""
+    def _appearance(self) -> tuple:
+        """What the settings say the window should look like."""
         s = self.settings
-        if (s.theme, s.look, s.animations) == old:
+        return s.theme, s.look, access.moving(s), access.from_settings(s, self.theme.dpi_scale)
+
+    def _set_up_toasts(self):
+        s = self.settings
+        self.toasts.seconds, self.toasts.still = s.notify_seconds, access.still(s)
+        self.toasts.speak = self.say if s.speak else None
+        if not s.speak:
+            self.speaker.stop()
+
+    def say(self, title: str, message: str):
+        self.speaker.say(speech.spoken(title, message))
+
+    def _apply_appearance(self, old: tuple):
+        """Show the window as the settings now say; they said `old` (see _appearance)."""
+        self._set_up_toasts()
+        new = self._appearance()
+        if new == old:
             return
-        self.clock.enabled = s.animations
-        if not s.animations:
+        theme, look, moving, acc = new
+        self.clock.enabled = moving
+        if not moving:
             self.clock.finish_all()
-        if s.look == "legacy" and old[1] == "legacy":
-            self.theme.switch(s.theme, s.look)  # the legacy widgets recolour themselves, as they always have
+        if look == "legacy" and old[1] == "legacy" and acc == old[3]:
+            self.theme.switch(theme, look)  # the legacy widgets recolour themselves, as they always have
         else:
-            self._rebuild(lambda: self.theme.switch(s.theme, s.look))
+            self._rebuild(lambda: self.theme.switch(theme, look, acc))
+        self._fits.clear()
         style_window(self.root, self.theme)
 
     def _rebuild(self, between=None):
@@ -1754,6 +1924,7 @@ class App:
             "top": tree.yview()[0],
             "sash": self.paned.sashpos(0) if self.settings.show_details else None,
         }
+        scale = self.theme.scale
         self._remember_widths()
         self._rebuilding = True
         try:
@@ -1784,8 +1955,11 @@ class App:
             self.tree.focus(state["focus"])
         self.tree.yview_moveto(state["top"])
         self.refresh()
+        self._set_minsize()
+        if self.theme.scale != scale:
+            self._grow(self.theme.scale / scale)
         self.root.update_idletasks()
-        if state["sash"] is not None:
+        if state["sash"] is not None and self.theme.scale == scale:
             self.paned.sashpos(0, state["sash"])
         else:
             self._fit_details()
@@ -1898,13 +2072,20 @@ class App:
 
     def apply_settings(self, new: Settings):
         current = self.manager.settings
-        old_look = (current.theme, current.look, current.animations)
+        old_look = self._appearance()
         old_port, old_startup = current.server_port, current.launch_at_startup
+        old_way = self.manager.way_out()
         for f in dataclasses.fields(Settings):
             if f.name not in ("geometry", "column_widths", "show_details"):
                 setattr(current, f.name, getattr(new, f.name))
         self.manager.global_limiter.set_rate(current.global_speed_limit)
         self._apply_appearance(old_look)
+        if self.manager.way_out() != old_way:
+            kept = self.manager.reroute()
+            if kept:
+                self.toasts.show("Some downloads go on as before",
+                                 f"{kept} that can't be resumed keep their connection, without the new privacy settings. "
+                                 "Pause them to stop that.", "warning", duration=12000)
         if current.server_port != old_port or not self.server.running:
             self.server.stop()
             self.server = self._make_server(current.server_port)
@@ -1969,7 +2150,7 @@ class App:
             self.bring_to_front()
             self.add_dialog()
         elif command == "pause_all":
-            self.manager.pause_all()
+            self.pause_all()
         elif command == "resume_all":
             self.manager.resume_all()
         elif command == "toggle_queue":
@@ -2010,7 +2191,33 @@ class App:
     def _make_server(self, port: int) -> IntegrationServer:
         return IntegrationServer(port, self._api_request,
                                  lambda: BROWSER_EXTENSION and self.manager.settings.browser_integration,
-                                 on_contact=self.contacts.record if self.contacts else None, key=self.key)
+                                 on_contact=self.contacts.record if self.contacts else None, key=self.key,
+                                 receiver=self.aria2)
+
+    # ---- extensions made for aria2 (called on the local API's threads)
+
+    def aria2_secret(self) -> str:
+        try:
+            return aria2.secret_for(self.key, self.settings.aria2_salt)
+        except ValueError:
+            return ""
+
+    def new_aria2_secret(self) -> None:
+        """(The UI thread.) A secret no extension has yet."""
+        self.settings.aria2_salt = aria2.new_salt()
+        self._save_settings()
+
+    def _aria2_stats(self) -> tuple:
+        c = self.manager.counts()
+        return c["active"], c["queued"] + c["paused"], c["completed"] + c["failed"], self.manager.total_speed()
+
+    def _aria2_status(self, gid: str) -> tuple | None:
+        task = self.manager.get(self._aria2_tasks.get(gid, ""))
+        if task is None:
+            return None
+        state = {Status.COMPLETED: "complete", Status.FAILED: "error", Status.PAUSED: "paused",
+                 Status.QUEUED: "waiting"}.get(task.status, "active")
+        return state, task.size or 0, task.downloaded, task.speed if task.is_running else 0
 
     def apply_shortcuts(self, wanted: dict[str, bool]) -> None:
         """Create or remove the desktop / Start menu shortcuts, as ticked in Settings."""
@@ -2088,7 +2295,7 @@ class App:
                 return
             if kind == "completed" and s.notify_complete:
                 path = task.path
-                self.toasts.show("Download complete", task.filename, "success", actions=[
+                self.toasts.show("Download complete", self.named(task), "success", actions=[
                     ("Open", lambda p=path: os.path.exists(p) and winapi.open_path(p)),
                     ("Show in folder", lambda p=path: winapi.reveal_in_folder(p)),
                 ])
@@ -2098,17 +2305,22 @@ class App:
                 self._when_done(task)
             elif kind == "extracted":
                 where = task.extracted_to
-                self.toasts.show("Extracted", f"{os.path.basename(where)}\n{task.log_lines[-1][1]}", "success",
+                self.toasts.show("Extracted", f"{os.path.basename(where)}\n{task.log_lines[-1][1]}"
+                                 if s.notify_names else self.named(task), "success",
                                  actions=[("Open folder", lambda p=where: winapi.open_path(p))])
             elif kind == "extract_failed":
                 last = task.log_lines[-1][1] if task.log_lines else ""
-                self.toasts.show("Couldn't extract it", f"{task.filename}\n{last}", "warning", duration=9000)
+                self.toasts.show("Couldn't extract it", f"{self.named(task)}\n{last}", "warning", duration=9000)
             elif kind == "move_failed":
                 last = task.log_lines[-1][1] if task.log_lines else "It stays where it was downloaded."
-                self.toasts.show("Couldn't move the file", f"{task.filename}\n{last}", "warning", duration=9000)
+                self.toasts.show("Couldn't move the file", f"{self.named(task)}\n{last}" if s.notify_names else
+                                 self.named(task), "warning", duration=9000)
             elif kind == "failed" and s.notify_failed:
-                self.toasts.show("Download failed", f"{task.filename}\n{task.error}", "error",
-                                 actions=[("Retry", lambda t=task: self.manager.resume(t))], duration=9000)
+                actions = [("Retry", lambda t=task: self.manager.resume(t))]
+                if task.problem == "page" and self.browser_address(task):
+                    actions.insert(0, ("Open in browser", lambda t=task: self.open_in_browser(t)))
+                self.toasts.show("Download failed", f"{self.named(task)}\n{task.error}", "error",
+                                 actions=actions, duration=9000)
                 if s.sound:
                     winapi.message_beep()
             elif kind == "queue_finished":
@@ -2129,6 +2341,10 @@ class App:
                                               "on schedule.", "info")
                 self.refresh()
 
+    def named(self, task: DownloadTask) -> str:
+        """What a notification calls it."""
+        return task.filename if self.settings.notify_names else "A download"
+
     def _when_done(self, task: DownloadTask):
         """What the download was set to do once finished (moving it already happened, in the engine)."""
         action, path = task.when_done, task.path
@@ -2147,7 +2363,7 @@ class App:
                 task.log(f"Opened with {program}")
         except OSError as e:
             task.log(f"When done: {e.strerror or e}")
-            self.toasts.show("Couldn't open the download", f"{task.filename}\n{e.strerror or e}", "warning",
+            self.toasts.show("Couldn't open the download", f"{self.named(task)}\n{e.strerror or e}", "warning",
                              duration=9000)
 
     def _queue_finished(self):
@@ -2189,13 +2405,17 @@ class App:
             elif kind == "add":
                 items = payload["items"]
                 batch = payload.get("batch") or len(items) > 1
-                if payload.get("client") == "extension" and not self.settings.browser_show_dialog and not batch:
+                if (payload.get("client") in ("extension", "aria2") and not self.settings.browser_show_dialog
+                        and not batch):
                     item = items[0]
                     task = self.manager.create_task(item["url"], filename=item.get("filename") or None,
                                                     referer=item.get("referer", ""), cookies=item.get("cookies", ""),
-                                                    browser_cookies=item.get("cookie_list"))
+                                                    browser_cookies=item.get("cookie_list"),
+                                                    headers=item.get("headers"))
                     self.manager.add(task, "now")
-                    self.toasts.show("Download added", task.filename, "info")
+                    if item.get("gid"):
+                        self._aria2_tasks[item["gid"]] = task.id
+                    self.toasts.show("Download added", self.named(task), "info")
                     continue
                 self.bring_to_front()
                 if batch:
@@ -2204,7 +2424,7 @@ class App:
                     item = items[0]
                     self.add_dialog(url=item["url"], referer=item.get("referer", ""),
                                     cookies=item.get("cookies", ""), filename=item.get("filename", ""),
-                                    cookie_list=item.get("cookie_list"))
+                                    cookie_list=item.get("cookie_list"), headers=item.get("headers"))
 
     def _check_for_update(self):
         """The daily look for a new version, in the background (see updates.py)."""
@@ -2232,7 +2452,7 @@ class App:
         self._save_settings()
 
     def _check_clipboard(self):
-        if not self.settings.clipboard_monitor:
+        if not self.settings.clipboard_monitor or winapi.private_clipboard():
             return
         text = self.read_clipboard()
         if text is None or text == self._last_clip:
@@ -2250,11 +2470,29 @@ class App:
 
     # ================================================================== geometry / exit
 
+    def _grow(self, by: float):
+        """Make the window as much bigger as what's in it now is, as far as the screen has room."""
+        root, area = self.root, winapi.work_area()
+        if root.state() != "normal" or not area:
+            return
+        edge = self.theme.px(16)
+        w = min(round(root.winfo_width() * by), area[2] - area[0] - edge)
+        h = min(round(root.winfo_height() * by), area[3] - area[1] - access.TITLE_BAR - edge)
+        x = max(area[0], min(root.winfo_x(), area[2] - w - edge))
+        y = max(area[1], min(root.winfo_y(), area[3] - h - access.TITLE_BAR - edge))
+        root.geometry(f"{w}x{h}+{x}+{y}")
+
+    def _set_minsize(self):
+        """(Never more than the screen has, however big everything is.)"""
+        px, area = self.theme.px, winapi.work_area()
+        room = (area[2] - area[0], area[3] - area[1]) if area else (px(860), px(520))
+        self.root.minsize(min(px(860), room[0]), min(px(520), room[1]))
+
     def _restore_geometry(self):
         px = self.theme.px
         geo = self.settings.geometry
         root = self.root
-        root.minsize(px(860), px(520))
+        self._set_minsize()
         if geo:
             try:
                 size, _, pos = geo.partition("+")
@@ -2275,7 +2513,14 @@ class App:
         root.geometry(f"{w}x{h}+{x}+{y}")
 
     def on_close(self):
-        if self.manager.any_running() and self.settings.confirm_exit:
+        losing = self.losing()
+        if losing:
+            text = self.losing_text(losing)
+            if any(t.is_running and t not in losing for t in self.manager.tasks):
+                text += " The other downloads pause now and pick up where they left off."
+            if self.ask_about_losing("Quit and lose progress?", text, ("Keep downloading", "Quit anyway")) != 1:
+                return
+        elif self.manager.any_running() and self.settings.confirm_exit:
             if self.root.state() != "normal":
                 self.bring_to_front()  # the question belongs to the window, which may be hidden in the tray
             if not ask_yes_no(
@@ -2302,6 +2547,7 @@ class App:
         if self.tray is not None:
             self.tray.stop()
             self.tray = None
+        self.speaker.stop()
         self.manager.close()
         winapi.keep_system_awake(False)
         self._take_down()

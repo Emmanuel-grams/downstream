@@ -7,8 +7,10 @@ import json
 import logging
 import os
 import queue
+import shutil
 import threading
 import time
+import urllib.parse
 import uuid
 from collections import Counter
 from pathlib import Path
@@ -22,6 +24,7 @@ from . import http
 from .http import TransportOptions
 from .ratelimit import RateLimiter
 from .task import ACTIVE_STATUSES, WHEN_DONE, DownloadTask, Status
+from .tuner import Network
 from .usage import Usage, next_period, period_start
 
 log = logging.getLogger(__name__)
@@ -114,6 +117,8 @@ class DownloadManager:
         self._counted: dict[str, int] = {}  # task id -> its bytes already counted in usage
         self.speed_rule: dict | None = None  # the time-of-day speed rule in force, if any
         self.capped = False  # the data cap is reached: the queue waits for the next day or month
+        self.network = Network()  # what's known about the internet connection, for automatic connections
+        self.total_speed_seen = 0.0  # all the downloads' speed together, as of the last look
         self.previews = _Previews()  # the links players opened partial files through (see DownloadTask.make_preview)
 
     # ------------------------------------------------------------------ lifecycle
@@ -132,13 +137,23 @@ class DownloadManager:
             except OSError:
                 pass
             return
+        speed = data.get("network_speed")
+        if isinstance(speed, (int, float)) and not isinstance(speed, bool) and 0 <= speed < 1e12:
+            self.network.speed = float(speed)
         self.queue_running = bool(data.get("queue_running", True))
         self.running_queues = {q for q in data.get("queues_running", []) if isinstance(q, str)}
+        kept = False
         for item in data.get("tasks", []):
             try:
                 task = DownloadTask.from_dict(item)
             except (KeyError, TypeError, ValueError) as e:
                 log.warning("Skipping unreadable download entry: %s", e)
+                if isinstance(item, dict) and item.get("secrets") and not kept:
+                    kept = True  # it may be another Windows account's: keep the list for there
+                    try:
+                        shutil.copy2(self.state_path, self.state_path.with_suffix(".unreadable.json"))
+                    except OSError:
+                        pass
                 continue
             task.manager = self
             self.tasks.append(task)
@@ -169,7 +184,28 @@ class DownloadManager:
 
     def transport_options(self) -> TransportOptions:
         s = self.settings
-        return TransportOptions(timeout=s.timeout, proxy_mode=s.proxy_mode, proxy=s.proxy, verify_tls=s.verify_tls)
+        return TransportOptions(timeout=s.timeout, proxy_mode=s.proxy_mode, proxy=s.proxy, hide=s.hide_with,
+                                adapter=s.vpn_adapter, guard_local=s.guard_local)
+
+    def way_out(self) -> tuple:
+        """The settings that decide how downloads reach sites, and what sites are told."""
+        s = self.settings
+        return s.hide_with, s.vpn_adapter if s.hide_with == "vpn" else "", s.proxy_mode, s.proxy, s.private_requests
+
+    def reroute(self) -> int:
+        """Those settings changed: running downloads start again from where they are, the new way. Returns how many
+        can't (they'd lose what they have), and go on as they are."""
+        http.POOL.close_all()
+        with self.lock:
+            running = [t for t in self.tasks if t.is_running and not t.stopping]
+        kept = 0
+        for t in running:
+            if t.lost_if_stopped:
+                kept += 1
+                continue
+            t.resume_after_stop = True
+            t.request_stop(Status.PAUSED)
+        return kept
 
     def default_folder(self, category: str) -> str:
         base = self.settings.download_dir
@@ -242,6 +278,7 @@ class DownloadManager:
             saved = self.settings.login_for(url)  # a login saved for this site, if any
             if saved:
                 task.auth_user, task.auth_secret = saved["user"], saved["secret"]
+                task.login_saved = True
         task.connections = int(connections or 0)
         task.set_speed_limit(int(speed_limit or 0))
         task.checksum_type = (checksum_type or "").lower()
@@ -287,7 +324,7 @@ class DownloadManager:
         elif task.is_running or task.status == Status.COMPLETED:
             return
         else:
-            task.error = ""
+            task.error = task.problem = ""
             task.status = Status.QUEUED
             task.force_start = True
         self.mark_dirty()
@@ -501,6 +538,18 @@ class DownloadManager:
         with self.lock:
             return sum(t.speed for t in self.tasks if t.is_running)
 
+    def flow(self) -> tuple[int, frozenset]:
+        """What the downloads under way have received altogether, and which they are."""
+        with self.lock:
+            running = [t for t in self.tasks if t.is_running and t.status == Status.DOWNLOADING]
+        return sum(t.received for t in running), frozenset(t.id for t in running)
+
+    def recommended_connections(self, url: str, size: int | None, resumable: bool) -> int:
+        """How many connections an automatic download from there would start with."""
+        host = urllib.parse.urlsplit(url).hostname or ""
+        return self.network.recommend(host, size, resumable, self.settings.min_segment_kb * 1024, time.monotonic(),
+                                      self.global_limiter.rate)
+
     def any_running(self) -> bool:
         with self.lock:
             return any(t.is_running for t in self.tasks)
@@ -551,6 +600,10 @@ class DownloadManager:
             t.sample(now)
             if t.status == Status.DOWNLOADING:
                 t.active_seconds += dt
+        self.total_speed_seen = sum(t.speed for t in running)
+        received, group = self.flow()
+        limits = [r for r in (self.global_limiter.rate, *(t.speed_limit for t in running)) if r]
+        self.network.observe(now, received, group, bool(limits))
 
         clock = winapi.local_now()
         self._count_usage(tasks, clock.date())
@@ -677,6 +730,7 @@ class DownloadManager:
                 tasks = list(self.tasks)
             data = {
                 "version": STATE_VERSION,
+                "network_speed": int(self.network.speed),
                 "queue_running": self.queue_running,
                 "queues_running": sorted(self.running_queues),
                 "tasks": [t.to_dict() for t in tasks],

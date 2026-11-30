@@ -19,8 +19,11 @@ _SECRET_PREFIXES = ("dpapi:", "b64:")
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+# What private requests say they are: Tor Browser's, which says the same for everyone who uses it.
+PRIVATE_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
 
 DEFAULT_PORT = 7311
+SETTINGS_VERSION = 2  # (1: a file from before this was saved in it)
 
 
 def data_dir() -> Path:
@@ -50,6 +53,15 @@ class Settings:
     theme: str = "dark"  # dark | light
     look: str = "modern"  # modern (gradients and animation) | legacy (the original flat look)
     animations: bool = True  # the modern look's moving gradients and effects
+    # Accessibility (see ui/access.py)
+    text_size: int = 100  # percent: everything's size
+    contrast: str = "system"  # system | normal | high
+    safe_colors: bool = False  # blue and orange rather than green and red
+    underline_links: bool = False
+    reduce_motion: str = "system"  # system | on | off
+    strong_focus: bool = False  # a thick outline around what has the keyboard
+    notify_seconds: int = 0  # how long notifications stay: 0 as usual, -1 until closed
+    speak: bool = False  # read notifications aloud
     startup_animation: bool = True  # the modern look's animation when Downstream opens
     language: str = "auto"  # "auto" (Windows' own, if there's a table for it) or a code such as "de" (see i18n)
     confirm_exit: bool = True
@@ -63,7 +75,7 @@ class Settings:
     sound: bool = True
     prevent_sleep: bool = True
     preserve_timestamp: bool = True
-    clipboard_monitor: bool = True
+    clipboard_monitor: bool = False  # offer to download links that are copied
     clipboard_exts: str = DEFAULT_MONITORED_EXTS
     auto_extract: bool = False  # extract zip and tar archives when they finish
     extract_delete: bool = False  # ...and then delete the archive
@@ -74,7 +86,8 @@ class Settings:
 
     # Connection
     max_concurrent: int = 3
-    connections: int = 8
+    connections: int = 0  # for each download: 0 = automatic (see engine/tuner.py)
+    settings_version: int = SETTINGS_VERSION
     min_segment_kb: int = 1024
     global_speed_limit: int = 0  # bytes per second, 0 = unlimited
     max_retries: int = 8
@@ -83,9 +96,18 @@ class Settings:
     user_agent: str = DEFAULT_USER_AGENT
     proxy_mode: str = "system"  # system | none | custom
     proxy: str = ""
-    verify_tls: bool = True
+    # Privacy and security
+    hide_with: str = "none"  # what hides this PC's address from sites: none | tor | proxy | vpn (engine/route.py)
+    vpn_adapter: str = ""  # the network connection to download over, for "vpn"
+    private_requests: bool = False  # no cookies, saved logins or referring pages, and a common browser's name
+    https_first: bool = True  # try http links over https
+    guard_local: bool = True  # sites can't lead a download to a device on this network
+    mark_source: bool = True  # say where a file came from in its Mark of the Web
+    encrypt_names: bool = True  # file names and folders in the saved list too, not only addresses
+    notify_names: bool = True  # name the file in notifications
     # Saved logins, used for a download from that site (or one of its subdomains) unless the download has
-    # its own: [{"site": "example.com", "user": "…", "secret": password encrypted for this Windows user}]
+    # its own: [{"site": "example.com", "user": "…", "secret": password encrypted for this Windows user, "plain": it
+    # may be sent unencrypted}]
     site_logins: list = field(default_factory=list)
     # Speed limits by time of day: [{"days": [0-6], "start": "HH:MM", "end": "HH:MM", "limit": bytes/s}].
     # The first that covers the time wins over global_speed_limit; an end before the start runs past midnight.
@@ -98,6 +120,8 @@ class Settings:
     # Browser integration
     browser_integration: bool = True
     browser_show_dialog: bool = True
+    aria2_enabled: bool = False  # take downloads from browser extensions made for aria2 (see integration/aria2.py)
+    aria2_salt: str = ""  # what their secret is made from, with the pairing key
     server_port: int = DEFAULT_PORT
 
     # Scheduler
@@ -139,6 +163,11 @@ class Settings:
             return settings
         if isinstance(raw.get("proxy"), str) and raw["proxy"].startswith(_SECRET_PREFIXES):
             raw["proxy"] = unprotect_secret(raw["proxy"])  # saved encrypted: it holds a password
+        if isinstance(raw.get("site_logins"), str):  # (since 1.25 the sites and names are encrypted too)
+            try:
+                raw["site_logins"] = json.loads(unprotect_secret(raw["site_logins"]) or "[]")
+            except ValueError:
+                raw["site_logins"] = []
         for f_ in fields(cls):
             if f_.name not in raw:
                 continue
@@ -152,12 +181,15 @@ class Settings:
                     setattr(settings, f_.name, type(default)(value))
             elif isinstance(default, type(value)):
                 setattr(settings, f_.name, value)
+        if raw.get("settings_version", 1) == 1:  # (before 1.24 there was always a number: it's automatic from now on)
+            settings.connections = 0
+        settings.settings_version = SETTINGS_VERSION
         settings.validate()
         return settings
 
     def validate(self) -> None:
         self.max_concurrent = min(max(1, self.max_concurrent), 50)
-        self.connections = min(max(1, self.connections), 32)
+        self.connections = min(max(0, self.connections), 32)
         self.min_segment_kb = min(max(64, self.min_segment_kb), 1024 * 1024)
         self.global_speed_limit = max(0, self.global_speed_limit)
         self.max_retries = min(max(0, self.max_retries), 100)
@@ -167,6 +199,15 @@ class Settings:
             self.on_exists = "rename"
         if self.theme not in ("dark", "light"):
             self.theme = "dark"
+        self.text_size = min(max(100, self.text_size), 150)
+        if self.contrast not in ("system", "normal", "high"):
+            self.contrast = "system"
+        if self.reduce_motion not in ("system", "on", "off"):
+            self.reduce_motion = "system"
+        if self.notify_seconds != -1:
+            self.notify_seconds = min(max(0, self.notify_seconds), 600)
+        if not re.fullmatch(r"[0-9a-f]{32}", self.aria2_salt):
+            self.aria2_salt = ""
         if self.look not in ("modern", "legacy"):
             self.look = "modern"
         if self.clock not in ("system", "12", "24"):
@@ -180,6 +221,8 @@ class Settings:
         if not 1024 <= self.server_port <= 65535:
             self.server_port = DEFAULT_PORT
         self.sched_days = sorted({int(d) for d in self.sched_days if isinstance(d, int) and 0 <= d <= 6})
+        if self.hide_with not in ("none", "tor", "proxy", "vpn"):
+            self.hide_with = "none"
         self.site_logins = [e for e in self.site_logins if isinstance(e, dict) and e.get("site")
                             and all(isinstance(e.get(k), str) for k in ("site", "user", "secret"))]
         self.speed_rules = [r for r in self.speed_rules if _valid_rule(r)]
@@ -193,8 +236,10 @@ class Settings:
 
     # ------------------------------------------------------------------ saved logins
 
-    def login_for(self, url: str) -> dict | None:
-        """The saved login for this address: its site's, or the closest parent domain's."""
+    def login_for(self, url: str, withheld: bool = False) -> dict | None:
+        """The saved login for this address: its site's, or the closest parent domain's. Not for an unencrypted
+        address (http, ftp), where others on the way could read it, unless that login is allowed to: withheld=True
+        gives the one kept back because of that."""
         host = site_of(url)
         best = None
         for entry in self.site_logins:
@@ -202,14 +247,19 @@ class Settings:
             if host == site or host.endswith("." + site):
                 if best is None or len(site) > len(best["site"]):
                     best = entry
-        return best
+        kept_back = best is not None and not best.get("plain") and not is_encrypted(url)
+        return best if kept_back == withheld else None
 
-    def remember_login(self, site: str, user: str, password: str) -> None:
+    def remember_login(self, site: str, user: str, password: str, plain: bool | None = None) -> None:
+        """plain: it may be sent unencrypted (None: if it's for an address that isn't encrypted)."""
+        if plain is None:
+            plain = "://" in site and not is_encrypted(site)
         site = site_of(site)
         if not site or not user:
             return
         self.site_logins = [e for e in self.site_logins if e["site"] != site]
-        self.site_logins.append({"site": site, "user": user, "secret": protect_secret(password) if password else ""})
+        self.site_logins.append({"site": site, "user": user, "secret": protect_secret(password) if password else "",
+                                 "plain": bool(plain)})
         self.site_logins.sort(key=lambda e: e["site"])
 
     def forget_login(self, site: str) -> None:
@@ -232,20 +282,12 @@ class Settings:
                 return rule
         return None
 
-    def reset_on_startup(self) -> list[str]:
-        """Undo settings that are only meant to last one session. Returns what was changed."""
-        changed = []
-        if not self.verify_tls:
-            # Turning certificate checks off is a one-off workaround for a broken site, not a lasting
-            # choice: leaving it off would expose every later download to tampering.
-            self.verify_tls = True
-            changed.append("verify_tls")
-        return changed
-
     def save(self, path: Path) -> None:
         data = asdict(self)
         if "@" in data["proxy"]:  # user:password@host - encrypt it for this Windows user
             data["proxy"] = protect_secret(data["proxy"])
+        if data["site_logins"]:
+            data["site_logins"] = protect_secret(json.dumps(data["site_logins"]))
         with _save_lock:
             atomic_write_json(path, data)
 
@@ -291,6 +333,17 @@ def _valid_rule(rule) -> bool:
                 and all(0 <= _minutes(rule[k]) < 24 * 60 and len(rule[k]) == 5 for k in ("start", "end")))
     except (KeyError, ValueError, TypeError, AttributeError):
         return False
+
+
+def is_encrypted(url: str) -> bool:
+    """What's sent there can't be read on the way (or doesn't leave this PC)."""
+    return (url.strip().lower().startswith(("https://", "ftps://"))
+            or site_of(url) in ("localhost", "127.0.0.1", "::1"))
+
+
+def portable() -> bool:
+    """Downstream's files are kept somewhere chosen (a USB stick, say), which may be opened on another PC."""
+    return bool(os.environ.get("DOWNSTREAM_HOME"))
 
 
 def site_of(text: str) -> str:

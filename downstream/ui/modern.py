@@ -71,12 +71,12 @@ def ring_image(master, theme: Theme, size: int, width: int, cx: float, state: st
         if state == "completed":
             d = min(_segment_distance(x, y, cx - r_out * 0.42, cy + r_out * 0.02, cx - r_out * 0.1, cy + r_out * 0.34),
                     _segment_distance(x, y, cx - r_out * 0.1, cy + r_out * 0.34, cx + r_out * 0.46, cy - r_out * 0.3))
-            return "#ffffff" if d <= r_out * 0.12 else c["success"]
+            return c.get("mark", "#ffffff") if d <= r_out * 0.12 else c["success"]
         if state == "failed":
             k = r_out * 0.32
             d = min(_segment_distance(x, y, cx - k, cy - k, cx + k, cy + k),
                     _segment_distance(x, y, cx - k, cy + k, cx + k, cy - k))
-            return "#ffffff" if d <= r_out * 0.11 else c["danger"]
+            return c.get("mark", "#ffffff") if d <= r_out * 0.11 else c["danger"]
         if d2 < r_in * r_in:
             return None
         angle = math.atan2(dx, -dy) % (2 * math.pi)
@@ -680,6 +680,9 @@ class AuroraHeader(tk.Canvas):
             frame.update_idletasks()
             fw, fh = frame.winfo_reqwidth(), frame.winfo_reqheight()
             pw, ph = fw + 2 * px(10), fh + 2 * px(3)
+            room = width - px(14) - x - px(6)  # (narrower where the buttons leave less)
+            pw = min(pw, max(px(90), room))
+            self.itemconfigure(win, width=pw - 2 * px(10))
             self._make_search_pics(pw, ph)
             sx = width - px(14) - pw
             sy = top + (bh - ph) // 2
@@ -696,8 +699,8 @@ class AuroraHeader(tk.Canvas):
         self._search_pics = {
             False: fx.rounded_image(self, w, h, r, c["field"], border=c["border"],
                                     border_width=max(1.0, self.theme.scale)),
-            True: fx.rounded_image(self, w, h, r, c["field"], border=c["accent"],
-                                   border_width=max(1.4, 1.4 * self.theme.scale)),
+            True: fx.rounded_image(self, w, h, r, c["field"], border=c.get("focus", c["accent"]),
+                                   border_width=self.theme.focus_line),
             "size": (w, h),
         }
 
@@ -1422,10 +1425,10 @@ class RevealButton(tk.Canvas):
         """Fill, edge, edge width, and how far it's drawn in from its edges (pressed), for the current state."""
         c = self.theme.c
         if self.danger:
-            normal = (c["danger"], fx.lighten(c["danger"], 0.12))
-            hover = (fx.lighten(c["danger"], 0.1), fx.lighten(c["danger"], 0.2))
-            pressed, disabled, ring = (fx.mix(c["danger"], "#000000", 0.12), c["danger"]), (c["border"], c["border"]), \
-                c["text"]
+            danger = c.get("danger_fill", c["danger"])
+            normal = (danger, fx.lighten(danger, 0.12))
+            hover = (fx.lighten(danger, 0.1), fx.lighten(danger, 0.2))
+            pressed, disabled, ring = (fx.mix(danger, "#000000", 0.12), danger), (c["border"], c["border"]), c["text"]
         elif self.accent:
             normal, hover = (c["accent"], fx.lighten(c["accent"], 0.12)), (c["accent_hover"],
                                                                             fx.lighten(c["accent_hover"], 0.12))
@@ -1433,7 +1436,8 @@ class RevealButton(tk.Canvas):
                 c["accent_text"]
         else:
             normal, hover = (c["surface2"], c["border"]), (c["hover"], fx.mix(c["border"], c["text"], 0.18))
-            pressed, disabled, ring = (c["border"], c["border"]), (c["surface"], c["border"]), c["accent"]
+            pressed, disabled, ring = (c["border"], c["border"]), (c["surface"], c["border"]), \
+                c.get("focus", c["accent"])
         line = max(1.0, self.theme.scale)
         inset = 0
         if not self._enabled:
@@ -1446,7 +1450,7 @@ class RevealButton(tk.Canvas):
                 fill, edge = fx.mix(fill, pressed[0], down), fx.mix(edge, pressed[1], down)
                 inset = round(down * self.theme.px(2))  # pressed in: it tightens by a pixel or two
         if self._focused and self._enabled:
-            edge, line = ring, max(1.4, 1.4 * self.theme.scale)
+            edge, line = ring, self.theme.focus_line
         return fill, edge, line, inset
 
     def _paint(self) -> None:

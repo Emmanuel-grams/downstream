@@ -32,7 +32,8 @@ class Blocked(Exception):
 
 
 def clean_url(url: str) -> str:
-    """The address without any user name or password in it (they don't belong in the mark)."""
+    """The address without anything personal in it: no user name or password, and nothing after a "?", where codes
+    that are only for you go."""
     try:
         parts = urllib.parse.urlsplit(url)
     except ValueError:
@@ -43,14 +44,15 @@ def clean_url(url: str) -> str:
     if ":" in host:
         host = f"[{host}]"
     netloc = host + (f":{parts.port}" if parts.port else "")
-    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, ""))
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
-def mark_downloaded(path: str, url: str, referrer: str = "") -> None:
-    """Tag the file and have it scanned. Raises Blocked if Windows security removed or refused it."""
+def mark_downloaded(path: str, url: str, referrer: str = "", say_where: bool = True) -> None:
+    """Tag the file and have it scanned. Raises Blocked if Windows security removed or refused it. say_where: with
+    its address (otherwise only that it's from the internet, as in a browser's private window)."""
     if not IS_WINDOWS:
         return
-    source, ref = clean_url(url), clean_url(referrer)
+    source, ref = (clean_url(url), clean_url(referrer)) if say_where else ("about:internet", "")
     try:
         _attachment_manager(path, source, ref)
         return

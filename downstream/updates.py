@@ -14,6 +14,7 @@ deletes the old file.
 from __future__ import annotations
 
 import base64
+import dataclasses
 import hashlib
 import json
 import logging
@@ -120,10 +121,10 @@ def check_manifest(manifest, release_version: str, public: bytes | None = None) 
 # --------------------------------------------------------------------------- talking to GitHub
 
 def options(base: TransportOptions | None = None) -> TransportOptions:
-    """The proxy as set for downloads, but certificates always checked."""
+    """The same way out as downloads, but certificates always checked."""
     base = base or TransportOptions()
-    return TransportOptions(timeout=min(base.timeout, 30.0), proxy_mode=base.proxy_mode, proxy=base.proxy,
-                            verify_tls=True)
+    return dataclasses.replace(base, timeout=min(base.timeout, 30.0), verify_tls=True, guard_local=True,
+                               public_only=False)
 
 
 def _headers(accept: str) -> dict[str, str]:

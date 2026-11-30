@@ -389,7 +389,9 @@ class TransitionTests(TkCase):
 
         for b in steps:
             b.pack()
-        self.pump(0.4)  # on screen first (the first showing can hold up the event loop for a moment)
+        # On screen first (the first showing can hold up the event loop for a moment), and past the drawing of the ticks,
+        # which comes 400 ms after a look is applied.
+        self.pump(0.9)
         for b in steps:
             theme._button_hover(b, True)
         watch(0.4)
@@ -890,7 +892,7 @@ class FeedbackTests(TkCase):
         box = ttk.Checkbutton(self.root, text="Play a sound", variable=var)
         box.pack()
         self.pump(0.6)  # (its pictures are drawn soon after the look is applied)
-        self.assertEqual(self.theme._ticks_for, (self.theme.name, self.theme.scale))
+        self.assertEqual(self.theme._ticks_for, (self.theme.name, self.theme.access))
         layout = str(ttk.Style(self.root).layout("TCheckbutton"))
         self.assertIn("DSM.Checkbutton.indicator", layout)
         self.theme._ticked(box, "press")
@@ -1424,7 +1426,7 @@ class WindowTests(unittest.TestCase):
         s = self.open_settings(app, "logins")
         self.assertEqual(s.notebook.tab("current", "text"), "Logins")
         self.assertEqual(set(s.logins_list.get_children()), {"127.0.0.1", "localhost"})
-        with mock.patch.object(dialogs.LoginDialog, "show", lambda self, **kw: ("files.example.com", "amy", "x")):
+        with mock.patch.object(dialogs.LoginDialog, "show", lambda self, **kw: ("files.example.com", "amy", "x", False)):
             s._add_login()
         s.logins_list.selection_set("127.0.0.1")
         s._remove_login()
@@ -1447,9 +1449,11 @@ class WindowTests(unittest.TestCase):
         self.assertIsNone(app.status_server, "nothing about browsers in the status bar")
         self.assertIsNone(app.contacts)
         d = self.open_settings(app, "browser")
-        tabs = [d.notebook.tab(t, "text") for t in d.notebook.tabs()]
-        self.assertNotIn("Browser", tabs)
-        self.assertEqual(d.notebook.index("current"), 0, "asking for the Browser page opens General")
+        self.assertEqual(d.page_title.cget("text"), "Browser")
+        words = " ".join(str(_text(w)) for w in self.all_widgets(d))
+        self.assertIn("Aria2 Explorer", words, "the page is about extensions made for aria2")
+        for own in ("Extension folder", "Your browsers", "Developer mode"):
+            self.assertNotIn(own, words, "nothing of Downstream's own extension")
         self.assertIn("server_port", d.v, "the local port is still there (under Connection)")
         d.destroy()
         port = app.server.port
@@ -1668,47 +1672,218 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(stop.is_set())
 
     def test_settings_pages(self):
+        """The same pages, in the same places, in both looks."""
+        for look in ("modern", "legacy"):
+            with self.subTest(look):
+                app = self.make(look=look)
+                d = self.open_settings(app, "general")
+                labels = [d.notebook.tab(t, "text") for t in d.notebook.tabs()]
+                self.assertEqual(labels, ["General", "Downloads", "Appearance", "Accessibility", "Connection", "Limits",
+                                          "Privacy", "Logins", "Browser", "Scheduler", "Advanced", "Updates", "About"])
+                self.assertEqual(list(d.nav.items), [label.lower() for label in labels], "listed down the side")
+                self.assertEqual(str(d.notebook.cget("style")), "Bare.TNotebook")
+                d.notebook.select(4)
+                self.pump(0.5)
+                self.assertEqual((d.nav.current, d.page_title.cget("text")), ("connection", "Connection"))
+                d.nav.on_select("about")
+                self.pump(0.5)
+                self.assertEqual((d.notebook.index("current"), d.nav.current), (12, "about"))
+                # every page is all there: nothing cut off by the window's size
+                room = d.notebook.winfo_height(), d.notebook.winfo_width()
+                for i, label in enumerate(labels):
+                    page = d.nametowidget(d.notebook.tabs()[i])
+                    with self.subTest(label):
+                        self.assertLessEqual(page.winfo_reqheight(), room[0])
+                        self.assertLessEqual(page.winfo_reqwidth(), room[1])
+                self.assertLessEqual(d.winfo_reqheight() / app.theme.scale, 640, "it fits a small laptop")
+                # settings that only mean something with another on
+                box = next(w for w in self.all_widgets(d) if isinstance(w, ttk.Checkbutton)
+                           and w.cget("text") == "Then delete the archive")
+                self.assertTrue(box.instate(["disabled"]))
+                d.v["auto_extract"].set(True)
+                self.assertFalse(box.instate(["disabled"]))
+                d.v["auto_extract"].set(False)
+                # what was saved is what was shown, page by page
+                d.v["max_retries"].set("5")
+                d.v["sound"].set(False)
+                d.exists_var.set("Overwrite it")
+                d._save()
+                self.pump(0.05)
+                s = app.settings
+                self.assertEqual((s.max_retries, s.sound, s.on_exists, s.theme, s.look),
+                                 (5, False, "overwrite", "dark", look))
+                app.quit()
+                self.app = None
+
+    def test_the_looks_share_their_layouts(self):
+        """The words of each window, in reading order: the legacy look's are the modern look's (the two differ in style,
+        not in what's where)."""
+        from downstream.ui import dialogs, stats, widgets
+
         app = self.make()
-        d = self.open_settings(app, "general")
-        labels = [d.notebook.tab(t, "text") for t in d.notebook.tabs()]
-        self.assertEqual(labels, ["General", "Downloads", "Appearance", "Connection", "Limits", "Logins", "Scheduler",
-                                  "Advanced", "Updates", "About"])
-        self.assertEqual(str(d.notebook.cget("style")), "Bare.TNotebook", "chosen from the list beside them")
-        d.notebook.select(3)
-        self.pump(0.5)
-        self.assertEqual((d.nav.current, d.page_title.cget("text")), ("connection", "Connection"))
-        d.nav.on_select("about")
-        self.pump(0.5)
-        self.assertEqual(d.notebook.index("current"), 9)
-        # every page is all there: nothing cut off by the window's size
-        room = d.notebook.winfo_height(), d.notebook.winfo_width()
-        for i, label in enumerate(labels):
-            page = d.nametowidget(d.notebook.tabs()[i])
-            with self.subTest(label):
-                self.assertLessEqual(page.winfo_reqheight(), room[0])
-                self.assertLessEqual(page.winfo_reqwidth(), room[1])
-        self.assertLessEqual(d.winfo_reqheight() / app.theme.scale, 640, "it fits a small laptop")
-        # settings that only mean something with another on
-        box = next(w for w in self.all_widgets(d) if isinstance(w, ttk.Checkbutton)
-                   and w.cget("text") == "Then delete the archive")
-        self.assertTrue(box.instate(["disabled"]))
-        d.v["auto_extract"].set(True)
-        self.assertFalse(box.instate(["disabled"]))
-        d.v["auto_extract"].set(False)
-        # what was saved is what was shown, page by page
-        d.v["max_retries"].set("5")
-        d.v["sound"].set(False)
-        d.exists_var.set("Overwrite it")
-        d._save()
-        self.pump(0.05)
-        s = app.settings
-        self.assertEqual((s.max_retries, s.sound, s.on_exists, s.theme, s.look), (5, False, "overwrite", "dark", "modern"))
-        app.set_look("legacy")
-        d = self.open_settings(app, "general")
-        self.assertEqual([d.notebook.tab(t, "text") for t in d.notebook.tabs()],
-                         ["General", "Connection", "Limits", "Logins", "Scheduler", "Updates", "About"])
-        self.assertFalse(hasattr(d, "nav"), "the legacy look keeps its tabs")
+        task = self.add_tasks(1)[0]
+        real_show = widgets.Dialog.show
+
+        def words(d):
+            found = []
+            for w in self.all_widgets(d):
+                if w.winfo_ismapped() and w.winfo_class() in ("TLabel", "TButton", "TCheckbutton", "TRadiobutton", "Canvas"):
+                    text = str(_text(w))
+                    if text:
+                        found.append((round(w.winfo_rooty() / 14), w.winfo_rootx(), text))
+            return [text for _, _, text in sorted(found)]
+
+        makers = {
+            "add": lambda: dialogs.AddDialog(app, url="http://127.0.0.1:9/a.zip"),
+            "batch": lambda: dialogs.BatchDialog(app, text="http://127.0.0.1:9/a.zip"),
+            "properties": lambda: dialogs.PropertiesDialog(app, task),
+            "queues": lambda: dialogs.QueuesDialog(app),
+            "grab": lambda: dialogs.GrabDialog(app),
+            "statistics": lambda: stats.StatsDialog(app),
+            "settings": lambda: dialogs.SettingsDialog(app, "downloads"),
+        }
+        seen = {}
+        for look in ("modern", "legacy"):
+            app.set_look(look)
+            with mock.patch.object(widgets.Dialog, "show", lambda d, focus=None, wait=None: real_show(d, focus, False)):
+                for name, make in makers.items():
+                    d = make()
+                    if name == "add":
+                        d._toggle_adv()
+                    self.pump(0.25)
+                    texts = words(d)
+                    seen[look, name] = sorted(texts), [t for t in texts if t in (
+                        "Download now", "Add to queue", "Add 1", "Save", "Add…", "Select all", "Cancel", "Close")]
+                    self.assertLessEqual(d.winfo_reqheight() / app.theme.scale, 690, f"{name} fits a small screen")
+                    d.destroy()
+            seen[look, "main"] = ([app.tree.heading(c, "text") for c in ("#0", "size", "progress", "status", "added")],
+                                  [str(b.cget("text")) for b in (app.d_open, app.d_folder, app.d_hashes, app.d_action)])
+            app.sort_by("size")
+            self.assertEqual(app.tree.heading("status", "text"), seen[look, "main"][0][3], "sorting keeps the titles")
+            app.set_sort(None)
+            row = app.tree.item(task.id)
+            seen[look, "row"] = (row["text"], [str(v) for v in row["values"]])
+        own = {"Moving gradients and effects"}
+        for name in (*makers, "main", "row"):
+            with self.subTest(name):
+                modern, legacy = seen["modern", name], seen["legacy", name]
+                self.assertEqual([t for t in modern[0] if t not in own], [t for t in legacy[0] if t not in own])
+                self.assertEqual(modern[1], legacy[1], "its buttons in the same order")
+
+    def test_read_only_fields_have_no_pale_corners(self):
+        app = self.make()
+        style = ttk.Style(app.root)
+        for look in ("modern", "legacy"):
+            for theme in ("dark", "light"):
+                app.set_look(look)
+                app.set_theme(theme)
+                for state in ("readonly", "disabled"):
+                    self.assertEqual(str(style.lookup("TEntry", "background", [state])), app.theme.c["bg"],
+                                     f"{look}, {theme}, {state}: the toolkit's own is light grey, whatever the theme")
+
+    def rpc(self, app, *params, method="aria2.addUri", secret=None):
+        """A call from a browser's extension, over the network."""
+        import http.client
+
+        secret = app.aria2_secret() if secret is None else secret
+        conn = http.client.HTTPConnection("127.0.0.1", app.server.port, timeout=5)
+        conn.request("POST", "/jsonrpc", json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
+                                                     "params": [f"token:{secret}", *params]}),
+                     {"Content-Type": "application/json", "Origin": "chrome-extension://abc"})
+        answer = json.loads(conn.getresponse().read())
+        conn.close()
+        return answer
+
+    def test_a_download_from_an_extension(self):
+        from downstream.integration import aria2
+        from downstream.ui.dialogs import AddDialog
+
+        app = self.make(aria2_enabled=True, aria2_salt="ab" * 16, browser_show_dialog=False)
+        app.manager.stop_queue()
+        url = "http://127.0.0.1:9/files/a%20b.zip"
+        options = {"header": ["Cookie: sid=1", "User-Agent: TestBrowser/1"], "referer": "http://127.0.0.1:9/page",
+                   "out": "a b.zip"}
+        gid = self.rpc(app, [url], options)["result"]
+        with mock.patch.object(app.toasts, "show") as said:
+            app._drain_api()
+        self.assertEqual(said.call_args[0][:2], ("Download added", "a b.zip"))
+        task = app.manager.tasks[-1]
+        self.assertEqual((task.url, task.filename, task.cookies, task.referer, task.headers),
+                         (url, "a b.zip", "sid=1", "http://127.0.0.1:9/page", {"User-Agent": "TestBrowser/1"}))
+        creds = task.credentials()
+        self.assertEqual(creds.headers.get("User-Agent"), "TestBrowser/1", "for the download's own site only")
+        self.assertIn(self.rpc(app, gid, method="aria2.tellStatus")["result"]["status"], ("active", "waiting", "error"))
+        self.assertEqual(self.rpc(app, method="aria2.getGlobalStat")["result"]["numWaiting"].isdigit(), True)
+        # with the Add window for each
+        app.settings.browser_show_dialog = True
+        self.rpc(app, [url], options)
+        app._drain_api()
+        self.pump(0.1)
+        d = next(w for w in app.root.winfo_children() if isinstance(w, AddDialog))
+        self.assertEqual((d.url_var.get(), d.cookies_var.get(), d.headers_text.get(), d.name_var.get()),
+                         (url, "sid=1", "User-Agent: TestBrowser/1", "a b.zip"))
         d.destroy()
+        # refused: the wrong secret, the old secret, and turned off
+        before = app.aria2_secret()
+        self.assertEqual(self.rpc(app, [url], secret="nope")["error"]["message"], "Unauthorized")
+        app.new_aria2_secret()
+        self.assertNotEqual(app.aria2_secret(), before)
+        self.assertEqual(self.rpc(app, [url], secret=before)["error"]["message"], "Unauthorized")
+        app.settings.aria2_enabled = False
+        self.assertIn("isn't taking downloads", self.rpc(app, [url])["error"]["message"])
+        self.assertTrue(app.ui_queue.empty())
+        saved = (self.home / "settings.json").read_text()
+        self.assertNotIn(app.aria2_secret(), saved, "the secret itself is in no file")
+        self.assertNotIn(before, saved)
+        self.assertRegex(json.loads(saved)["aria2_salt"], "^[0-9a-f]{32}$")
+        self.assertNotIn(app.aria2_secret(), (self.home / "pairing.key").read_text())
+
+    def test_the_browser_page(self):
+        from downstream.ui import dialogs
+
+        for look in ("modern", "legacy"):
+            with self.subTest(look):
+                app = self.make(look=look)
+                d = self.open_settings(app, "browser")
+                self.assertEqual(d.rpc_url.get(), f"http://localhost:{app.server.port}/jsonrpc")
+                self.assertEqual(d.rpc_secret.get(), app.aria2_secret())
+                self.assertEqual(len(d.rpc_secret.get()), 40)
+                self.assertTrue(d.try_button.instate(["disabled"]), "nothing to try while it's off")
+                self.assertIn("isn't taking", self.rpc(app, ["http://127.0.0.1:9/x"])["error"]["message"])
+                d.catcher_on.set(True)
+                self.assertFalse(d.try_button.instate(["disabled"]))
+                now = time.time
+                with mock.patch.object(dialogs.webbrowser, "open") as opened:
+                    d.try_button.invoke()
+                link = opened.call_args[0][0]
+                self.assertIn("Waiting for the browser", d._catcher_news(now())[0])
+                import urllib.request
+                urllib.request.urlopen(link, timeout=5).read()
+                self.assertIn("Waiting for the extension", d._catcher_news(now())[0])
+                self.assertEqual(d._catcher_news(now() + 20)[1], "Warning.TLabel", "the browser kept it")
+                self.rpc(app, [link], secret="wrong")
+                self.assertIn("wrong secret", d._catcher_news(now())[0])
+                self.assertIn("result", self.rpc(app, [link]), "it works before Settings is saved")
+                news, style = d._catcher_news(now())
+                self.assertEqual(style, "Success.TLabel")
+                self.assertIn("It works", news)
+                self.assertTrue(app.ui_queue.empty(), "the test isn't added")
+                with mock.patch.object(dialogs, "ask_yes_no", return_value=True):
+                    old = d.rpc_secret.get()
+                    d._new_secret()
+                self.assertNotEqual(d.rpc_secret.get(), old)
+                self.assertEqual(self.rpc(app, [link], secret=old)["error"]["message"], "Unauthorized")
+                d.destroy()
+                self.assertIn("isn't taking", self.rpc(app, ["http://127.0.0.1:9/x"])["error"]["message"],
+                              "closed without saving: still off")
+                d = self.open_settings(app, "browser")
+                d.catcher_on.set(True)
+                d._save()
+                self.pump(0.05)
+                self.assertTrue(app.settings.aria2_enabled)
+                self.assertIn("result", self.rpc(app, method="aria2.getVersion"))
+                app.quit()
+                self.app = None
 
     def test_a_long_path_on_one_line(self):
         app = self.make()
@@ -1723,7 +1898,7 @@ class WindowTests(unittest.TestCase):
 
     def test_the_order_of_buttons(self):
         app = self.make()
-        for look, order in (("modern", ["Save", "Cancel"]), ("legacy", ["Cancel", "Save"])):
+        for look, order in (("modern", ["Save", "Cancel"]), ("legacy", ["Save", "Cancel"])):
             app.set_look(look)
             d = self.open_settings(app, "general")
             row = next(w for w in self.all_widgets(d) if getattr(w, "cget", None) and w.winfo_class() in (
@@ -1747,7 +1922,9 @@ class WindowTests(unittest.TestCase):
         app.refresh()
         self.assertEqual(app.tree.item(task.id, "text"), long, "the whole of it once there's room")
         app.set_look("legacy")
-        self.assertEqual(app.tree.item(task.id, "text"), long, "the legacy look leaves it to the list")
+        app.tree.column("#0", width=200)
+        app.refresh()
+        self.assertTrue(app.tree.item(task.id, "text").endswith("…"), "in either look")
 
     def test_each_look_keeps_its_column_widths(self):
         app = self.make(column_widths={"size": 133})
@@ -1886,7 +2063,7 @@ class WindowTests(unittest.TestCase):
         app.set_look("legacy")
         self.pump(0.1)
         self.assertNotIsInstance(app.details, Card, "the legacy look stays flat")
-        self.assertFalse(str(app.empty_label.cget("image")))
+        self.assertIsInstance(app.empty_button, ttk.Button, "an empty list's button is the look's own")
         before = app.tree.item(tasks[0].id, "image")
         app.tree.selection_set(tasks[0].id)
         self.pump(0.05)

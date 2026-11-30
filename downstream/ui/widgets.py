@@ -45,7 +45,7 @@ class Tooltip:
         self._tip.attributes("-topmost", True)
         label = tk.Label(self._tip, text=text, bg=c["surface2"], fg=c["text"], font=self.theme.fonts["small"],
                          padx=self.theme.px(8), pady=self.theme.px(4), highlightthickness=1,
-                         highlightbackground=c["border"], justify="left")
+                         highlightbackground=c["border"], justify="left", wraplength=self.theme.px(520))
         label.pack()
         x = self.widget.winfo_rootx() + self.theme.px(4)
         y = self.widget.winfo_rooty() + self.widget.winfo_height() + self.theme.px(4)
@@ -329,9 +329,30 @@ class SidebarItem(tk.Frame):
         bg = c["select_side"] if self.selected else (c["hover"] if self._hover else c["surface"])
         self.configure(bg=bg)
         self.bar.configure(bg=c["accent"] if self.selected else bg)
-        self.icon.configure(bg=bg, fg=c["accent"] if self.selected else c["muted"])
+        self.icon.configure(bg=bg, fg=c.get("link", c["accent"]) if self.selected else c["muted"])
         self.label.configure(bg=bg, fg=c["text"], font=self.theme.fonts["bold" if self.selected else "base"])
         self.count.configure(bg=bg, fg=c["muted"])
+
+
+class SideNav(tk.Frame):
+    """Pages to choose from, one under another: the legacy look's, in the manner of its sidebar. (The modern look's is
+    modern.ModernSidebar, which answers the same.)"""
+
+    def __init__(self, master, theme: Theme, items: list[tuple[str, str, str]], on_select: Callable[[str], None],
+                 width: int):
+        super().__init__(master, bg=theme.c["surface"], width=width)
+        self.on_select, self.current = on_select, None
+        self.items: dict[str, SidebarItem] = {}
+        self.columnconfigure(0, minsize=width)
+        for row, (key, glyph, text) in enumerate(items):
+            self.items[key] = item = SidebarItem(self, theme, key, glyph, text, on_select)
+            item.grid(row=row, column=0, sticky="we")
+
+    def select(self, key: str) -> None:
+        for k, item in self.items.items():
+            if item.selected != (k == key):
+                item.set_selected(k == key)
+        self.current = key
 
 
 # --------------------------------------------------------------------------- segment map
@@ -408,6 +429,10 @@ class ToastManager:
     def __init__(self, root: tk.Tk, theme: Theme):
         self.root, self.theme = root, theme
         self.toasts: list[tk.Toplevel] = []
+        # Accessibility (Settings > Accessibility):
+        self.seconds = 0  # how long they stay: 0 as usual, -1 until closed
+        self.still = False  # they appear at once, rather than fade in
+        self.speak: Callable[[str, str], None] | None = None  # given the title and message of each
 
     def show(self, title: str, message: str, kind: str = "info", actions: list[tuple[str, Callable]] | None = None,
              duration: int = 6000):
@@ -452,8 +477,13 @@ class ToastManager:
         self.toasts.append(win)
         self._layout()
         win.deiconify()
-        self._fade(win, 0.0)
-        win._timers.append(win.after(duration, lambda: self._expire(win)))
+        self._fade(win, 1.0 if self.still else 0.0)
+        if self.seconds > 0:
+            duration = max(duration, self.seconds * 1000)
+        if self.seconds >= 0:
+            win._timers.append(win.after(duration, lambda: self._expire(win)))
+        if self.speak is not None:
+            self.speak(title, message)
 
     def _expire(self, win):
         if not win.winfo_exists():
@@ -528,10 +558,7 @@ def make_button(parent, text: str, command: Callable | None = None, style: str =
 
 
 def order_buttons(theme: Theme, row) -> None:
-    """Put a dialog's buttons in Windows' order, the main one first and the way out last, with Tab following. (The
-    legacy look keeps its own: the main one last.)"""
-    if not theme.modern:
-        return
+    """Put a dialog's buttons in Windows' order, the main one first and the way out last, with Tab following."""
     buttons = row.pack_slaves()[::-1]
     for b in buttons:
         b.pack_forget()

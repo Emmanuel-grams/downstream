@@ -14,6 +14,7 @@ consistent with the bytes on disk (to_dict flushes the file under the same lock)
 from __future__ import annotations
 
 import collections
+import dataclasses
 import email.utils
 import json
 import os
@@ -26,7 +27,8 @@ import uuid
 from enum import Enum
 from typing import TYPE_CHECKING
 
-from ..categories import category_for
+from ..categories import OTHER, category_for
+from ..config import PRIVATE_USER_AGENT, is_encrypted, portable
 from ..hashes import Cancelled, compute_hashes
 from ..quarantine import Blocked, mark_downloaded
 from ..util import (
@@ -39,10 +41,11 @@ from ..util import (
     sniff_extension,
     with_extension,
 )
-from ..winapi import hide_file, make_sparse, protect_secret, unprotect_secret
-from . import extract, http
+from ..winapi import hide_file, make_sparse, protect_secret, set_file_size, unprotect_secret
+from . import extract, http, route
 from .errors import DownloadError, FatalDownloadError, NeedsRestart, StopRequested
 from .ratelimit import RateLimiter
+from .tuner import MOST, UNKNOWN_SPEED, Tuner
 
 if TYPE_CHECKING:
     from .manager import DownloadManager
@@ -61,6 +64,8 @@ class Status(str, Enum):
 ACTIVE_STATUSES = frozenset({Status.CONNECTING, Status.DOWNLOADING, Status.VERIFYING})
 CHECKSUM_TYPES = ("md5", "sha1", "sha256", "sha512")
 DISK_RESERVE = 256 * 1024 * 1024  # stop downloading when less than this is free
+PAGE_TYPES = ("text/html", "application/xhtml+xml")
+PAGE_EXTENSIONS = (".svg", ".xml", ".txt", ".md")  # (kinds of file a page may well be called)
 SPACE_CHECK_EVERY = 32 * 1024 * 1024  # bytes written between free-space checks
 
 
@@ -92,6 +97,9 @@ class Segment:
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"Segment({self.start}, {self.end}, pos={self.pos})"
+
+
+ROUTE_WAIT = 10.0  # seconds between looks for a way out that isn't there (see route.py)
 
 
 class SegmentWorker(threading.Thread):
@@ -147,12 +155,16 @@ class SegmentWorker(threading.Thread):
                 except DownloadError as e:
                     if self._should_stop():
                         return
-                    if not e.retryable or isinstance(e, NeedsRestart):
+                    if not e.retryable or isinstance(e, NeedsRestart) or e.problem == "route":
                         t._worker_failed(self, e)
                         return
                     if self.kicked:  # we dropped it ourselves for stalling: reconnect straight away
                         self.kicked = False
                         continue
+                    if not t.resumable and seg.pos > 0:  # the task starts over (no use in waiting first)
+                        t._worker_failed(self, NeedsRestart(f"{e}. The site can't resume, so it starts over",
+                                                            problem=e.problem or "cut"))
+                        return
                     if self._progressed:
                         failures = 0
                         self._progressed = False
@@ -161,9 +173,14 @@ class SegmentWorker(threading.Thread):
                         t._worker_failed(self, e)
                         return
                     delay = e.retry_after if e.retry_after is not None else min(30.0, t.settings.retry_delay * failures)
-                    t.log(f"Connection {self.index}: {e}; reconnecting in {delay:.0f}s")
-                    if t._halt.wait(min(delay, 120.0)) or self.cancelled:
+                    if e.problem == "busy" and t.is_one_too_many(self):
+                        t._worker_failed(self, e)  # it allows fewer connections: asking again only annoys it
                         return
+                    t.log(f"Connection {self.index}: {e}; reconnecting in {delay:.0f}s")
+                    until = time.monotonic() + min(delay, 120.0)
+                    while (left := until - time.monotonic()) > 0:
+                        if t._halt.wait(min(left, 0.25)) or self.cancelled:
+                            return
                 finally:
                     if self.stream is not None:
                         self.stream.close()
@@ -217,6 +234,10 @@ class SegmentWorker(threading.Thread):
             self._progressed = True
 
 
+# Request headers that tell one person's browser from another's (what they start with).
+IDENTIFYING = ("user-agent", "accept-language", "referer", "origin", "cookie", "sec-", "x-client-data", "dnt", "via",
+               "x-forwarded", "forwarded", "x-requested-with", "from")
+
 PREVIEWABLE = ("Video", "Music")  # (only these: nothing to run, and no document to open, before it's marked)
 
 # What a download does once it's finished. "move" and the rest happen as it finishes: the move here, in the
@@ -237,8 +258,11 @@ class DownloadTask:
         "connections", "speed_limit", "checksum_type", "checksum_value", "checksum_actual", "checksum_ok",
         "size", "resumable", "etag", "last_modified", "content_type", "created",
         "completed_at", "name_locked", "folder_auto", "file_complete", "active_seconds",
-        "when_done", "when_done_target", "queue", "sequential",
+        "when_done", "when_done_target", "queue", "sequential", "problem", "login_saved",
     )
+    # (these too, unless it's saved for other PCs to read: see to_dict)
+    NAMES = ("folder", "filename", "category", "auth_user", "checksum_value", "checksum_actual", "etag",
+             "last_modified", "content_type", "when_done_target")
     # Saved encrypted for this Windows user: addresses often carry one-time access codes, cookies
     # and headers carry sign-ins, and errors and the log can quote addresses.
     SECRET = ("url", "referer", "final_url", "cookies", "headers", "browser_cookies", "error", "mirrors")
@@ -257,7 +281,9 @@ class DownloadTask:
         self.browser_cookies: list[dict] = []
         self.auth_user = ""
         self.auth_secret = ""  # password, DPAPI-protected
-        self.connections = 0  # 0 = use the global setting
+        self.login_saved = False  # it's the one saved for the site
+        self.unchecked = False  # (runtime) its site's certificate isn't checked, until Downstream closes
+        self.connections = 0  # 0 = use the global setting, -1 = automatic, else this many
         self.speed_limit = 0  # bytes/s, 0 = unlimited
         self.checksum_type = ""
         self.checksum_value = ""
@@ -282,6 +308,7 @@ class DownloadTask:
 
         self.status = Status.QUEUED
         self.error = ""
+        self.problem = ""  # what kind of error it is (see DownloadError), for advice about it
         self.size: int | None = None
         self.downloaded = 0
         self.resumable: bool | None = None
@@ -304,6 +331,7 @@ class DownloadTask:
         self.resume_after_stop = False
         self.speed = 0.0
         self.retry_at: float | None = None
+        self.attempt = 0  # which retry it's waiting for
         self._samples: collections.deque = collections.deque()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -313,7 +341,11 @@ class DownloadTask:
         self._workers: list[SegmentWorker] = []
         self._file = None
         self._error: DownloadError | None = None
-        self._conn_cap = 32
+        self._conn_cap = MOST
+        self._tuner: Tuner | None = None  # finds the number of connections, when that's automatic
+        self._plain = False  # ask for the whole file, as browsers do, instead of for the bytes from 0 on
+        self._no_https = False  # its site doesn't have it over https
+        self.received = 0  # everything that has arrived since Downstream started (it only goes up)
         self._headers: dict[str, str] = {}
         self._creds: http.Credentials | None = None
         self._transport = http.TransportOptions()
@@ -343,6 +375,13 @@ class DownloadTask:
         return self.is_running and self._stop.is_set()
 
     @property
+    def lost_if_stopped(self) -> int:
+        """How many bytes would have to be downloaded again if it stopped now (none where the site can resume)."""
+        if self.status != Status.DOWNLOADING or self.resumable is not False or self.file_complete:
+            return 0
+        return self.downloaded if self.is_running and not self.stopping else 0
+
+    @property
     def progress(self) -> float | None:
         if self.status == Status.COMPLETED:
             return 1.0
@@ -366,9 +405,31 @@ class DownloadTask:
     def host(self) -> str:
         return urllib.parse.urlsplit(self.final_url or self.url).hostname or ""
 
+    @property
+    def site(self) -> str:
+        """Where its address is (not where that led, which can be another server each time)."""
+        return urllib.parse.urlsplit(self.url).hostname or ""
+
+    @property
+    def automatic(self) -> bool:
+        """The number of connections is found for it (see tuner.py), rather than chosen by the user."""
+        return self.connections < 0 or (self.connections == 0 and
+                                        (self.manager is None or self.settings.connections == 0))
+
     def connection_limit(self) -> int:
-        n = self.connections or (self.settings.connections if self.manager else 8)
-        return max(1, min(32, int(n)))
+        if self.automatic:
+            tuner = self._tuner
+            n = tuner.n if tuner is not None else UNKNOWN_SPEED
+        else:
+            n = max(1, min(MOST, int(self.connections or self.settings.connections)))
+        if self.manager is not None and self.settings.hide_with == "tor":
+            n = min(n, route.TOR_MOST)
+        return n
+
+    def allowed_connections(self) -> int:
+        """The most it may open, when that's automatic: fewer than MOST for a while after the site refused some."""
+        host = self.manager.network.hosts.get(self.site)
+        return host.allowed(time.monotonic()) if host is not None else MOST
 
     def set_speed_limit(self, bps: int) -> None:
         self.speed_limit = max(0, int(bps))
@@ -387,15 +448,36 @@ class DownloadTask:
 
     def request_headers(self) -> dict[str, str]:
         """Headers any server may see. Cookies, the password and custom headers are in credentials()."""
+        if self.settings.private_requests:
+            return {"User-Agent": PRIVATE_USER_AGENT, "Accept": "*/*"}
         h = {"User-Agent": self.settings.user_agent, "Accept": "*/*"}
         if self.referer:
             h["Referer"] = self.referer  # trimmed per request, as browsers do
         return h
 
-    def credentials(self) -> http.Credentials:
-        password = unprotect_secret(self.auth_secret) if self.auth_user else ""
-        return http.Credentials.build(self.url, self.cookies, self.browser_cookies or None, self.auth_user, password,
-                                      self.headers)
+    def credentials(self, url: str = "") -> http.Credentials:
+        """What only its own site may see. With private requests, just what the user typed for this download: not
+        the browser's cookies, a saved login, or headers that tell one person's browser from another's."""
+        private = self.settings.private_requests
+        user, cookies, browser, headers = self.auth_user, self.cookies, self.browser_cookies, self.headers
+        if self.login_saved and (private or self.unchecked):
+            user = ""
+        if private:
+            cookies, browser = ("", []) if browser else (cookies, [])
+            headers = {k: v for k, v in headers.items() if not k.lower().startswith(IDENTIFYING)}
+        password = unprotect_secret(self.auth_secret) if user else ""
+        return http.Credentials.build(url or self.url, cookies, browser or None, user, password, headers)
+
+    @property
+    def via(self) -> str:
+        """What hides this PC's address from its site, in a word ("" for nothing)."""
+        return route.hides(self._transport) if self.is_running else ""
+
+    @property
+    def encrypted(self) -> bool:
+        """What's downloaded can't be read or altered on the way (or doesn't come over the internet)."""
+        address = self.final_url or self.url
+        return is_encrypted(address) or route.is_local_name(urllib.parse.urlsplit(address).hostname or "")
 
     # ------------------------------------------------------------------ control (called by the manager)
 
@@ -409,7 +491,8 @@ class DownloadTask:
         self.resume_after_stop = False
         self.force_start = False
         self._bad_mirrors = set()  # (each run gives every mirror another chance)
-        self.error = ""
+        self.error = self.problem = ""
+        self.attempt = 0
         self.retry_at = None
         self.speed = 0.0
         self._samples.clear()
@@ -447,7 +530,7 @@ class DownloadTask:
             self.completed_at = None
             self.checksum_ok = None
             self.checksum_actual = ""
-            self.error = ""
+            self.error = self.problem = ""
             self.active_seconds = 0.0
         for p in (self.part_path,):
             try:
@@ -461,6 +544,8 @@ class DownloadTask:
         s = self.settings
         attempt = 0
         mark = self.downloaded
+        self._plain = self._no_https = False
+        waiting = ""
         try:
             if self.file_complete:
                 if os.path.exists(self.path):
@@ -479,18 +564,36 @@ class DownloadTask:
                     if self._stop.is_set():
                         raise StopRequested from None
                     if not e.retryable:
-                        self._fail(str(e))
+                        self._fail(str(e), e.problem)
                         return
+                    if e.problem == "route":  # it waits, however long: it's not to go out any other way
+                        if waiting != str(e):
+                            waiting = str(e)
+                            self.log(f"Waiting: {e}")
+                        self.error, self.problem, self.status = str(e), e.problem, Status.CONNECTING
+                        self.retry_at = time.time() + ROUTE_WAIT
+                        if self._stop.wait(ROUTE_WAIT):
+                            raise StopRequested from None
+                        self.retry_at = None
+                        continue
+                    waiting = ""
+                    if isinstance(e, NeedsRestart):
+                        # It can't resume, so there's nothing to lose by asking without a byte range. Some
+                        # servers answer "from 0 on" with the size of it all, but send only the first byte.
+                        self._plain = True
                     if self.downloaded > mark:  # made progress since last failure: fresh retry budget
                         attempt = 0
                         mark = self.downloaded
                     attempt += 1
                     if attempt > s.max_retries:
-                        self._fail(f"{e} (gave up after {s.max_retries} retries)")
+                        tries = f"{s.max_retries} retr{'y' if s.max_retries == 1 else 'ies'}"
+                        self._fail(f"{e} (gave up after {tries})", e.problem)
                         return
                     delay = e.retry_after if e.retry_after is not None else s.retry_delay * 2 ** (attempt - 1)
                     delay = min(300.0, delay)
-                    self.error = str(e)
+                    if self.automatic and e.problem in ("busy", "reset"):
+                        self._ease_off(attempt)
+                    self.error, self.problem, self.attempt = str(e), e.problem, attempt
                     self.retry_at = time.time() + delay
                     self.status = Status.CONNECTING
                     self.log(f"{e}. Retrying in {delay:.0f}s (attempt {attempt} of {s.max_retries})")
@@ -516,15 +619,17 @@ class DownloadTask:
     def _download(self) -> None:
         self._headers = self.request_headers()
         self._creds = self.credentials()
-        self._transport = self.manager.transport_options()
+        self._transport = dataclasses.replace(self.manager.transport_options(), verify_tls=not self.unchecked)
         self.status = Status.CONNECTING
         self.manager.mark_dirty()
         have_progress = self.downloaded > 0 and bool(self.segments)
         self.log(f"Connecting to {self.host or self.url}")
-        result = http.probe(self.url, self._headers, self._transport, keep_stream=True, creds=self._creds)
+        result = self._probe()
         try:
             if self._stop.is_set():
                 raise StopRequested
+            if self._is_web_page(result):  # (before anything already downloaded is thrown away for it)
+                raise FatalDownloadError("The site sent a web page instead of the file", problem="page")
             self.final_url = result.url
             fresh = not have_progress
             if have_progress:
@@ -547,6 +652,7 @@ class DownloadTask:
             self.etag = result.etag
             self.last_modified = result.last_modified
             self.content_type = result.content_type
+            self._start_tuner()
             if fresh:
                 self._adopt_server_name(result.filename)
                 with self.lock:
@@ -563,12 +669,94 @@ class DownloadTask:
             kind = "resumable" if self.resumable else "not resumable"
             self.log(f"Size {human_size(self.size)}, {kind}, from {self.host}")
             self.status = Status.DOWNLOADING
+            self.error = self.problem = ""
             self.manager.mark_dirty()
             stream, result.stream = result.stream, None
             self._run_workers(stream)
         finally:
             result.close()
         self._close_file()
+
+    def _probe(self) -> http.ProbeResult:
+        """Ask its site for it: over https first, where its address says http."""
+        s, parts = self.settings, urllib.parse.urlsplit(self.url)
+        host = parts.hostname or ""
+        if s.guard_local and self.referer and route.is_local_name(host) and \
+                not route.is_local_name(urllib.parse.urlsplit(self.referer).hostname or ""):
+            raise route.LocalAddress(host)
+        if s.https_first and parts.scheme.lower() == "http" and not (self._no_https or parts.port or
+                                                                     route.is_local_name(host)):
+            secure = urllib.parse.urlunsplit(("https", *parts[1:]))
+            creds = self.credentials(secure)
+            opts = dataclasses.replace(self._transport, timeout=min(10.0, self._transport.timeout))
+            try:
+                result = http.probe(secure, self._headers, opts, keep_stream=True, creds=creds, plain=self._plain)
+                if not self._is_web_page(result):
+                    if result.stream is not None:
+                        result.stream.set_timeout(self._transport.timeout)
+                    self._creds = creds
+                    self._transport.public_only = result.stream is not None and result.stream.public
+                    self.log("Using https")
+                    return result
+                result.close()
+                self.log("Over https there's only a web page: using http")
+            except DownloadError as e:
+                if e.problem in ("route", "busy") or isinstance(e, route.LocalAddress) or self._stop.is_set():
+                    raise
+                self.log(f"Not available over https ({e}): using http")
+            self._no_https = True
+        result = http.probe(self.url, self._headers, self._transport, keep_stream=True, creds=self._creds,
+                            plain=self._plain)
+        self._transport.public_only = result.stream is not None and result.stream.public
+        return result
+
+    def _start_tuner(self) -> None:
+        network, now = self.manager.network, time.monotonic()
+        limits = [r for r in (self.speed_limit, self.manager.global_limiter.rate) if r]
+        n = network.recommend(self.site, self.size, self.resumable, self.settings.min_segment_kb * 1024, now,
+                              min(limits, default=0))
+        self._tuner = Tuner(network, network.host(self.site), n, now)
+        if self.automatic:
+            self.log(f"Automatic connections: starting with {n}")
+
+    def _tune(self, flow: tuple[int, frozenset], now: float) -> None:
+        """Let the tuner see how it's going (call with the lock held)."""
+        tuner = self._tuner
+        if tuner is None or not self.automatic:
+            return
+        left = sum(s.remaining or 0 for s in self.segments)
+        min_seg = self.settings.min_segment_kb * 1024
+        limits = [r for r in (self.speed_limit, self.manager.global_limiter.rate) if r]
+        held_back = any(self.manager.total_speed_seen >= r * 0.8 for r in limits)
+        if not self.resumable or left < max(self.speed * 5, 2 * min_seg * tuner.n):
+            tuner.finish(now)  # it'll be done in a moment
+        else:
+            tuner.tick(now, flow[0], flow[1], sum(1 for w in self._workers if not w.cancelled),
+                       steady=not held_back)
+        self._tuner_news()
+
+    def _tuner_news(self) -> None:
+        tuner = self._tuner
+        while tuner is not None and tuner.news:
+            self.log(f"Automatic connections: {tuner.news.pop(0)}")
+
+    def _ease_off(self, attempt: int) -> None:
+        """The site turned the whole download away: try again with fewer connections, and then with one."""
+        host = self.manager.network.host(self.site)
+        n = min(self._tuner.n if self._tuner is not None else UNKNOWN_SPEED, host.allowed(time.monotonic()))
+        host.refused(max(1, n // 2) if attempt == 1 else 1, time.monotonic())
+
+    def _is_web_page(self, result: http.ProbeResult) -> bool:
+        """A page (asking to sign in, or to wait, say) has come instead of a file that isn't one. Only for names
+        of a known kind of file: "www.example.org" and "Python_3.12" are pages that look as if they had one."""
+        ext = os.path.splitext(self.filename)[1].lower()
+        if result.content_type.lower() not in PAGE_TYPES or ext in PAGE_EXTENSIONS:
+            return False
+        if category_for(self.filename) == OTHER and ext not in (".bin", ".torrent"):
+            return False
+        start = result.stream.peek(512) if result.stream is not None else b""
+        # (a server can call any file text/html: what's in it decides, where that can be seen)
+        return not start or start.lstrip(b"\xef\xbb\xbf \t\r\n")[:1] == b"<"
 
     def _chunk(self) -> int:
         """The piece size for downloading in order: small enough to stay in order, at most 1,000 pieces."""
@@ -647,8 +835,10 @@ class DownloadTask:
             if create:
                 f = open(self.part_path, "w+b")
                 if self.size:
-                    make_sparse(f)
-                    f.truncate(self.size)
+                    if make_sparse(f) or not self.resumable:
+                        set_file_size(f, self.size)
+                    else:  # a FAT drive would fill the gaps with zeros as the connections write: better now
+                        f.truncate(self.size)
             else:
                 f = open(self.part_path, "r+b")
         except OSError as e:
@@ -680,7 +870,8 @@ class DownloadTask:
         url = main = self.final_url or self.url
         if not self.resumable:
             if start > 0:
-                raise NeedsRestart("Connection lost and the server cannot resume; starting over")
+                raise NeedsRestart("The connection was lost. The site can't resume, so it starts over",
+                                   problem="cut")
             return http.open_stream(url, self._headers, self._transport, creds=self._creds)
         sources = [main] + [m for m in self.mirrors if m not in self._bad_mirrors and m != main]
         with self.lock:  # each new connection takes the next address in turn
@@ -695,7 +886,7 @@ class DownloadTask:
                                     "it has a different file there (not the same size)")
             return stream
         except DownloadError as e:
-            if url == main:
+            if url == main or e.problem == "route":
                 raise
             # A mirror that fails, or serves another file, is left out: the others carry on without it.
             self._bad_mirrors.add(url)
@@ -705,20 +896,34 @@ class DownloadTask:
     def _run_workers(self, first_stream: http.Stream | None) -> None:
         self._halt.clear()
         self._error = None
-        self._conn_cap = self.connection_limit()
-        index = 0
+        self._conn_cap = MOST
+        index, chosen, opened, received = 0, 0, time.monotonic(), self.received
         try:
             while True:
                 if self._stop.is_set():
                     raise StopRequested
                 if self._error is not None:
                     raise self._error
+                flow = self.manager.flow()
                 with self.lock:
                     self._workers = [w for w in self._workers if w.is_alive()]
                     pending = [s for s in self.segments if not s.done]
                     if not pending and not self._workers:
                         return
+                    self._tune(flow, time.monotonic())
+                    if not self.automatic and chosen != self.connection_limit():
+                        chosen, self._conn_cap = self.connection_limit(), MOST  # (the user changed it: try that)
                     limit = min(self._conn_cap, self.connection_limit())
+                    self._retire(limit)
+                    # One connection first, and the rest once it receives something (twice as many each time,
+                    # when the number's automatic): a server that allows only so many then refuses the ones too
+                    # many, not the only one that works. Two seconds of silence, and it's tried anyway.
+                    if time.monotonic() - opened < 2.0:
+                        if self.received == received:
+                            limit = 1
+                        elif self.automatic and self._tuner is not None:
+                            flowing = sum(1 for w in self._workers if w.received > 0)
+                            limit = min(limit, max(1, 2 * flowing, self._tuner.host.best))
                     while len(self._workers) < limit:
                         seg = next((s for s in pending if s.worker is None), None)
                         if seg is None and self.resumable:
@@ -730,7 +935,7 @@ class DownloadTask:
                         stream = None
                         if first_stream is not None and seg.pos == 0:
                             stream, first_stream = first_stream, None
-                        index += 1
+                        index, opened = index + 1, time.monotonic()
                         worker = SegmentWorker(self, seg, index, stream)
                         seg.worker = worker
                         self._workers.append(worker)
@@ -744,7 +949,19 @@ class DownloadTask:
         finally:
             if first_stream is not None:
                 first_stream.close()
+            if self._tuner is not None:
+                self._tuner.stop()
             self._halt_workers()
+
+    def _retire(self, limit: int) -> None:
+        """Close the connections over the limit (call with lock held). What they hadn't got yet is left for the
+        others. Not where that would mean starting over."""
+        working = [w for w in self._workers if not w.cancelled]
+        if len(working) <= limit or not self.resumable:
+            return
+        working.sort(key=lambda w: (w.last_data is not None, -w.index))  # silent ones, then the newest
+        for w in working[:len(working) - limit]:
+            w.abort()
 
     QUICK_STALL = 3.0  # seconds a connection may stay silent while the others are receiving
 
@@ -821,6 +1038,9 @@ class DownloadTask:
                 raise FatalDownloadError(f"Could not write to disk: {e.strerror or e}") from e
             seg.pos += len(data)
             self.downloaded += len(data)
+            self.received += len(data)
+            if not worker.received:
+                self._wake.set()  # (the other connections can open now: see _run_workers)
             worker.received += len(data)
             self._since_space_check += len(data)
             if self._since_space_check >= SPACE_CHECK_EVERY:
@@ -840,10 +1060,26 @@ class DownloadTask:
             raise FatalDownloadError(f"Stopped with only {human_size(free)} left on the disk. Free some space, "
                                      "then resume.")
 
+    def _others(self, worker: SegmentWorker) -> list[SegmentWorker]:
+        return [w for w in self._workers if w is not worker and w.is_alive() and not w.cancelled]
+
+    def is_one_too_many(self, worker: SegmentWorker) -> bool:
+        """The server turned this connection away while it serves others: more than it allows, when that's
+        automatic. (Not if that many were fine before: then it may only not have noticed yet that the last
+        one closed, and it's worth asking again.)"""
+        with self.lock:
+            others = self._others(worker)
+            if not self.automatic or self._tuner is None or not any(w.received > 0 for w in others):
+                return False
+            known = self._tuner.host.limit
+            return known == MOST or len(others) + 1 > known
+
     def _worker_failed(self, worker: SegmentWorker, err: DownloadError) -> None:
         with self.lock:
-            others = [w for w in self._workers if w is not worker and w.is_alive() and not w.cancelled]
+            others = self._others(worker)
             network_problem = err.retryable or err.status is not None  # not a disk error
+            if err.problem == "route":
+                network_problem = False  # the way out has gone, for all of them: it's nothing to do with the site
             if (
                 network_problem
                 and not isinstance(err, NeedsRestart)
@@ -852,8 +1088,15 @@ class DownloadTask:
             ):
                 # Typical of servers that cap connections per client (503, 429, even 403):
                 # the other connections are fine, so keep going with fewer.
+                worker.cancelled = True  # (it's on its way out, and no longer counts)
                 cap = max(1, len(others))
-                if cap < self._conn_cap:
+                if self.automatic and self._tuner is not None:
+                    cap = sum(1 for w in others if w.received > 0)  # (the rest may be about to be refused too)
+                    if cap < self._tuner.n or self._tuner.trial:
+                        self.log(f"Connection {worker.index} failed ({err}); continuing with {cap} connection(s)")
+                        self._tuner.refused(cap, time.monotonic())
+                        self._tuner.news.clear()
+                elif cap < self._conn_cap:
                     self._conn_cap = cap
                     self.log(f"Connection {worker.index} failed ({err}); continuing with {cap} connection(s)")
                 return
@@ -911,7 +1154,7 @@ class DownloadTask:
         self.status = Status.VERIFYING
         self.log("Checking the file with Windows security")
         try:
-            mark_downloaded(target, self.final_url or self.url, self.referer)
+            mark_downloaded(target, self.final_url or self.url, self.referer, self.settings.mark_source)
         except Blocked as e:
             self.file_complete = False
             self._fail(str(e))
@@ -945,12 +1188,12 @@ class DownloadTask:
             self.log("Checksum verified")
         self.status = Status.COMPLETED
         self.completed_at = time.time()
-        self.error = ""
+        self.error = self.problem = ""
         self.log(f"Download complete: {self.path}")
 
-    def _fail(self, message: str) -> None:
+    def _fail(self, message: str, problem: str = "") -> None:
         self.status = Status.FAILED
-        self.error = message
+        self.error, self.problem = message, problem
         self.log(f"Failed: {message}")
 
     # ------------------------------------------------------------------ persistence
@@ -965,6 +1208,8 @@ class DownloadTask:
             data = {k: getattr(self, k) for k in self.PERSISTED}
             secret = {k: getattr(self, k) for k in self.SECRET}
             secret["log"] = [list(x) for x in list(self.log_lines)[-150:]]  # log lines mention addresses
+            if self.manager is not None and self.settings.encrypt_names and not portable():
+                secret["names"] = {k: data.pop(k) for k in self.NAMES}
             data["secrets"] = protect_secret(json.dumps(secret))
             data["status"] = self.status.value
             data["segments"] = [s.to_list() for s in self.segments]
@@ -972,6 +1217,16 @@ class DownloadTask:
 
     @classmethod
     def from_dict(cls, data: dict) -> "DownloadTask":
+        raw = unprotect_secret(data["secrets"]) if data.get("secrets") else ""
+        try:
+            secrets = json.loads(raw) if raw else None
+        except ValueError:
+            secrets = None
+        names = secrets.get("names") if isinstance(secrets, dict) else None
+        if isinstance(names, dict):
+            data = {**data, **{k: v for k, v in names.items() if k in cls.NAMES}}
+        elif data.get("secrets") and "filename" not in data:  # another Windows account's: there's nothing to show
+            raise ValueError("its name is encrypted for another Windows account")
         # Lists saved by Downstream 1.2 and older keep the addresses in the clear.
         task = cls(str(data.get("url") or ""), data["folder"], data["filename"], id=data.get("id"))
         task.referer = str(data.get("referer") or "")
@@ -981,11 +1236,6 @@ class DownloadTask:
             if key in data and key != "id":
                 setattr(task, key, data[key])
         if data.get("secrets"):
-            raw = unprotect_secret(data["secrets"])
-            try:
-                secrets = json.loads(raw) if raw else None
-            except ValueError:
-                secrets = None
             if isinstance(secrets, dict):
                 for key in ("url", "referer", "final_url", "cookies", "error"):
                     if isinstance(secrets.get(key), str):
@@ -1022,6 +1272,8 @@ class DownloadTask:
             task.when_done, task.when_done_target = "none", ""
         if not isinstance(task.queue, str):
             task.queue = ""
+        if not isinstance(task.problem, str):
+            task.problem = ""
         return task
 
     def move_when_done(self) -> bool:

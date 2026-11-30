@@ -33,24 +33,34 @@ class SettingsTests(unittest.TestCase):
     def test_bad_values_fall_back(self):
         (self.tmp / "s.json").write_text(json.dumps({
             "max_concurrent": 999, "connections": "eight", "theme": "neon", "unknown_key": 1,
-            "server_port": 80, "sched_days": [1, 9, "x"], "verify_tls": "yes",
+            "server_port": 80, "sched_days": [1, 9, "x"], "https_first": "yes",
         }))
         s = Settings.load(self.tmp / "s.json")
         self.assertEqual(s.max_concurrent, 50)
-        self.assertEqual(s.connections, 8)
+        self.assertEqual(s.connections, 0)
         self.assertEqual(s.theme, "dark")
         self.assertEqual(s.server_port, 7311)
         self.assertEqual(s.sched_days, [1])
-        self.assertTrue(s.verify_tls)
+        self.assertTrue(s.https_first)
 
-    def test_certificate_checks_come_back_on_at_startup(self):
-        s = Settings(download_dir=str(self.tmp), verify_tls=False)
-        s.save(self.tmp / "s.json")
-        loaded = Settings.load(self.tmp / "s.json")
-        self.assertFalse(loaded.verify_tls)  # loading alone doesn't change it...
-        self.assertEqual(loaded.reset_on_startup(), ["verify_tls"])  # ...starting the app does
-        self.assertTrue(loaded.verify_tls)
-        self.assertEqual(loaded.reset_on_startup(), [])
+    def test_connections_become_automatic_once(self):
+        """Settings saved before they could be automatic; a number chosen since is kept."""
+        for raw, connections in (({"connections": 32}, 0), ({"connections": 8, "settings_version": 1}, 0),
+                                 ({"connections": 32, "settings_version": 2}, 32), ({"connections": 0,
+                                                                                     "settings_version": 2}, 0),
+                                 ({"connections": 99, "settings_version": 2}, 32)):
+            path = self.tmp / "s.json"
+            path.write_text(json.dumps(raw))
+            s = Settings.load(path)
+            self.assertEqual((s.connections, s.settings_version), (connections, 2), raw)
+            s.save(path)
+            self.assertEqual(Settings.load(path).connections, connections)
+
+    def test_certificate_checks_cannot_be_off_for_everything(self):
+        (self.tmp / "s.json").write_text('{"verify_tls": false}')  # (as it could be before 1.25)
+        s = Settings.load(self.tmp / "s.json")
+        self.assertFalse(hasattr(s, "verify_tls"))
+        self.assertTrue(DownloadManager(s, self.tmp / "d.json").transport_options().verify_tls)
 
     def test_corrupt_file_is_set_aside_not_lost(self):
         (self.tmp / "s.json").write_text("{not json")

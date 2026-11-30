@@ -3,6 +3,7 @@ dist/
 dist-new/
 build/
 .build-venv/
+.python/
 *.spec.bak
 
 # Python

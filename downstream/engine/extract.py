@@ -146,6 +146,9 @@ def _tar(path: str, dest: str) -> tuple[int, int]:
         if len(members) > MAX_ENTRIES:
             raise ExtractError(f"It holds more than {MAX_ENTRIES:,} entries")
         for m in members:
+            if not (m.isfile() or m.isdir()):
+                skipped += 1  # links above all: what's written through one can land outside the folder
+                continue
             try:
                 safe.append(tarfile.data_filter(m, dest))
             except tarfile.FilterError:

@@ -15,6 +15,36 @@ if IS_WINDOWS:
     from ctypes import wintypes
 
 
+def protect_dll_loading() -> None:
+    """Load Windows' own libraries from Windows' folder, before anything asks for them by name alone: otherwise one
+    with the same name beside Downstream.exe (in a Downloads folder, say, where a site can put it) would be used."""
+    if not IS_WINDOWS:
+        return
+    kernel32 = ctypes.WinDLL("kernel32")
+    try:
+        kernel32.SetDefaultDllDirectories(0x800 | 0x400)  # Windows' folder, and ones a program adds (Python's own)
+    except (AttributeError, OSError):
+        pass
+    system = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+    for name in ("version", "uxtheme", "dwmapi", "winmm", "iphlpapi", "winhttp", "powrprof", "shcore", "cryptbase",
+                 "bcrypt", "propsys", "profapi", "wtsapi32", "userenv", "dhcpcsvc", "winnsi", "urlmon", "netutils",
+                 "srvcli", "wintypes", "textshaping", "cryptsp", "sspicli"):
+        kernel32.LoadLibraryExW(ctypes.c_wchar_p(os.path.join(system, name + ".dll")), None, 0x800)
+
+
+def private_clipboard() -> bool:
+    """What's on the clipboard was marked by the program that put it there (a password manager, say) as not for
+    others to look at."""
+    if not IS_WINDOWS:
+        return False
+    user32 = ctypes.WinDLL("user32")
+    for name in ("ExcludeClipboardContentFromMonitorProcessing", "Clipboard Viewer Ignore"):
+        kind = user32.RegisterClipboardFormatW(ctypes.c_wchar_p(name))
+        if kind and user32.IsClipboardFormatAvailable(kind):
+            return True
+    return False
+
+
 def enable_dpi_awareness() -> None:
     if not IS_WINDOWS:
         return
@@ -263,6 +293,35 @@ def work_area() -> tuple[int, int, int, int] | None:
     except Exception:
         pass
     return None
+
+
+def high_contrast() -> bool:
+    """Whether one of Windows' contrast themes is on."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        class HIGHCONTRAST(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.UINT), ("dwFlags", wintypes.DWORD), ("scheme", ctypes.c_void_p)]
+
+        info = HIGHCONTRAST(cbSize=ctypes.sizeof(HIGHCONTRAST))
+        if ctypes.windll.user32.SystemParametersInfoW(0x0042, info.cbSize, ctypes.byref(info), 0):  # SPI_GETHIGHCONTRAST
+            return bool(info.dwFlags & 1)  # HCF_HIGHCONTRASTON
+    except Exception:
+        pass
+    return False
+
+
+def animations_on() -> bool:
+    """Whether Windows' "Animation effects" are on (Settings > Accessibility > Visual effects)."""
+    if not IS_WINDOWS:
+        return True
+    try:
+        on = wintypes.BOOL(True)
+        if ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(on), 0):  # SPI_GETCLIENTAREAANIMATION
+            return bool(on.value)
+    except Exception:
+        pass
+    return True
 
 
 def monitor_work_area(x: int, y: int) -> tuple[int, int, int, int] | None:
@@ -565,6 +624,23 @@ def make_sparse(fileobj) -> bool:
         return bool(ok)
     except Exception:
         return False
+
+
+def set_file_size(fileobj, size: int) -> None:
+    """Make a new file that long at once, with nothing written. (On Windows, truncate() writes zeros all the
+    way instead: half a minute for 30 GB, with the server's connection waiting meanwhile.) OSError if it can't."""
+    if not IS_WINDOWS:
+        fileobj.truncate(size)
+        return
+    import msvcrt
+
+    end = ctypes.c_longlong(size)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    FILE_END_OF_FILE_INFO = 6
+    if not kernel32.SetFileInformationByHandle(
+            wintypes.HANDLE(msvcrt.get_osfhandle(fileobj.fileno())), FILE_END_OF_FILE_INFO, ctypes.byref(end),
+            ctypes.sizeof(end)):
+        raise ctypes.WinError(ctypes.get_last_error())
 
 
 # --------------------------------------------------------------------------- secret storage (DPAPI)

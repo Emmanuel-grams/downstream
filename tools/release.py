@@ -6,6 +6,7 @@
     python -m tools.release publish [--notes-file F]
                                                     create the GitHub release v<VERSION> with both files
     python -m tools.release backup FILE             write the key, unencrypted, to FILE (for safe keeping)
+    python -m tools.release restore FILE            take the key back from a backup, on this PC and account
 
 The key never goes near the project: it's kept in %LOCALAPPDATA%\\Downstream release\\update-signing.key,
 encrypted for this Windows user. Keep a backup somewhere safe (a password manager, a USB stick). Without
@@ -115,6 +116,20 @@ def backup(target: Path) -> None:
     print(f"Wrote the release key to {target}. It isn't encrypted: keep it somewhere only you can reach.")
 
 
+def restore(source: Path) -> None:
+    try:
+        secret = bytes.fromhex(source.read_text(encoding="ascii").strip())
+    except (OSError, ValueError) as e:
+        raise Problem(f"{source} can't be read as a release key ({e}).") from None
+    if len(secret) != 32 or ed25519.public_key(secret) != updates.PUBLIC_KEY:
+        raise Problem(f"{source} isn't the key in downstream/updates.py (PUBLIC_KEY).")
+    if KEY_FILE.exists():
+        raise Problem(f"There's already a release key at {KEY_FILE}.")
+    KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    KEY_FILE.write_text(winapi.protect_secret(secret.hex()), encoding="ascii")
+    print(f"Restored the release key: {KEY_FILE}. Keep {source} somewhere only you can reach.")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m tools.release", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -124,8 +139,9 @@ def main(argv=None) -> int:
     p = sub.add_parser("publish")
     p.add_argument("exe", nargs="?", type=Path, default=DIST / updates.EXE)
     p.add_argument("--notes-file", type=Path)
-    p = sub.add_parser("backup")
-    p.add_argument("file", type=Path)
+    for name in ("backup", "restore"):
+        p = sub.add_parser(name)
+        p.add_argument("file", type=Path)
     args = parser.parse_args(argv)
     try:
         if args.command == "keygen":
@@ -135,7 +151,7 @@ def main(argv=None) -> int:
         elif args.command == "publish":
             publish(args.exe, args.notes_file)
         else:
-            backup(args.file)
+            (backup if args.command == "backup" else restore)(args.file)
     except (Problem, updates.UpdateError) as e:
         print(e, file=sys.stderr)
         return 1

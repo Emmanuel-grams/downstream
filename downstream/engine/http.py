@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import _socket
 import base64
+import calendar
 import email.utils
-import functools
 import http.client
 import http.cookiejar
 import re
@@ -20,11 +20,29 @@ import urllib.request
 from dataclasses import dataclass, field
 
 from ..util import guess_filename
-from . import ftp, socks
+from . import ftp, route
 from .errors import DownloadError, FatalDownloadError, RangeNotSatisfiable
-from .socks import SocksError, SocksProxy
+from .socks import SocksError
 
 RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504, 507, 509, 520, 521, 522, 523, 524}
+
+# The ones a site uses to say "not now": it's busy, or allows fewer downloads or connections at once.
+REFUSING_STATUS = {429, 503, 509}
+
+_RETRYABLE_MESSAGES = {
+    408: "The server gave up waiting (408)",
+    425: "The server isn't ready yet (425)",
+    429: "The site says there were too many requests (429)",
+    503: "The site is busy or limits downloads (503)",
+    504: "The site's server took too long (504)",
+    507: "The site's server is out of space (507)",
+    509: "The site has used up its bandwidth (509)",
+    520: "The site's server isn't answering properly (520)",
+    521: "The site's server is down (521)",
+    522: "The site's server isn't answering (522)",
+    523: "The site's server can't be reached (523)",
+    524: "The site's server took too long (524)",
+}
 
 _FATAL_MESSAGES = {
     400: "Bad request (400)",
@@ -43,6 +61,10 @@ class TransportOptions:
     proxy_mode: str = "system"  # system | none | custom
     proxy: str = ""
     verify_tls: bool = True
+    hide: str = "none"  # what hides this PC's address: none | tor | proxy | vpn (see route.py)
+    adapter: str = ""  # the network connection to use, and no other ("vpn")
+    guard_local: bool = True  # a download from the internet isn't led to a device on this network
+    public_only: bool = False  # ...and this one is known to be from the internet
 
 
 # --------------------------------------------------------------------------- credentials
@@ -150,9 +172,10 @@ class Credentials:
 
 
 class _SafeRedirects(urllib.request.HTTPRedirectHandler):
-    def __init__(self, creds: Credentials | None, referrer: str):
+    def __init__(self, creds: Credentials | None, referrer: str, guard: route.Guard | None = None):
         self.creds = creds
         self.referrer = referrer
+        self.guard = guard
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -162,6 +185,10 @@ class _SafeRedirects(urllib.request.HTTPRedirectHandler):
                 urllib.parse.urlsplit(new.full_url).scheme != "https":
             fp.close()
             raise InsecureRedirect(new.full_url)
+        here, there = (urllib.parse.urlsplit(r.full_url).hostname or "" for r in (req, new))
+        if self.guard is not None and self.guard.on and route.is_local_name(there) and not route.is_local_name(here):
+            fp.close()
+            raise route.LocalAddress(there)
         private = {k.lower() for k in (self.creds.headers if self.creds else {})}
         for name in list(new.headers):
             if name.lower() in private or name.lower() == "referer":
@@ -183,12 +210,71 @@ def tls_context(verify: bool) -> ssl.SSLContext:
     20 ms each time. (A certificate added to Windows while Downstream runs counts from its next start.)"""
     ctx = _TLS.get(verify)
     if ctx is None:
-        ctx = ssl.create_default_context()
+        ctx = _new_tls_context()
         if not verify:
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
         _TLS[verify] = ctx
     return ctx
+
+
+def _new_tls_context() -> ssl.SSLContext:
+    """Python's usual one, except that expired certificates in Windows' stores are left out."""
+    certs = _windows_certificates() if sys.platform == "win32" else []
+    if not certs:
+        return ssl.create_default_context()
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)  # (checks certificates and names)
+    for der in certs:
+        try:
+            ctx.load_verify_locations(cadata=der)
+        except ssl.SSLError:
+            pass  # (one it can't read)
+    ctx.set_default_verify_paths()
+    return ctx
+
+
+def _windows_certificates() -> list[bytes]:
+    """What Windows trusts to vouch for servers, less what has expired. OpenSSL builds a chain with the first
+    certificate that fits, so an old one left in a store fails a site whose own certificates are fine: many
+    people's still hold an ISRG Root X2 that ended in 2025, which many of Let's Encrypt's sites chain to."""
+    now, found = time.time(), {}
+    for store in ("CA", "ROOT"):
+        try:
+            entries = ssl.enum_certificates(store)
+        except OSError:
+            continue
+        for der, kind, trust in entries:
+            if kind == "x509_asn" and (trust is True or ssl.Purpose.SERVER_AUTH.oid in trust):
+                until = valid_until(der)
+                if until is None or until > now:
+                    found[der] = None
+    return list(found)
+
+
+def valid_until(der: bytes) -> float | None:
+    """When a certificate ends (None if that can't be read)."""
+    def part(at: int) -> tuple[int, int, int]:  # what kind it is, where its contents start, and where they end
+        n, start = der[at + 1], at + 2
+        if n & 0x80:
+            start += n & 0x7F
+            n = int.from_bytes(der[at + 2:start], "big")
+        return der[at], start, start + n
+
+    try:
+        at = part(part(0)[1])[1]  # the signed part of it
+        kind, _, end = part(at)
+        if kind == 0xA0:  # its version, which the oldest don't have
+            at = end
+        for _ in range(3):  # its number, how it's signed, and by whom
+            at = part(at)[2]
+        at = part(part(at)[1])[2]  # from when to when: past the first of those
+        kind, start, end = part(at)
+        text = der[start:end].decode("ascii")
+        if kind == 0x17:  # two digits for the year
+            text = ("19" if text >= "50" else "20") + text
+        return float(calendar.timegm(time.strptime(text, "%Y%m%d%H%M%SZ")))
+    except (IndexError, ValueError):
+        return None
 
 
 # --------------------------------------------------------------------------- keep-alive
@@ -267,9 +353,24 @@ class _PooledResponse(http.client.HTTPResponse):
             conn.close()
 
 
-def _open_pooled(conn_class, req, place: tuple, socks_proxy: SocksProxy | None = None, **conn_args):
-    """urllib's do_open, with keep-alive: a kept connection to the same place is used when there is one.
-    With a SOCKS proxy, each new connection is made through it."""
+def _connector(conn, link: route.Link, direct: bool):
+    """How this connection connects: the way the link says, and (straight to a site) only where it may go."""
+    def connect(address, timeout=None, source_address=None):
+        sock = link.connect(address, timeout, source_address)
+        if direct:
+            try:
+                conn._ds_local = route.is_local_ip(sock.getpeername()[0])
+                link.guard.check(conn._ds_local, address[0])
+            except BaseException:
+                sock.close()
+                raise
+        return sock
+
+    return connect
+
+
+def _open_pooled(conn_class, req, place: tuple, link: route.Link, **conn_args):
+    """urllib's do_open, with keep-alive: a kept connection to the same place is used when there is one."""
     host = req.host
     if not host:
         raise urllib.error.URLError("no host given")
@@ -280,10 +381,14 @@ def _open_pooled(conn_class, req, place: tuple, socks_proxy: SocksProxy | None =
     tunnel_headers = {}
     if req._tunnel_host and "Proxy-Authorization" in headers:
         tunnel_headers["Proxy-Authorization"] = headers.pop("Proxy-Authorization")  # for the proxy only
-    key = (place, host, req._tunnel_host, tuple(sorted(tunnel_headers.items())), req.timeout, socks_proxy)
+    key = (place, host, req._tunnel_host, tuple(sorted(tunnel_headers.items())), req.timeout, link.key)
+    # (through a proxy, what's connected to is the proxy: where it goes from there can't be seen)
+    direct = link.guard is not None and link.socks_proxy is None and not (req._tunnel_host or req.has_proxy())
     conn = POOL.take(key)
     while True:
         reused = conn is not None
+        if reused and direct:
+            link.guard.check(getattr(conn, "_ds_local", False), host)
         if reused and conn.sock is not None:
             # A kept connection a router has quietly dropped would swallow the request: give it a short time to
             # answer, then try afresh, rather than wait out the whole timeout.
@@ -291,8 +396,7 @@ def _open_pooled(conn_class, req, place: tuple, socks_proxy: SocksProxy | None =
         if conn is None:
             conn = conn_class(host, timeout=req.timeout, **conn_args)
             conn.response_class = _PooledResponse
-            if socks_proxy is not None:
-                conn._create_connection = functools.partial(socks.connect, socks_proxy)
+            conn._create_connection = _connector(conn, link, direct)
             if req._tunnel_host:
                 conn.set_tunnel(req._tunnel_host, headers=tunnel_headers)
         try:
@@ -321,46 +425,36 @@ def _open_pooled(conn_class, req, place: tuple, socks_proxy: SocksProxy | None =
 
 
 class _KeepAliveHTTP(urllib.request.HTTPHandler):
-    def __init__(self, socks_proxy: SocksProxy | None = None):
+    def __init__(self, link: route.Link):
         super().__init__()
-        self._ds_socks = socks_proxy
+        self._ds_link = link
 
     def http_open(self, req):
-        return _open_pooled(http.client.HTTPConnection, req, ("http",), self._ds_socks)
+        return _open_pooled(http.client.HTTPConnection, req, ("http",), self._ds_link)
 
 
 class _KeepAliveHTTPS(urllib.request.HTTPSHandler):
-    def __init__(self, context: ssl.SSLContext, socks_proxy: SocksProxy | None = None):
+    def __init__(self, context: ssl.SSLContext, link: route.Link):
         super().__init__(context=context)
         self._ds_context = context
-        self._ds_socks = socks_proxy
+        self._ds_link = link
 
     def https_open(self, req):
-        return _open_pooled(http.client.HTTPSConnection, req, ("https", id(self._ds_context)), self._ds_socks,
+        return _open_pooled(http.client.HTTPSConnection, req, ("https", id(self._ds_context)), self._ds_link,
                             context=self._ds_context)
 
 
 def _build_opener(opts: TransportOptions, creds: Credentials | None = None,
-                  referrer: str = "") -> urllib.request.OpenerDirector:
-    handlers: list = [_SafeRedirects(creds, referrer)]
+                  referrer: str = "") -> tuple[urllib.request.OpenerDirector, route.Link]:
+    link, proxies = route.way_out(opts)
+    handlers: list = [_SafeRedirects(creds, referrer, link.guard)]
     if creds is not None and creds.jar is not None:
         handlers.append(urllib.request.HTTPCookieProcessor(creds.jar))
-    socks_proxy = None
-    if opts.proxy_mode == "none":
-        handlers.append(urllib.request.ProxyHandler({}))
-    elif opts.proxy_mode == "custom" and opts.proxy.strip():
-        proxy = opts.proxy.strip()
-        socks_proxy = SocksProxy.parse(proxy)
-        if socks_proxy is not None:
-            handlers.append(urllib.request.ProxyHandler({}))  # the connections themselves go through it
-        else:
-            if "://" not in proxy:
-                proxy = "http://" + proxy
-            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    # "system": urllib's default ProxyHandler reads environment variables and Windows Internet Settings.
-    handlers.append(_KeepAliveHTTP(socks_proxy))
-    handlers.append(_KeepAliveHTTPS(tls_context(opts.verify_tls), socks_proxy))
-    return urllib.request.build_opener(*handlers)
+    if proxies is not None:
+        handlers.append(proxies)  # (without one, urllib's own reads the environment and Windows' Internet Settings)
+    handlers.append(_KeepAliveHTTP(link))
+    handlers.append(_KeepAliveHTTPS(tls_context(opts.verify_tls), link))
+    return urllib.request.build_opener(*handlers), link
 
 
 def parse_retry_after(value: str | None) -> float | None:
@@ -378,28 +472,27 @@ def parse_retry_after(value: str | None) -> float | None:
 
 def describe_network_error(err: BaseException) -> DownloadError:
     reason = getattr(err, "reason", err)
+    if isinstance(reason, route.RouteError):
+        return DownloadError(str(reason), problem="route")
     if isinstance(reason, SocksError):
         return (FatalDownloadError if reason.fatal else DownloadError)(str(reason))
     if isinstance(reason, ssl.SSLCertVerificationError):
-        return FatalDownloadError(
-            f"TLS certificate check failed ({reason.verify_message}). "
-            "If you trust this server, turn off certificate checks in Settings > Connection "
-            "(they turn back on the next time Downstream starts)."
-        )
+        return FatalDownloadError(f"The site's certificate isn't valid ({reason.verify_message})",
+                                  problem="certificate")
     if isinstance(reason, socket.gaierror):
-        return DownloadError("Could not resolve the server name (check your connection)")
+        return DownloadError("Could not resolve the server name (check your connection)", problem="network")
     if isinstance(reason, (TimeoutError, socket.timeout)):
-        return DownloadError("Connection timed out")
+        return DownloadError("Connection timed out", problem="network")
     if isinstance(reason, ConnectionRefusedError):
-        return DownloadError("Connection refused by the server")
-    if isinstance(reason, ConnectionResetError):
-        return DownloadError("Connection reset by the server")
+        return DownloadError("Connection refused by the server", problem="reset")
+    if isinstance(reason, (ConnectionResetError, ConnectionAbortedError)):  # (hanging up without an answer included)
+        return DownloadError("Connection reset by the server", problem="reset")
     if isinstance(reason, http.client.IncompleteRead):
-        return DownloadError("Connection closed before the data was complete")
+        return DownloadError("Connection closed before the data was complete", problem="network")
     if isinstance(reason, ssl.SSLError):
-        return DownloadError(f"TLS error: {reason.reason or reason}")
+        return DownloadError(f"TLS error: {reason.reason or reason}", problem="network")
     text = str(reason) or reason.__class__.__name__
-    return DownloadError(f"Network error: {text}")
+    return DownloadError(f"Network error: {text}", problem="network")
 
 
 def _http_error(e: urllib.error.HTTPError) -> DownloadError:
@@ -408,8 +501,11 @@ def _http_error(e: urllib.error.HTTPError) -> DownloadError:
     if code == 416:
         return RangeNotSatisfiable("Requested range not satisfiable (416)", status=code)
     if code in RETRYABLE_STATUS:
-        return DownloadError(f"Server busy or failing ({code} {e.reason})", retry_after=retry_after, status=code)
-    return FatalDownloadError(_FATAL_MESSAGES.get(code, f"HTTP error {code} {e.reason}"), status=code)
+        return DownloadError(_RETRYABLE_MESSAGES.get(code, f"The site's server has a problem ({code})"),
+                             retry_after=retry_after, status=code,
+                             problem="busy" if code in REFUSING_STATUS else "server")
+    return FatalDownloadError(_FATAL_MESSAGES.get(code, f"HTTP error {code} {e.reason}"), status=code,
+                              problem="denied" if code in (401, 403) else "")
 
 
 class Stream:
@@ -420,6 +516,13 @@ class Stream:
         self.status: int = resp.status
         self.headers = resp.headers
         self.url: str = resp.geturl()
+        self.public = False  # it came straight from a server on the internet
+
+    def set_timeout(self, seconds: float) -> None:
+        try:
+            self._resp.fp.raw._sock.settimeout(seconds)
+        except (AttributeError, OSError):
+            pass
 
     def read(self, n: int) -> bytes:
         """Up to n bytes, returning as soon as any arrive (one recv), so slow links still show progress."""
@@ -449,6 +552,13 @@ class Stream:
                 _socket.socket.close(sock)
             except OSError:
                 pass
+
+    def peek(self, n: int) -> bytes:
+        """The next bytes, without taking them (none if this kind of stream can't say)."""
+        try:
+            return self._resp.peek(n)[:n]
+        except (OSError, http.client.HTTPException, ValueError, AttributeError):
+            return b""
 
     def close(self) -> None:
         try:
@@ -499,7 +609,8 @@ def open_stream(
     except ValueError as e:
         raise FatalDownloadError(f"Invalid address: {e}") from e
     try:
-        resp = _build_opener(opts, creds, referrer).open(req, timeout=opts.timeout)
+        opener, link = _build_opener(opts, creds, referrer)
+        resp = opener.open(req, timeout=opts.timeout)
     except urllib.error.HTTPError as e:
         err = _http_error(e)
         e.close()
@@ -508,7 +619,9 @@ def open_stream(
         raise FatalDownloadError(f"Invalid address: {e}") from e
     except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
         raise describe_network_error(e) from e
-    return Stream(resp)
+    stream = Stream(resp)
+    stream.public = link.guard is not None and link.guard.public
+    return stream
 
 
 @dataclass
@@ -530,13 +643,13 @@ class ProbeResult:
 
 
 def probe(url: str, headers: dict[str, str], opts: TransportOptions, keep_stream: bool = False,
-          creds: Credentials | None = None) -> ProbeResult:
+          creds: Credentials | None = None, plain: bool = False) -> ProbeResult:
     """GET with 'Range: bytes=0-' tells us size and range support in one round trip.
 
-    Many servers mishandle HEAD, so we never use it.
+    Many servers mishandle HEAD, so we never use it. plain: without the range, which a few mishandle too.
     """
     try:
-        stream = open_stream(url, headers, opts, start=0, creds=creds)
+        stream = open_stream(url, headers, opts, start=None if plain else 0, creds=creds)
     except RangeNotSatisfiable:
         stream = open_stream(url, headers, opts, creds=creds)  # empty files answer 416 to any range
     size: int | None = None

@@ -3,10 +3,17 @@ class DownloadError(Exception):
 
     retryable = True
 
-    def __init__(self, message: str, *, retry_after: float | None = None, status: int | None = None):
+    def __init__(self, message: str, *, retry_after: float | None = None, status: int | None = None,
+                 problem: str = ""):
         super().__init__(message)
         self.retry_after = retry_after
         self.status = status
+        # What kind of problem it is, where there's advice to give about it (see App.advice): "busy" (the site
+        # turns downloads away for now), "reset" (it refused or dropped the connection), "cut" (it hung up
+        # midway, and can't resume), "server" (it's failing), "network", "page" (it sent a web page instead of
+        # the file), "certificate" (it's not valid), "route" (what hides this PC's address isn't there: it waits)
+        # or "denied".
+        self.problem = problem
 
 
 class FatalDownloadError(DownloadError):
