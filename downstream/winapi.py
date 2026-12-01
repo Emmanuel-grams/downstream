@@ -456,6 +456,82 @@ def message_beep() -> None:
             pass
 
 
+def play_sound(choice: str) -> None:
+    """"" for Windows' own sound, "none" for none, or a .wav file (Windows' own if that isn't there any more)."""
+    if choice == "none":
+        return
+    if IS_WINDOWS and choice and os.path.isfile(choice):
+        try:
+            import winsound
+
+            winsound.PlaySound(choice, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+            return
+        except Exception:
+            pass
+    message_beep()
+
+
+def busy_screen() -> bool:
+    """A full-screen program, a game or a presentation is in front."""
+    if not IS_WINDOWS:
+        return False
+    state = ctypes.c_int()
+    try:
+        ok = ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) == 0
+    except (AttributeError, OSError):
+        return False
+    return ok and state.value in (2, 3, 4)  # QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE
+
+
+def icons_changed() -> None:
+    """Explorer looks at icons again."""
+    if IS_WINDOWS:
+        ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)  # SHCNE_ASSOCCHANGED
+
+
+def top_window(hwnd: int) -> int:
+    """The window (with its frame) a widget's is in."""
+    user = ctypes.windll.user32
+    user.GetAncestor.argtypes, user.GetAncestor.restype = [wintypes.HWND, wintypes.UINT], wintypes.HWND
+    return user.GetAncestor(hwnd, 2) or hwnd
+
+
+def accent_colour() -> str:
+    """Windows' accent colour, as #rrggbb ("" if it can't be told)."""
+    if not IS_WINDOWS:
+        return ""
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM") as key:
+            value = int(winreg.QueryValueEx(key, "AccentColor")[0])
+    except (OSError, ValueError, TypeError):
+        return ""
+    return f"#{value & 255:02x}{value >> 8 & 255:02x}{value >> 16 & 255:02x}"  # (it's kept as 0xAABBGGRR)
+
+
+def delete_file(path: str, to_bin: bool = True) -> bool:
+    """Delete a file: to the Recycle Bin, where its drive has one."""
+    if not os.path.isfile(path):
+        return False
+    if IS_WINDOWS and to_bin:
+        class FileOp(ctypes.Structure):
+            _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", ctypes.c_void_p), ("pTo", ctypes.c_void_p),
+                        ("fFlags", ctypes.c_ushort), ("aborted", wintypes.BOOL), ("mappings", ctypes.c_void_p),
+                        ("title", wintypes.LPCWSTR)]
+
+        names = ctypes.create_unicode_buffer(os.path.abspath(path) + "\0")  # (a list: ended by two zeros)
+        # FO_DELETE; FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
+        op = FileOp(None, 3, ctypes.cast(names, ctypes.c_void_p), None, 0x40 | 0x10 | 0x4 | 0x400, False, None, None)
+        if ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) == 0 and not op.aborted and not os.path.exists(path):
+            return True
+    try:
+        os.remove(path)
+        return True
+    except OSError:
+        return False
+
+
 def downloads_folder() -> Path:
     if IS_WINDOWS:
         try:

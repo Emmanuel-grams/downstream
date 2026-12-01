@@ -79,7 +79,7 @@ class InTheWindowTests(_WindowTests):
                                    ("shut down", "When everything is done", "scheduler"), ("tls", None, "advanced"),
                                    ("log", "Log file", "about"), ("quota", "Stop downloading after", "limits"),
                                    ("overwrite", "If the file exists", "downloads"), ("sign in", None, "general"),
-                                   ("password", None, "logins"), ("saved login", "Logins", "logins"),
+                                   ("password", None, "logins"), ("saved login", "Sites and logins", "logins"),
                                    ("appearance", "Appearance", "appearance"),
                                    ("monday", None, None), ("mon", None, "scheduler")):
             with self.subTest(query):

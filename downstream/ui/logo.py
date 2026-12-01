@@ -11,6 +11,8 @@ in behind the planes. The shadows are part of whichever layer they fall on, so t
 from __future__ import annotations
 
 import math
+import struct
+import zlib
 
 GRID = 48
 SMALL = 22  # up to this many pixels: thicker shapes and no shadows
@@ -19,6 +21,7 @@ V1, V2, V3 = (0x9B, 0x78, 0xFF), (0x7C, 0x4D, 0xFF), (0x65, 0x39, 0xEA)  # viole
 B1, B2, B3 = (0x4D, 0x8A, 0xFF), (0x3B, 0x6F, 0xF5), (0x30, 0x59, 0xDE)  # blue
 C1, C2, C3 = (0x38, 0xD0, 0xF4), (0x0A, 0x94, 0xDA), (0x0B, 0x7C, 0xC6)  # cyan
 SHADE = (0x0B, 0x12, 0x40)
+USUAL = ((V1, V2, V3), (B1, B2, B3), (C1, C2, C3))
 
 _R2 = math.sqrt(0.5)
 
@@ -61,9 +64,26 @@ class _Bar:
         return math.sqrt(p * p + q * q) - self.radius
 
 
-def _shapes(size: int):
+def _blend(a, b, t):
+    return tuple(p + (q - p) * t for p, q in zip(a, b))
+
+
+def inks(stops):
+    """The logo's colours: its own, or for a set of three (#rrggbb, as the modern look's gradient runs) the left plane in
+    the first, the shaft in the second and the right plane in the third, each shaded as its own are."""
+    if not stops:
+        return USUAL
+    white, black = (255, 255, 255), (0, 0, 0)
+    a, b, c = (tuple(int(s[i:i + 2], 16) for i in (1, 3, 5)) for s in stops)
+    deep = _blend(c, b, 0.35)
+    return ((_blend(a, white, 0.22), a, _blend(a, black, 0.16)), (_blend(b, white, 0.14), b, _blend(b, black, 0.18)),
+            (_blend(c, white, 0.12), _blend(deep, black, 0.08), _blend(deep, black, 0.22)))
+
+
+def _shapes(size: int, colours=USUAL):
     """The shaft, the left and the right plane for this size: [(bar, paint), ...]. The shaft's sides and top are
     put on whole pixels, so it stays crisp."""
+    (V1, V2, V3), (B1, B2, B3), (C1, C2, C3) = colours
     small = size <= SMALL
     unit = size / GRID
 
@@ -97,10 +117,11 @@ def _darken(color, a):
     return tuple(p + (q - p) * a for p, q in zip(color, SHADE))
 
 
-def rgba_rows(size: int, part: str = "all", samples: int = 1, alpha: float = 1.0) -> list[bytearray]:
+def rgba_rows(size: int, part: str = "all", samples: int = 1, alpha: float = 1.0, stops=None, pause=None) -> list[bytearray]:
     """The logo as rows of RGBA bytes. part: "shaft", "planes" or "all". samples: n x n points a pixel (1 is
-    already smooth, as every edge is measured; more is for the icon files). alpha fades the whole of it."""
-    shaft, left, right = _shapes(size)
+    already smooth, as every edge is measured; more is for the icon files). alpha fades the whole of it. stops: its colours
+    (see inks). pause is called after each row."""
+    shaft, left, right = _shapes(size, inks(stops))
     scale = size / GRID
     sharp = scale * samples
     shadows = size > SMALL
@@ -151,4 +172,28 @@ def rgba_rows(size: int, part: str = "all", samples: int = 1, alpha: float = 1.0
                               min(255, int(b / total + 0.5)),
                               min(255, int(255 * alpha * total / (samples * samples) + 0.5))))
         rows.append(row)
+        if pause is not None:
+            pause()
     return rows
+
+
+def png(size: int, samples: int = 1, stops=None, pause=None) -> bytes:
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    rows = b"".join(b"\0" + bytes(row) for row in rgba_rows(size, samples=samples, stops=stops, pause=pause))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+
+
+def ico(sizes: list[int], stops=None, samples=lambda size: 1, pause=None) -> bytes:
+    """An .ico holding one PNG per size (supported by Windows Vista and later)."""
+    images = [png(s, samples(s), stops, pause) for s in sizes]
+    header = struct.pack("<HHH", 0, 1, len(images))
+    offset = len(header) + 16 * len(images)
+    entries = b""
+    for size, data in zip(sizes, images):
+        dim = 0 if size >= 256 else size  # 0 means 256
+        entries += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(data), offset)
+        offset += len(data)
+    return header + entries + b"".join(images)

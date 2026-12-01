@@ -18,7 +18,8 @@ from tkinter import filedialog, ttk
 from typing import TYPE_CHECKING
 
 from .. import APP_NAME, VERSION, browsers, clock, grabber, i18n, install, privacy, shortcuts, updates, winapi
-from ..categories import CATEGORY_NAMES, category_for
+from .. import categories
+from ..categories import category_for
 from ..config import PRIVATE_USER_AGENT, Settings, data_dir, is_encrypted, site_of
 from ..engine import hls, http, route, sftp, streams
 from ..engine.errors import DownloadError
@@ -42,7 +43,7 @@ from ..util import (
     sanitize_filename,
 )
 from ..winapi import protect_secret, unprotect_secret
-from . import access, fx
+from . import access, customize, fx
 from .settings_search import SettingsSearch
 from .widgets import Dialog, SideNav, ask_yes_no, make_button, make_notebook, order_buttons, show_message
 
@@ -57,7 +58,7 @@ _CHECKSUM_LENGTHS = {"md5": 32, "sha1": 40, "sha256": 64, "sha512": 128}
 
 
 def speed_label(bps: int) -> str:
-    return "Unlimited" if not bps else human_speed(bps)
+    return "Unlimited" if not bps else f"{human_size(bps, step=1024)}/s"  # (as it's typed)
 
 
 def parse_speed(text: str) -> int:
@@ -203,6 +204,10 @@ class _QueueChoice:
     def value(self) -> str:
         return next((qid for qid, name in self.queues if name == self.var.get()), "")
 
+    def choose(self, qid: str) -> None:
+        if qid in dict(self.queues):
+            self.var.set(dict(self.queues)[qid])
+
 
 class _WhenDoneRow:
     """What a download does once it's finished, and the folder or program that needs: for the Add download
@@ -308,6 +313,9 @@ class AddDialog(Dialog):
         self._probe_id = 0
         self._probe_after = None
         self._probe_size: int | None = None
+        self._rule: dict | None = None  # the rule for its site that's filled in, and what it gave each box
+        self._rule_gave: dict[str, str] = {}
+        self._folder_ruled = False
         self._results: queue.Queue = queue.Queue()
 
         b = self.body
@@ -342,7 +350,7 @@ class AddDialog(Dialog):
         opts = ttk.Frame(b)
         opts.grid(row=7, column=1, columnspan=2, sticky="we", pady=px(4))
         ttk.Label(b, text="Category").grid(row=7, column=0, sticky="w", padx=(0, px(12)))
-        cat = ttk.Combobox(opts, textvariable=self.cat_var, values=CATEGORY_NAMES, state="readonly", width=13)
+        cat = ttk.Combobox(opts, textvariable=self.cat_var, values=categories.names(), state="readonly", width=13)
         cat.pack(side="left")
         cat.bind("<<ComboboxSelected>>", self._category_chosen)
         ttk.Label(opts, text="Connections").pack(side="left", padx=(px(18), px(8)))
@@ -411,6 +419,7 @@ class AddDialog(Dialog):
         buttons = ttk.Frame(b)
         buttons.grid(row=11, column=0, columnspan=3, sticky="e", pady=(px(18), 0))
         make_button(buttons, text="Cancel", command=self.cancel).pack(side="left")
+        make_button(buttons, text="Later…", command=self._later).pack(side="left", padx=(px(8), 0))
         make_button(buttons, text="Add to queue", command=lambda: self._submit("queue")).pack(side="left", padx=(px(8), 0))
         self.start_button = make_button(buttons, text="Download now", style="Accent.TButton",
                                        command=lambda: self._submit("now"))
@@ -457,13 +466,14 @@ class AddDialog(Dialog):
     def _category_chosen(self, _e=None):
         self._cat_touched = True
         if not self._folder_touched:
-            self._set_quiet(self.folder_var, self.app.manager.default_folder(self.cat_var.get()))
+            self._folder_ruled = False
+            self._set_quiet(self.folder_var, self.app.manager.default_folder(self.cat_var.get(), self.url_var.get()))
 
     def _sync_category(self):
         if not self._cat_touched:
             self._set_quiet(self.cat_var, category_for(self.name_var.get()))
-        if not self._folder_touched:
-            self._set_quiet(self.folder_var, self.app.manager.default_folder(self.cat_var.get()))
+        if not self._folder_touched and not self._folder_ruled:
+            self._set_quiet(self.folder_var, self.app.manager.default_folder(self.cat_var.get(), self.url_var.get()))
 
     def _paste(self):
         text = self.app.read_clipboard()
@@ -508,6 +518,35 @@ class AddDialog(Dialog):
         self.login_note.configure(text=f"Your saved login for {site}" if site else
                                   f"Your saved login for {kept_back['site']} isn't sent unencrypted" if kept_back else "")
 
+    def _apply_rule(self, url: str):
+        """Fill in what the rule for its site says, unless that's been changed by hand (and take it out again for another)."""
+        settings = self.app.manager.settings
+        rule = settings.rule_for(url)
+        if rule == self._rule:
+            return
+        before, self._rule = self._rule, rule
+        usual_conn = connections_label(settings.connections)
+        for var, usual, value in (
+                (self.conn_var, usual_conn, connections_label(max(0, rule["connections"])) if rule and rule["connections"] else usual_conn),
+                (self.limit_var, "Unlimited", speed_label(rule["limit"]) if rule else "Unlimited")):
+            was = self._rule_gave.get(str(var), usual)
+            if var.get() == was:
+                var.set(value)
+                self._rule_gave[str(var)] = value
+        if rule and rule["folder"] and not self._folder_touched and not self._cat_touched:
+            self._set_quiet(self.folder_var, os.path.expandvars(rule["folder"]))
+            self._folder_ruled = True
+        elif before and self._folder_ruled:
+            self._folder_ruled = False
+            self._sync_category()
+        if rule and rule["queue"]:
+            self.queue_choice.choose(rule["queue"])
+
+    def _later(self):
+        when = customize.StartAtDialog(self.app, master=self).show()
+        if when:
+            self._submit("later", when)
+
     def _toggle_adv(self):
         self._adv_shown = not self._adv_shown
         if self._adv_shown:
@@ -544,6 +583,7 @@ class AddDialog(Dialog):
             self._info("Enter a link that starts with http://, https:// or ftp://", "warning", "warning")
             return
         self._apply_saved_login(url)
+        self._apply_rule(url)
         if not self._name_touched:  # a name from the link now; the server may suggest a better one
             self._set_quiet(self.name_var, guess_filename(url))
             self._sync_category()
@@ -660,7 +700,7 @@ class AddDialog(Dialog):
 
     # ---------------------------------------------------------------- submit
 
-    def _submit(self, mode: str):
+    def _submit(self, mode: str, start_at: float = 0.0):
         url = self.url_var.get().strip()
         if not downloadable(url):
             show_message(self, self.theme, "Check the address", "Enter a link that starts with http://, https:// or ftp://.",
@@ -691,7 +731,7 @@ class AddDialog(Dialog):
             yes="Add again",
         ):
             return
-        explicit_folder = self._folder_touched or self._cat_touched
+        explicit_folder = self._folder_touched or self._cat_touched or self._folder_ruled
         task = manager.create_task(
             url,
             filename=self.name_var.get().strip() or None,
@@ -712,6 +752,7 @@ class AddDialog(Dialog):
             queue=self.queue_choice.value(),
             sequential=self.sequential_var.get(),
             quality=self._quality(),
+            rules=False,
         )
         if not explicit_folder and os.path.normcase(task.folder) != os.path.normcase(folder):
             task.folder = folder
@@ -723,7 +764,9 @@ class AddDialog(Dialog):
         if self.remember_var.get() and self.user_var.get().strip():
             manager.settings.remember_login(url, self.user_var.get().strip(), self.pass_var.get())
             self.app._save_settings()
-        manager.add(task, mode)
+        manager.add(task, "queue" if mode == "later" else mode)
+        if start_at:
+            manager.start_later([task], start_at)
         self.app.after_add(task, mode)
         self.destroy()
 
@@ -855,6 +898,9 @@ class BatchDialog(Dialog):
             name = item.get("filename") or None
             category = category_for(name or guess_filename(url))
             folder = os.path.join(base, category) if self.sort_var.get() else base
+            if os.path.normcase(base) == os.path.normcase(manager.settings.download_dir) and                     self.sort_var.get() == manager.settings.category_subfolders:  # (as the settings have it: rules included)
+                rule = manager.settings.rule_for(url)
+                folder = os.path.expandvars(rule["folder"]) if rule and rule["folder"] else manager.default_folder(category, url)
             task = manager.create_task(url, filename=name, folder=folder, referer=item.get("referer") or referer,
                                        cookies=item.get("cookies", ""), browser_cookies=item.get("cookie_list"),
                                        connections=conns, queue=self.queue_choice.value())
@@ -1154,7 +1200,7 @@ HIDE_NOTES = {
 }
 
 # The icons of the Settings pages.
-PAGE_GLYPHS = {"general": "settings", "downloads": "download", "appearance": "paint", "accessibility": "person",
+PAGE_GLYPHS = {"general": "settings", "downloads": "download", "appearance": "paint", "window": "window", "accessibility": "person",
                "connection": "globe",
                "limits": "speed", "privacy": "shield", "logins": "lock", "browser": "link", "scheduler": "calendar", "advanced": "apps",
                "updates": "refresh", "about": "info"}
@@ -1176,10 +1222,14 @@ class SettingsDialog(Dialog):
             self.v[name] = v
             return v
 
+        self.own: dict[str, tuple] = {}  # the choices on customize.py's pages: name -> (variable, its values' labels)
+        self.own_keys, self.own_categories = dict(s.keys), [dict(c) for c in s.categories]
+        self.notify = {"toast_corner": tk.StringVar(value=s.toast_corner), "quiet_fullscreen": tk.BooleanVar(value=s.quiet_fullscreen),
+                       "sound_done": tk.StringVar(value=s.sound_done), "sound_failed": tk.StringVar(value=s.sound_failed)}
         tabs = {}
         pages = [("general", "General"), ("downloads", "Downloads"), ("appearance", "Appearance"),
-                 ("accessibility", "Accessibility"), ("connection", "Connection"), ("limits", "Limits"),
-                 ("privacy", "Privacy"), ("logins", "Logins"), ("browser", "Browser"), ("scheduler", "Scheduler"), ("advanced", "Advanced"),
+                 ("window", "Window"), ("accessibility", "Accessibility"), ("connection", "Connection"), ("limits", "Limits"),
+                 ("privacy", "Privacy"), ("logins", "Sites and logins"), ("browser", "Browser"), ("scheduler", "Scheduler"), ("advanced", "Advanced"),
                  ("updates", "Updates"), ("about", "About")]
         nb = self.notebook = self._shell(pages)
         for key, label in pages:
@@ -1189,6 +1239,7 @@ class SettingsDialog(Dialog):
             tabs[key] = frame
 
         self._fill_pages(tabs, var)
+        customize.fill_window(self, tabs["window"], var)
         self._fill_accessibility(tabs["accessibility"], var)
         self._fill_privacy(tabs["privacy"], var)
 
@@ -1204,6 +1255,7 @@ class SettingsDialog(Dialog):
         self.rules_list = ttk.Treeview(lm, columns=("days", "hours", "limit"), show="headings",
                                        height=4,
                                        selectmode="browse")
+        self.rules_list.configure(height=3)
         for col, title, width in (("days", "Days", 140), ("hours", "Hours", 160), ("limit", "Speed", 100)):
             self.rules_list.heading(col, text=title, anchor="w")
             self.rules_list.column(col, width=px(width))
@@ -1219,7 +1271,7 @@ class SettingsDialog(Dialog):
         cap = ttk.Frame(lm)
         cap.grid(row=5, column=0, columnspan=2, sticky="w", pady=(px(6), 0))
         ttk.Checkbutton(cap, text="Stop downloading after", variable=var("cap_enabled")).pack(side="left")
-        self.cap_var = tk.StringVar(value=human_size(s.cap_bytes))
+        self.cap_var = tk.StringVar(value=human_size(s.cap_bytes, step=1024))
         ttk.Entry(cap, textvariable=self.cap_var, width=10).pack(side="left", padx=(px(8), px(8)))
         self.cap_period_var = tk.StringVar(value=CAP_PERIODS[s.cap_period])
         ttk.Combobox(cap, textvariable=self.cap_period_var, values=list(CAP_PERIODS.values()), state="readonly",
@@ -1230,18 +1282,48 @@ class SettingsDialog(Dialog):
                   text=so_far + "Once the cap is reached, the queue waits for the next day or month; a download you "
                        "resume yourself still goes. Count it the way your provider does: this counts only what "
                        "Downstream downloads.").grid(row=6, column=0, columnspan=2, sticky="w", pady=(px(6), 0))
+        ttk.Separator(lm).grid(row=7, column=0, columnspan=2, sticky="we", pady=px(12))
+        ttk.Label(lm, text="Wait meanwhile", style="Bold.TLabel").grid(row=8, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(lm, text="While the internet connection is metered", variable=var("pause_metered")).grid(
+            row=9, column=0, columnspan=2, sticky="w", pady=(px(4), 0))
+        low = ttk.Frame(lm)
+        low.grid(row=10, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(low, text="On battery, once it's down to", variable=var("pause_battery")).pack(side="left")
+        ttk.Spinbox(low, from_=5, to=95, increment=5, textvariable=var("battery_level"), width=5).pack(side="left", padx=px(8))
+        ttk.Label(low, text="percent").pack(side="left")
 
         # ---- Logins
         lg = tabs["logins"]
         lg.columnconfigure(0, weight=1)
+        lg.columnconfigure(1, weight=0)
+        ttk.Label(lg, text="Rules", style="Bold.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Label(lg, justify="left", style="Small.TLabel", wraplength=px(500),
+                  text="A site's own folder, number of connections, speed limit, or how many of its downloads run at the same "
+                       "time.").grid(row=1, column=0, columnspan=2, sticky="w", pady=(px(2), px(6)))
+        self._site_rules = [dict(x) for x in s.site_rules]
+        self.sites_list = ttk.Treeview(lg, columns=("site", "what"), show="headings", height=3, selectmode="browse")
+        for col, title, width in (("site", "Site", 150), ("what", "What's different", 250)):
+            self.sites_list.heading(col, text=title, anchor="w")
+            self.sites_list.column(col, width=px(width))
+        self.sites_list.grid(row=2, column=0, sticky="nsew")
+        self.sites_list.bind("<Double-1>", lambda e: self._edit_site_rule())
+        self._sites_note = self._empty_note(self.sites_list, "No rules for sites yet.")
+        side = ttk.Frame(lg)
+        side.grid(row=2, column=1, sticky="n", padx=(px(10), 0))
+        for text, run in (("Add…", self._add_site_rule), ("Edit…", self._edit_site_rule), ("Remove", self._remove_site_rule)):
+            make_button(side, text=text, command=run).pack(fill="x", pady=(0, px(6)))
+        self._fill_site_rules()
+        ttk.Label(lg, text="Saved logins", style="Bold.TLabel").grid(row=3, column=0, columnspan=2, sticky="w", pady=(px(10), 0))
+        lg = ttk.Frame(lg)
+        lg.grid(row=4, column=0, columnspan=2, sticky="nsew")
+        lg.columnconfigure(0, weight=1)
         lg.rowconfigure(1, weight=1)
         ttk.Label(lg, justify="left", style="Small.TLabel", wraplength=px(500),
-                  text="A saved login is used for downloads from its site and the site's subdomains, unless the "
-                       "download has its own. Save one here, or tick “Remember this login” when adding a download. "
-                       "Logins are encrypted for your Windows account, and only sent encrypted unless you allow more.").grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, px(10)))
+                  text="Used for downloads from its site and the site's subdomains, unless the download has its own. "
+                       "Encrypted for your Windows account, and only sent encrypted unless you allow more.").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(px(2), px(6)))
         self._logins = [dict(e) for e in s.site_logins]
-        self.logins_list = ttk.Treeview(lg, columns=("site", "user"), show="headings", height=7, selectmode="browse")
+        self.logins_list = ttk.Treeview(lg, columns=("site", "user"), show="headings", height=3, selectmode="browse")
         self.logins_list.heading("site", text="Site", anchor="w")
         self.logins_list.heading("user", text="Username", anchor="w")
         self.logins_list.column("site", width=px(230))
@@ -1374,7 +1456,7 @@ class SettingsDialog(Dialog):
             from .modern import ModernSidebar
 
             nav = ModernSidebar(left, theme, fx.clock_for(self), [("", items)], choose, width=px(200), reveal=self.reveal)
-            size = (570, 472)
+            size = (570, 486)
         else:
             nav = SideNav(left, theme, items, choose, width=px(176))
             tk.Frame(self.body, bg=c["border"], width=1).grid(row=0, column=0, sticky="nse")
@@ -1472,6 +1554,9 @@ class SettingsDialog(Dialog):
                             ("sound", "Play a sound with them")):
             self._check(g, r, label, var(name))
             r += 1
+        make_button(g, text="Where, and which sounds…", style="Link.TButton",
+                    command=lambda: customize.NotificationsDialog(self, self.theme, self.notify).show()).grid(
+            row=r - 1, column=1, columnspan=2, sticky="e")
         r = self._group(g, r, "Ask me first")
         for name, label in (("confirm_exit", "Before quitting while downloads are running"),
                             ("confirm_delete", "Before removing downloads")):
@@ -1493,10 +1578,15 @@ class SettingsDialog(Dialog):
         self.exists_var = tk.StringVar(value="Rename the new file" if s.on_exists == "rename" else "Overwrite it")
         ttk.Combobox(d, textvariable=self.exists_var, values=["Rename the new file", "Overwrite it"],
                      state="readonly", width=22).grid(row=r + 1, column=1, sticky="w", pady=px(4))
-        self._check(d, r + 2, "Sort them into category folders (Video, Music, Documents, …)",
-                    var("category_subfolders"))
-        self._check(d, r + 3, "Give files the date the server reports", var("preserve_timestamp"))
-        r = self._group(d, r + 4, "Archives")
+        self._check(d, r + 2, "Sort them into category folders (Video, Music, …)", var("category_subfolders"))
+        make_button(d, text="Categories…", command=self._change_categories).grid(row=r + 2, column=2, padx=(px(8), 0), sticky="e")
+        ttk.Label(d, text="Inside those, by").grid(row=r + 3, column=0, **label_pad)
+        self.own["folder_by"] = (tk.StringVar(value=customize.FOLDER_BY[s.folder_by]), customize.FOLDER_BY)
+        ttk.Combobox(d, textvariable=self.own["folder_by"][0], values=list(customize.FOLDER_BY.values()), state="readonly",
+                     width=22).grid(row=r + 3, column=1, sticky="w", pady=px(4))
+        self._check(d, r + 4, "Give files the date the server reports", var("preserve_timestamp"))
+        self._check(d, r + 5, "Deleted files go to the Recycle Bin", var("delete_to_bin"))
+        r = self._group(d, r + 6, "Archives")
         extract = var("auto_extract")
         self._check(d, r, "Extract zip and tar archives when they finish", extract)
         self._follow(extract, self._check(d, r + 1, "Then delete the archive", var("extract_delete"), indent=True))
@@ -1520,6 +1610,8 @@ class SettingsDialog(Dialog):
             ttk.Combobox(p, textvariable=variable, values=values, state="readonly", width=26).grid(
                 row=r, column=1, sticky="w", pady=px(4))
             r += 1
+        r = customize.fill_colours(self, p, r, var)
+        r = customize.fill_units(self, p, r)
         r = self._group(p, r, "Motion")
         motion = [self._check(p, r, "Moving gradients and effects", var("animations")),
                   self._check(p, r + 1, "Play the startup animation", var("startup_animation"))]
@@ -1616,6 +1708,46 @@ class SettingsDialog(Dialog):
         # browser extension, when it's part of the app).
         r = self._group(c, r + 2, "Opening links from other programs")
         number(r, "server_port", "Local port", 1024, 65535, app.server_status_text(), value=s.server_port)
+
+    def _change_keys(self):
+        dialog = customize.KeysDialog(self.app, self)
+        dialog.changed = dict(self.own_keys)
+        dialog._fill()
+        changed = dialog.show()
+        if changed is not None:
+            self.own_keys = changed
+
+    def _change_categories(self):
+        own = customize.CategoriesDialog(self, self.theme, self.own_categories).show()
+        if own is not None:
+            self.own_categories = own
+
+    def _fill_site_rules(self):
+        self.sites_list.delete(*self.sites_list.get_children())
+        for x in self._site_rules:
+            self.sites_list.insert("", "end", iid=x["site"], values=(x["site"], customize.rule_text(x, self.app.settings.queues)))
+        self._show_note(self._sites_note, not self._site_rules)
+
+    def _ask_site_rule(self, rule: dict | None = None):
+        new = customize.SiteRuleDialog(self, self.theme, self.app, rule).show()
+        if new is not None:
+            gone = {new["site"], rule["site"] if rule else ""}
+            self._site_rules = sorted([x for x in self._site_rules if x["site"] not in gone] + [new], key=lambda x: x["site"])
+            self._fill_site_rules()
+
+    def _add_site_rule(self):
+        self._ask_site_rule()
+
+    def _edit_site_rule(self):
+        chosen = self.sites_list.selection()
+        if chosen:
+            self._ask_site_rule(next(x for x in self._site_rules if x["site"] == chosen[0]))
+
+    def _remove_site_rule(self):
+        chosen = set(self.sites_list.selection())
+        if chosen:
+            self._site_rules = [x for x in self._site_rules if x["site"] not in chosen]
+            self._fill_site_rules()
 
     def destroy(self):
         stop = getattr(self, "_update_stop", None)
@@ -1894,6 +2026,8 @@ class SettingsDialog(Dialog):
                      "strong_focus", "speak"):
             if name in v:
                 setattr(s, name, bool(v[name].get()))
+        customize.save(self, s)
+        s.battery_level = int_value(v["battery_level"], 5, 95, s.battery_level)
         s.download_dir = v["download_dir"].get().strip() or s.download_dir
         s.clipboard_exts = v["clipboard_exts"].get().strip()
         s.on_exists = "rename" if self.exists_var.get().startswith("Rename") else "overwrite"
@@ -2023,14 +2157,16 @@ class SettingsDialog(Dialog):
         if theme.modern:
             from .modern import logo_image
 
-            image = logo_image(self, size)
+            image = logo_image(self, size, stops=theme.logo_stops)
             logo = tk.Canvas(parent, width=size, height=size, highlightthickness=0, bd=0, bg=theme.c["bg"])
             logo.create_image(0, 0, anchor="nw", image=image)
             self._about_images = (image,)
         else:
+            from .appicon import square
             from .images import app_icon
 
-            image = app_icon(self, size, theme.legacy["accent"], bg=theme.c["bg"])
+            colour = square(theme.logo_stops) if theme.logo_stops else theme.legacy["accent"]
+            image = app_icon(self, size, colour, bg=theme.c["bg"])
             logo = tk.Label(parent, image=image, bg=theme.c["bg"], bd=0)
             self._about_images = (image,)
         return logo

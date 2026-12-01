@@ -20,7 +20,7 @@ from tkinter import filedialog, ttk
 from .. import APP_NAME, VERSION, clock, i18n, install, jumplist, metalink, shortcuts, speech, taskbar, updates, winapi
 from ..browsers import ContactLog
 from ..i18n import N_, ntr, tr
-from ..categories import CATEGORY_NAMES
+from .. import categories, util
 from ..config import Settings, data_dir
 from ..engine import DownloadManager, Status
 from ..engine.task import ACTIVE_STATUSES, PREVIEWABLE, DownloadTask
@@ -67,7 +67,12 @@ from .modern import (
     tile_image,
 )
 from .theme import CATEGORY_GLYPHS, Theme
-from .touches import RowGlow, SpeedGraph, appear
+from . import appicon
+from . import keys as keymap
+from .customize import KeysDialog, StartAtDialog
+from .drops import FILES as DROP_FILES
+from .drops import DropTarget, link_in_file, links_in
+from .touches import RowDrag, RowGlow, SpeedGraph, appear
 from .widgets import (
     Dialog,
     MenuBar,
@@ -103,9 +108,22 @@ COLUMNS = [
     ("eta", N_("Time left"), 76, "e", False),
     ("status", N_("Status"), 220, "w", True),
     ("added", N_("Added"), 116, "w", False),
+    # (these only once they're chosen: right-click the headings)
+    ("finished", N_("Finished"), 116, "w", False),
+    ("site", N_("Site"), 130, "w", False),
+    ("category", N_("Category"), 96, "w", False),
+    ("queue", N_("Queue"), 104, "w", False),
+    ("folder", N_("Folder"), 180, "w", False),
 ]
+USUAL_COLUMNS = ["size", "progress", "speed", "eta", "status", "added"]
+SPARE_COLUMNS = ("folder", "queue", "category", "site", "finished", "added", "eta", "size")  # what makes way first
 # The modern look's widths, for its larger type.
-MODERN_WIDTHS = {"size": 92, "progress": 68, "speed": 100, "eta": 92, "status": 230, "added": 148}
+MODERN_WIDTHS = {"size": 92, "progress": 68, "speed": 100, "eta": 92, "status": 230, "added": 148, "finished": 148, "site": 150,
+                 "category": 112, "queue": 120, "folder": 200}
+# The toolbar's buttons, in groups, and the ones that are usually there.
+TOOLBAR = (("add", "batch", "grab"), ("resume", "pause", "remove", "undo"), ("queue", "pause_all", "resume_all", "retry"),
+           ("schedule", "stats", "folder", "settings"))
+USUAL_TOOLBAR = ["add", "batch", "resume", "pause", "remove", "queue", "pause_all", "schedule", "settings"]
 PIE_STEPS = 24
 
 STATUS_GAP = "\u2002"  # an en space: Status stands clear of the column before it, which is set to the right
@@ -114,31 +132,13 @@ DETAILS_HEIGHT = 250  # the modern look's details pane
 SORT_LABELS = {
     None: N_("Queue order"), "name": N_("Name"), "size": N_("Size"), "progress": N_("Progress"),
     "speed": N_("Speed"), "eta": N_("Time left"), "status": N_("Status"), "added": N_("Date added"),
+    "finished": N_("Date finished"), "site": N_("Site"), "category": N_("Category"), "queue": N_("Queue"),
+    "folder": N_("Folder"),
 }
 
 _STATUS_ORDER = {Status.DOWNLOADING: 0, Status.CONNECTING: 1, Status.VERIFYING: 2, Status.QUEUED: 3,
                  Status.PAUSED: 4, Status.FAILED: 5, Status.COMPLETED: 6}
 
-SHORTCUTS = [
-    ("Ctrl+N", N_("Add a download")),
-    ("Ctrl+B", N_("Add several downloads")),
-    ("Ctrl+G", N_("Grab links from a page")),
-    ("Ctrl+V", N_("Add the link on the clipboard (in the list)")),
-    ("Ctrl+R", N_("Resume selected")),
-    ("Ctrl+P", N_("Pause selected")),
-    ("Delete", N_("Remove selected from the list")),
-    ("Shift+Delete", N_("Remove selected and delete the files")),
-    ("Enter", N_("Open the file (or properties if not finished)")),
-    ("Alt+Enter", N_("Properties")),
-    ("Ctrl+H", N_("Check the file's MD5 and SHA-256")),
-    ("Ctrl+C", N_("Copy the address")),
-    ("Ctrl+Up / Ctrl+Down", N_("Move in the queue")),
-    ("Ctrl+A", N_("Select all")),
-    ("Ctrl+F", N_("Search")),
-    ("Esc", N_("Close the notifications")),
-    ("Ctrl+,", N_("Settings")),
-    ("Ctrl+Q", N_("Quit")),
-]
 
 
 class App:
@@ -151,7 +151,13 @@ class App:
             prepare_extension(data_dir(), self.key)
         self.settings_path = settings_path
         self.manager = manager
-        self.theme = Theme(root, settings.theme, settings.look)
+        categories.configure(settings.categories)
+        util.set_units(settings.size_units, settings.speed_units)
+        self.keys = keymap.current(settings.keys)
+        self.theme = Theme(root, settings.theme, settings.look, accent=settings.accent, density=settings.density,
+                           accent_icon=settings.accent_icon)
+        self._icon_path = settings.icon_file if os.path.isfile(settings.icon_file) else ""
+        shortcuts.custom_icon = self._icon_path
         self.theme.access = access.from_settings(settings, self.theme.dpi_scale)
         self.theme.refresh()
         self.clock = fx.clock_for(root)
@@ -165,7 +171,7 @@ class App:
         self.toasts = ToastManager(root, self.theme)
         self.speaker = speech.Speaker()
         self._set_up_toasts()
-        self.filter_key = "all"
+        self.filter_key = settings.last_view if settings.start_view == "last" else settings.start_view
         self.sort_key: str | None = None
         self.sort_reverse = False
         self._row_cache: dict[str, tuple] = {}
@@ -199,8 +205,13 @@ class App:
         self.server.start()
         self.tray: TrayIcon | None = None
         self._apply_tray()
+        self._bound: list[str] = []
+        self.drop: DropTarget | None = None
+        self._drop_note: tk.Frame | None = None
         self._build()
         self._bind_keys()
+        self.set_filter(self.filter_key)
+        root.bind("<Unmap>", self._minimized, add="+")
         self._restore_geometry()
         self.theme.on_change(self._on_theme_change)
         root.protocol("WM_DELETE_WINDOW", self.close_window)
@@ -225,6 +236,8 @@ class App:
         if play:
             self._play_splash()
         self._poll()
+        root.after(400, self._take_drops)
+        root.after(2000, self._sync_icon)
         if updated_from:
             root.after(1500, lambda: self.toasts.show(
                 f"{APP_NAME} was updated", f"You now have version {VERSION} (it was {updated_from}).", "success",
@@ -278,11 +291,13 @@ class App:
         root, px = self.root, self.theme.px
         if self.theme.modern:
             sizes = sorted({16, px(16), px(24), px(32)}, reverse=True)
-            root._app_icons = tuple(logo_image(root, size) for size in sizes)
+            root._app_icons = tuple(logo_image(root, size, stops=self.theme.logo_stops) for size in sizes)
         else:
-            accent = self.theme.legacy["accent"]
+            stops = self.theme.logo_stops
+            accent = appicon.square(stops) if stops else self.theme.legacy["accent"]
             root._app_icons = (app_icon(root, px(32), accent), app_icon(root, 16, accent))
-        root.iconphoto(True, *root._app_icons)
+        root.iconphoto(True, *root._app_icons)  # every window's from now on...
+        root.iconphoto(False, *root._app_icons)  # ...and this one's itself, which is how the taskbar hears of a change
 
     def _make_dots(self):
         self._dots = {}  # drawn lazily by _pie: (state, step) -> image
@@ -340,20 +355,24 @@ class App:
         body.columnconfigure(2, weight=1)
         body.rowconfigure(0, weight=1)
         if theme.modern:
-            cats = [(f"cat:{cat}", CATEGORY_GLYPHS[cat], tr(cat)) for cat in CATEGORY_NAMES]
-            sections = [(tr("Downloads"), [(key, glyph, tr(text)) for key, glyph, text in FILTERS]),
-                        (tr("Categories"), cats)]
+            cats = [(f"cat:{cat}", CATEGORY_GLYPHS.get(cat, "page"), tr(cat)) for cat in categories.names()]
+            sections = [(tr("Downloads"), [(key, glyph, tr(text)) for key, glyph, text in FILTERS])]
+            if self.settings.sidebar_categories:
+                sections.append((tr("Categories"), cats))
             if self.settings.queues:  # (only once there's more than the main queue)
                 sections.append((tr("Queues"), [(f"queue:{qid}", "queue", name) for qid, name in self._queue_list()]))
             side = ModernSidebar(body, theme, self.clock, sections, self.set_filter, width=px(206), reveal=self.reveal)
             side.grid(row=0, column=0, sticky="ns")
             self.side_items = side.items
-            side.select(self.filter_key)
+            if self.filter_key in self.side_items:
+                side.select(self.filter_key)
         else:
             side = self._tk(tk.Frame(body, width=px(206)), "surface")
             side.grid(row=0, column=0, sticky="ns")
             side.pack_propagate(False)
             self._build_sidebar(side)
+        if not self.settings.show_sidebar:
+            side.grid_remove()
         self.paned = ttk.Panedwindow(body, orient="vertical")
         self.paned.grid(row=0, column=2, sticky="nsew")
         if theme.modern:
@@ -377,28 +396,33 @@ class App:
             self.paned.add(self.details, weight=0)
 
         # ---- status bar
-        self._tk(tk.Frame(root, height=1), "border").grid(row=4, column=0, sticky="we")
         sb = self._tk(tk.Frame(root))
-        sb.grid(row=5, column=0, sticky="we")
+        if self.settings.show_statusbar:
+            self._tk(tk.Frame(root, height=1), "border").grid(row=4, column=0, sticky="we")
+            sb.grid(row=5, column=0, sticky="we")
+        shown = self.settings.status_items
         self.status_left = self._status_label(sb, "")
         self.status_left.pack(side="left", padx=(px(12), 0), pady=px(4))
         # A passing word beside it, for actions that show nothing else (see confirm()).
         self.status_note = self._status_label(sb, "")
         # The version, at the far right; it opens the About page.
         self.status_version = self._status_label(sb, f"{APP_NAME} {VERSION}", clickable=True)
-        self.status_version.pack(side="right", padx=(px(6), px(12)))
         self.status_version.bind("<Button-1>", lambda e: self.settings_dialog("about"))
-        self._tk(tk.Frame(sb, width=1), "border").pack(side="right", fill="y", padx=px(6), pady=px(5))
+        if "version" in shown:
+            self.status_version.pack(side="right", padx=(px(6), px(12)))
+            self._tk(tk.Frame(sb, width=1), "border").pack(side="right", fill="y", padx=px(6), pady=px(5))
         self.status_server = None
         if BROWSER_EXTENSION:
             self.status_server = self._status_label(sb, "", clickable=True)
             self.status_server.pack(side="right", padx=px(6))
             self.status_server.bind("<Button-1>", lambda e: self.settings_dialog("browser"))
         self.status_queue = self._status_label(sb, "", clickable=True)
-        self.status_queue.pack(side="right", padx=px(6))
+        if "queue" in shown:
+            self.status_queue.pack(side="right", padx=px(6))
         self.status_queue.bind("<Button-1>", lambda e: self.toggle_queue())
         self.status_limit = self._status_label(sb, "", clickable=True)
-        self.status_limit.pack(side="right", padx=px(6))
+        if "limit" in shown:
+            self.status_limit.pack(side="right", padx=px(6))
         self.status_limit.bind("<Button-1>", self._speed_popup)
         self.status_speed = self._status_label(sb, "")
         self.status_speed.configure(font=theme.fonts["bold"])
@@ -408,31 +432,54 @@ class App:
         if self.speed_graph is not None:
             graph.samples.extend(self.speed_graph.samples)  # (the window is being built again, in another look)
         self.speed_graph = graph
-        graph.bind("<Button-1>", lambda e: self.show_stats())
+        graph.bind("<Button-1>", lambda e: self.stats_dialog())
         Tooltip(graph, lambda: tr("The last minute, up to {speed}", speed=human_speed(self.speed_graph.top)), theme)
 
-    # The toolbar's buttons: key, icon, caption, action, tooltip (None marks a gap between groups).
-    def _toolbar_items(self):
-        return [
-            ("add", "add", tr("Add URL"), self.add_dialog, tr("Add a download (Ctrl+N)")),
-            ("batch", "batch", tr("Batch"), self.batch_dialog, tr("Add many links at once (Ctrl+B)")),
-            None,
-            ("resume", "play", tr("Resume"), self.resume_selected, tr("Resume the selected downloads (Ctrl+R)")),
-            ("pause", "pause", tr("Pause"), self.pause_selected, tr("Pause the selected downloads (Ctrl+P)")),
-            ("remove", "delete", tr("Remove"), self.remove_selected, tr("Remove the selected downloads (Delete)")),
-            None,
+    # Everything the toolbar can have: key, icon, caption, action, tooltip.
+    def _toolbar_all(self) -> dict[str, tuple]:
+        def tip(text, action):
+            return f"{text} ({self.keys[action]})" if self.keys.get(action) else text
+
+        items = [
+            ("add", "add", tr("Add URL"), self.add_dialog, tip(tr("Add a download"), "add")),
+            ("batch", "batch", tr("Batch"), self.batch_dialog, tip(tr("Add many links at once"), "batch")),
+            ("grab", "link", tr("Grab"), self.grab_dialog, tip(tr("Grab links from a page"), "grab")),
+            ("resume", "play", tr("Resume"), self.resume_selected, tip(tr("Resume the selected downloads"), "resume")),
+            ("pause", "pause", tr("Pause"), self.pause_selected, tip(tr("Pause the selected downloads"), "pause")),
+            ("remove", "delete", tr("Remove"), self.remove_selected, tip(tr("Remove the selected downloads"), "remove")),
+            ("undo", "undo", tr("Undo"), self.undo_remove, tip(tr("Put back what was removed"), "undo")),
             ("queue", "stop", tr("Stop queue"), self.toggle_queue, tr("Start or stop processing the queue")),
             ("pause_all", "pause", tr("Pause all"), self.pause_all, tr("Pause every download")),
-            None,
+            ("resume_all", "play", tr("Resume all"), self.manager.resume_all, tr("Resume every paused or failed download")),
+            ("retry", "refresh", tr("Retry failed"), self.retry_failed, tip(tr("Retry all failed downloads"), "retry")),
             ("schedule", "calendar", tr("Scheduler"), lambda: self.settings_dialog("scheduler"),
              tr("Start and stop the queue at set times")),
-            ("settings", "settings", tr("Settings"), self.settings_dialog, tr("Settings (Ctrl+,)")),
+            ("stats", "chart", tr("Statistics"), self.stats_dialog, tr("How much was downloaded")),
+            ("folder", "folder", tr("Folder"), lambda: self._open_dir(self.settings.download_dir),
+             tr("Open the download folder")),
+            ("settings", "settings", tr("Settings"), self.settings_dialog, tip(tr("Settings"), "settings")),
         ]
+        return {item[0]: item for item in items}
+
+    def _toolbar_items(self) -> list:
+        """The ones that are shown (None marks a gap between groups)."""
+        chosen, every, out = self.settings.toolbar or USUAL_TOOLBAR, self._toolbar_all(), []
+        for group in TOOLBAR:
+            shown = [every[key] for key in group if key in chosen]
+            if shown and out:
+                out.append(None)
+            out += shown
+        return out
+
+    def _columns(self) -> list[str]:
+        """The list's columns that are shown."""
+        known = [c[0] for c in COLUMNS]
+        return [c for c in known if c in (self.settings.columns or USUAL_COLUMNS)]
 
     def _build_header(self):
         """The modern look's toolbar: buttons and the search box on the aurora header."""
         theme, px, c = self.theme, self.theme.px, self.theme.c
-        self.header = header = AuroraHeader(self.root, theme, self.clock, self.reveal)
+        self.header = header = AuroraHeader(self.root, theme, self.clock, self.reveal, self.settings.toolbar_text)
         header.grid(row=1, column=0, sticky="we")
         self.buttons = {}
         for item in self._toolbar_items():
@@ -443,7 +490,8 @@ class App:
         why = {"resume": self._why_resume, "pause": self._why_pause, "pause_all": self._why_pause_all,
                "remove": tr("Select the downloads to remove first.")}
         for key, reason in why.items():
-            self.buttons[key].why = reason
+            if key in self.buttons:
+                self.buttons[key].why = reason
         search = tk.Frame(header, bg=c["field"])
         icon = tk.Label(search, text=theme.glyph("search"), font=theme.fonts["icon_small"], bg=c["field"],
                         fg=c["muted"])
@@ -478,26 +526,18 @@ class App:
         self.buttons: dict[str, ToolButton] = {}
 
         def button(key, glyph, text, command, tip):
-            b = ToolButton(tb, theme, glyph, text, command, tip)
+            b = ToolButton(tb, theme, glyph, text, command, tip, caption=self.settings.toolbar_text)
             b.pack(side="left", padx=px(1))
             self.buttons[key] = b
 
         def sep():
             self._tk(tk.Frame(tb, width=1), "border").pack(side="left", fill="y", padx=px(8), pady=px(8))
 
-        button("add", "add", tr("Add URL"), self.add_dialog, tr("Add a download (Ctrl+N)"))
-        button("batch", "batch", tr("Batch"), self.batch_dialog, tr("Add many links at once (Ctrl+B)"))
-        sep()
-        button("resume", "play", tr("Resume"), self.resume_selected, tr("Resume the selected downloads (Ctrl+R)"))
-        button("pause", "pause", tr("Pause"), self.pause_selected, tr("Pause the selected downloads (Ctrl+P)"))
-        button("remove", "delete", tr("Remove"), self.remove_selected, tr("Remove the selected downloads (Delete)"))
-        sep()
-        button("queue", "stop", tr("Stop queue"), self.toggle_queue, tr("Start or stop processing the queue"))
-        button("pause_all", "pause", tr("Pause all"), self.pause_all, tr("Pause every download"))
-        sep()
-        button("schedule", "calendar", tr("Scheduler"), lambda: self.settings_dialog("scheduler"),
-               tr("Start and stop the queue at set times"))
-        button("settings", "settings", tr("Settings"), self.settings_dialog, tr("Settings (Ctrl+,)"))
+        for item in self._toolbar_items():
+            if item is None:
+                sep()
+            else:
+                button(*item)
 
         search = self._tk(tk.Frame(tb, highlightthickness=1), "surface2")
         self._tk(search, "border", "highlightbackground")
@@ -553,18 +593,20 @@ class App:
             item = SidebarItem(side, self.theme, key, glyph, tr(text), self.set_filter)
             item.pack(fill="x")
             self.side_items[key] = item
-        section(tr("Categories"))
-        for cat in CATEGORY_NAMES:
-            item = SidebarItem(side, self.theme, f"cat:{cat}", CATEGORY_GLYPHS[cat], tr(cat), self.set_filter)
-            item.pack(fill="x")
-            self.side_items[f"cat:{cat}"] = item
+        if self.settings.sidebar_categories:
+            section(tr("Categories"))
+            for cat in categories.names():
+                item = SidebarItem(side, self.theme, f"cat:{cat}", CATEGORY_GLYPHS.get(cat, "page"), tr(cat), self.set_filter)
+                item.pack(fill="x")
+                self.side_items[f"cat:{cat}"] = item
         if self.settings.queues:
             section(tr("Queues"))
             for qid, name in self._queue_list():
                 item = SidebarItem(side, self.theme, f"queue:{qid}", "queue", name, self.set_filter)
                 item.pack(fill="x")
                 self.side_items[f"queue:{qid}"] = item
-        self.side_items["all"].set_selected(True)
+        if self.filter_key in self.side_items:
+            self.side_items[self.filter_key].set_selected(True)
 
     def _queue_list(self) -> list[tuple[str, str]]:
         """Every queue, main first: [(id, name)]."""
@@ -575,7 +617,8 @@ class App:
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
         cols = [c[0] for c in COLUMNS]
-        self.tree = ttk.Treeview(frame, columns=cols, show="tree headings", selectmode="extended", height=4)
+        self.tree = ttk.Treeview(frame, columns=cols, displaycolumns=self._columns(), show="tree headings",
+                                 selectmode="extended", height=4)
         prefix, zoom = self._width_prefix, self.theme.access.zoom
         widths = {k: round(v * zoom) for k, v in (self.settings.column_widths or {}).items()
                   if isinstance(v, (int, float))}
@@ -613,8 +656,8 @@ class App:
             self.tree.bind("<<TreeviewSelect>>", lambda e: self.update_details(force=True))
         self.tree.bind("<Double-1>", self._on_double_click)
         self.tree.bind("<Button-3>", self._context_menu)
-        self.tree.bind("<Return>", lambda e: self.open_selected())
-        self.tree.bind("<Alt-Return>", lambda e: self.properties_selected())
+        self._bind_tree_keys()
+        RowDrag(self.tree, self.theme, self._why_fixed_order, self._rows_dropped)
 
         # An empty list says what's missing and what to do about it, with a button that does it. (In the modern look,
         # under the logo, faded.)
@@ -637,18 +680,21 @@ class App:
         if width < 50:
             return  # (not shown yet)
         px, tree = self.theme.px, self.tree
-        shown = [c[0] for c in COLUMNS]
-        for spare in ("added", "eta", "size"):
-            need = px(160) + px(150) + sum(tree.column(c, "width") for c in shown if c != "status")
+        shown = self._columns()
+        for spare in SPARE_COLUMNS:
+            need = px(160) + px(150 if "status" in shown else 0) + sum(tree.column(c, "width") for c in shown if c != "status")
             if need <= width:
                 break
-            shown.remove(spare)
-        if list(map(str, tree.cget("displaycolumns"))) != shown:
+            if spare in shown:
+                shown.remove(spare)
+        wide = sum(tree.column(c, "width") for c in ["#0", *shown])
+        if list(map(str, tree.cget("displaycolumns"))) != shown or (wide > width + 2 and shown != USUAL_COLUMNS):
             tree.configure(displaycolumns=shown)
             # The name and the status share what's left (ttk doesn't work it out again for other columns).
             left = width - sum(tree.column(c, "width") for c in shown if c != "status")
-            status = max(px(150), round(left * 0.45))
-            tree.column("status", width=status)
+            status = max(px(150), round(left * 0.45)) if "status" in shown else 0
+            if status:
+                tree.column("status", width=status)
             tree.column("#0", width=max(px(160), left - status))
 
     @property
@@ -783,29 +829,36 @@ class App:
     # ================================================================== menus
 
     def _menu_file(self, m: PopupMenu):
-        m.add_command(label=tr("Add download…"), accelerator="Ctrl+N", command=self.add_dialog)
-        m.add_command(label=tr("Add several downloads…"), accelerator="Ctrl+B", command=self.batch_dialog)
-        m.add_command(label=tr("Grab links from a page…"), accelerator="Ctrl+G", command=self.grab_dialog)
+        m.add_command(label=tr("Add download…"), accelerator=self.keys["add"], command=self.add_dialog)
+        m.add_command(label=tr("Add several downloads…"), accelerator=self.keys["batch"], command=self.batch_dialog)
+        m.add_command(label=tr("Grab links from a page…"), accelerator=self.keys["grab"], command=self.grab_dialog)
         m.add_separator()
         m.add_command(label=tr("Import links from a text file…"), command=self.import_links)
         m.add_command(label=tr("Open a Metalink file…"), command=self.open_metalink)
         m.add_command(label=tr("Export links…"), command=self.export_links)
         m.add_separator()
+        m.add_command(label=tr("Back up settings and downloads…"), command=self.back_up)
+        m.add_command(label=tr("Restore a backup…"), command=self.restore)
+        m.add_separator()
         m.add_command(label=tr("Open the download folder"), command=lambda: self._open_dir(self.settings.download_dir))
         if winapi.IS_WINDOWS:
             m.add_command(label=tr("Add a shortcut to the desktop"), command=self.add_desktop_shortcut)
         m.add_separator()
-        m.add_command(label=tr("Quit"), accelerator="Ctrl+Q", command=self.on_close)
+        m.add_command(label=tr("Quit"), accelerator=self.keys["quit"], command=self.on_close)
 
     def _menu_downloads(self, m: PopupMenu):
         tasks = self.selected_tasks()
         has = "normal" if tasks else "disabled"
-        m.add_command(label=tr("Resume"), accelerator="Ctrl+R", command=self.resume_selected, state=has)
-        m.add_command(label=tr("Pause"), accelerator="Ctrl+P", command=self.pause_selected, state=has)
+        m.add_command(label=tr("Resume"), accelerator=self.keys["resume"], command=self.resume_selected, state=has)
+        m.add_command(label=tr("Pause"), accelerator=self.keys["pause"], command=self.pause_selected, state=has)
         m.add_command(label=tr("Download again from the start"), command=self.redownload_selected, state=has)
+        m.add_command(label=tr("Start at a set time…"), command=self.start_selected_later,
+                      state="normal" if self._can_start_later(tasks) else "disabled")
         m.add_separator()
         m.add_command(label=tr("Resume all"), command=self.manager.resume_all)
         m.add_command(label=tr("Pause all"), command=self.pause_all)
+        m.add_command(label=tr("Retry all failed"), accelerator=self.keys["retry"], command=self.retry_failed,
+                      state="normal" if self.manager.counts()["failed"] else "disabled")
         if self.settings.queues:
             m.add_cascade(label=tr("Start or stop a queue"), menu=self._queues_menu(m))
             if tasks:
@@ -814,20 +867,36 @@ class App:
             m.add_command(label=tr("Stop the queue") if self.manager.queue_running else tr("Start the queue"),
                           command=self.toggle_queue)
         m.add_separator()
-        m.add_command(label=tr("Remove from list"), accelerator="Del", command=self.remove_selected, state=has)
-        m.add_command(label=tr("Remove and delete files"), accelerator="Shift+Del",
+        m.add_command(label=tr("Remove from list"), accelerator=self.keys["remove"], command=self.remove_selected, state=has)
+        m.add_command(label=tr("Remove and delete files"), accelerator=self.keys["delete"],
                       command=lambda: self.remove_selected(delete_files=True), state=has)
         m.add_command(label=tr("Clear completed from list"), command=self.clear_completed)
+        m.add_command(label=self._undo_label(), accelerator=self.keys["undo"], command=self.undo_remove,
+                      state="normal" if self.manager.removed else "disabled")
         m.add_separator()
-        m.add_command(label=tr("Select all"), accelerator="Ctrl+A", command=self.select_all)
-        m.add_command(label=tr("Check MD5 / SHA-256…"), accelerator="Ctrl+H", command=self.hashes_selected,
+        m.add_command(label=tr("Select all"), accelerator=self.keys["select_all"], command=self.select_all)
+        m.add_command(label=tr("Check MD5 / SHA-256…"), accelerator=self.keys["hash"], command=self.hashes_selected,
                       state="normal" if len(tasks) == 1 and tasks[0].status == Status.COMPLETED else "disabled")
-        m.add_command(label=tr("Properties"), accelerator="Alt+Enter", command=self.properties_selected,
+        m.add_command(label=tr("Properties"), accelerator=self.keys["properties"], command=self.properties_selected,
                       state="normal" if len(tasks) == 1 else "disabled")
 
     def _menu_view(self, m: PopupMenu):
         self._details_var = tk.BooleanVar(value=self.settings.show_details)
         m.add_checkbutton(label=tr("Details pane"), variable=self._details_var, command=self.toggle_details)
+        s = self.settings
+        self._side_var, self._sbar_var = tk.BooleanVar(value=s.show_sidebar), tk.BooleanVar(value=s.show_statusbar)
+        m.add_checkbutton(label=tr("Sidebar"), variable=self._side_var,
+                          command=lambda: self.set_layout(show_sidebar=self._side_var.get()))
+        m.add_checkbutton(label=tr("Status bar"), variable=self._sbar_var,
+                          command=lambda: self.set_layout(show_statusbar=self._sbar_var.get()))
+        m.add_cascade(label=tr("Columns"), menu=self._columns_menu(m))
+        show = self.theme.make_menu(m)
+        self._filter_var = tk.StringVar(value=self.filter_key)
+        for key, _, label in FILTERS:
+            show.add_radiobutton(label=tr(label), value=key, variable=self._filter_var, command=lambda k=key: self.set_filter(k))
+        m.add_cascade(label=tr("Show"), menu=show)
+        m.add_command(label=tr("Customize the window…"), command=lambda: self.settings_dialog("window"))
+        m.add_separator()
         theme = self.theme.make_menu(m)
         self._look_var = tk.StringVar(value=self.settings.look)
         theme.add_radiobutton(label=tr("Modern"), value="modern", variable=self._look_var,
@@ -865,7 +934,7 @@ class App:
         m.add_command(label=tr("Statistics…"), command=self.stats_dialog)
         m.add_command(label=tr("Queues…"), command=self.queues_dialog)
         m.add_separator()
-        m.add_command(label=tr("Settings…"), accelerator="Ctrl+,", command=self.settings_dialog)
+        m.add_command(label=tr("Settings…"), accelerator=self.keys["settings"], command=self.settings_dialog)
 
     def _menu_help(self, m: PopupMenu):
         m.add_command(label=tr("Keyboard shortcuts"), command=self.show_shortcuts)
@@ -878,6 +947,20 @@ class App:
             m.add_command(label=tr("Get the installer…"), command=lambda: webbrowser.open(updates.page_url()))
         m.add_separator()
         m.add_command(label=tr("About {app}", app=APP_NAME), command=lambda: show_about(self))
+
+    def _columns_menu(self, master) -> PopupMenu:
+        menu = self.theme.make_menu(master)
+        shown, self._column_vars = self._columns(), {}
+        for key, label, *_ in COLUMNS:
+            self._column_vars[key] = var = tk.BooleanVar(value=key in shown)
+            menu.add_checkbutton(label=tr(label), variable=var, command=self._columns_chosen)
+        menu.add_separator()
+        menu.add_command(label=tr("The usual columns"), command=lambda: self.set_layout(columns=[]))
+        return menu
+
+    def _columns_chosen(self):
+        chosen = [key for key, var in self._column_vars.items() if var.get()]
+        self.set_layout(columns=[] if chosen == USUAL_COLUMNS else chosen or ["status"])
 
     def _speed_menu(self, master) -> PopupMenu:
         menu = self.theme.make_menu(master)
@@ -957,6 +1040,9 @@ class App:
         self.refresh()
 
     def _context_menu(self, event):
+        if self.tree.identify_region(event.x, event.y) in ("heading", "separator"):
+            self._columns_menu(self.root).popup(event.x_root, event.y_root)
+            return
         iid = self.tree.identify_row(event.y)
         if iid and iid not in self.tree.selection():
             self.tree.selection_set(iid)
@@ -970,7 +1056,7 @@ class App:
             t = tasks[0]
             can_open = one and t.status == Status.COMPLETED
             st = lambda ok: "normal" if ok else "disabled"  # noqa: E731
-            m.add_command(label=tr("Open"), accelerator="Enter", command=self.open_selected, state=st(can_open))
+            m.add_command(label=tr("Open"), accelerator=self.keys["open"], command=self.open_selected, state=st(can_open))
             if any(x.category in PREVIEWABLE and x.status != Status.COMPLETED for x in tasks):
                 m.add_command(label=tr("Preview"), command=self.preview_selected, state=st(one and t.can_preview()))
                 self._in_order_var = tk.BooleanVar(value=all(x.sequential for x in tasks))
@@ -978,34 +1064,35 @@ class App:
                                   command=lambda: self.manager.set_sequential(self.selected_tasks(),
                                                                               self._in_order_var.get()))
             m.add_command(label=tr("Show in folder"), command=self.open_folder_selected, state=st(one))
-            m.add_command(label=tr("Check MD5 / SHA-256…"), accelerator="Ctrl+H", command=self.hashes_selected,
+            m.add_command(label=tr("Check MD5 / SHA-256…"), accelerator=self.keys["hash"], command=self.hashes_selected,
                           state=st(can_open))
             m.add_separator()
-            m.add_command(label=tr("Resume"), accelerator="Ctrl+R", command=self.resume_selected,
+            m.add_command(label=tr("Resume"), accelerator=self.keys["resume"], command=self.resume_selected,
                           state=st(any(self._can_resume(x) for x in tasks)))
-            m.add_command(label=tr("Pause"), accelerator="Ctrl+P", command=self.pause_selected,
+            m.add_command(label=tr("Pause"), accelerator=self.keys["pause"], command=self.pause_selected,
                           state=st(any(self._can_pause(x) for x in tasks)))
             m.add_command(label=tr("Download again from the start"), command=self.redownload_selected)
+            m.add_command(label=tr("Start at a set time…"), command=self.start_selected_later, state=st(self._can_start_later(tasks)))
             m.add_separator()
-            m.add_command(label=tr("Copy address"), accelerator="Ctrl+C", command=self.copy_url)
+            m.add_command(label=tr("Copy address"), accelerator=self.keys["copy"], command=self.copy_url)
             m.add_command(label=tr("Open its page in the browser"), command=lambda: self.open_in_browser(t),
                           state=st(one and bool(self.browser_address(t))))
             m.add_command(label=tr("Refresh address…"), command=lambda: PropertiesDialog(self, t), state=st(one))
             m.add_separator()
             move = self.theme.make_menu(m)
             move.add_command(label=tr("To the top"), command=lambda: self.move_selected("top"))
-            move.add_command(label=tr("Up"), accelerator="Ctrl+Up", command=lambda: self.move_selected("up"))
-            move.add_command(label=tr("Down"), accelerator="Ctrl+Down", command=lambda: self.move_selected("down"))
+            move.add_command(label=tr("Up"), accelerator=self.keys["up"], command=lambda: self.move_selected("up"))
+            move.add_command(label=tr("Down"), accelerator=self.keys["down"], command=lambda: self.move_selected("down"))
             move.add_command(label=tr("To the bottom"), command=lambda: self.move_selected("bottom"))
             m.add_cascade(label=tr("Move in queue"), menu=move)
             if self.settings.queues:
                 m.add_cascade(label=tr("Move to queue"), menu=self._move_to_queue_menu(m))
             m.add_separator()
-            m.add_command(label=tr("Remove from list"), accelerator="Del", command=self.remove_selected)
-            m.add_command(label=tr("Remove and delete files"), accelerator="Shift+Del",
+            m.add_command(label=tr("Remove from list"), accelerator=self.keys["remove"], command=self.remove_selected)
+            m.add_command(label=tr("Remove and delete files"), accelerator=self.keys["delete"],
                           command=lambda: self.remove_selected(delete_files=True))
             m.add_separator()
-            m.add_command(label=tr("Properties"), accelerator="Alt+Enter", command=self.properties_selected,
+            m.add_command(label=tr("Properties"), accelerator=self.keys["properties"], command=self.properties_selected,
                           state=st(one))
         m.popup(event.x_root, event.y_root)
 
@@ -1023,23 +1110,37 @@ class App:
             return handler
 
         show = self._on_toolbar
-        r.bind("<Control-n>", lambda e: show("add", self.add_dialog))
-        r.bind("<Control-b>", lambda e: show("batch", self.batch_dialog))
-        r.bind("<Control-g>", lambda e: self.grab_dialog())
-        r.bind("<Control-q>", lambda e: self.on_close())
-        r.bind("<Control-comma>", lambda e: show("settings", self.settings_dialog))
-        r.bind("<Control-f>", lambda e: self._find())
+        actions = {
+            "add": lambda: show("add", self.add_dialog), "batch": lambda: show("batch", self.batch_dialog),
+            "grab": lambda: show("grab", self.grab_dialog), "quit": self.on_close, "search": self._find,
+            "settings": lambda: show("settings", self.settings_dialog),
+            "resume": lambda: show("resume", self.resume_selected), "pause": lambda: show("pause", self.pause_selected),
+            "remove": lambda: show("remove", self.remove_selected), "retry": lambda: show("retry", self.retry_failed),
+            "delete": lambda: show("remove", lambda: self.remove_selected(delete_files=True)),
+            "undo": lambda: show("undo", self.undo_remove), "select_all": self.select_all, "copy": self.copy_url,
+            "hash": self.hashes_selected, "paste": self.add_from_clipboard,
+            "up": lambda: self.move_selected("up"), "down": lambda: self.move_selected("down"),
+        }
+        for sequence in self._bound:
+            r.unbind(sequence)
+        self._bound = []
+        for action, run in actions.items():
+            if self.keys.get(action):
+                sequence = keymap.sequence(self.keys[action])
+                r.bind(sequence, (lambda e, run=run: (run(), "break")[1]) if action in keymap.ANYWHERE else guard(run))
+                self._bound.append(sequence)
         r.bind("<Escape>", lambda e: self.toasts.close_all())
-        r.bind("<Control-r>", guard(lambda: show("resume", self.resume_selected)))
-        r.bind("<Control-p>", guard(lambda: show("pause", self.pause_selected)))
-        r.bind("<Delete>", guard(lambda: show("remove", self.remove_selected)))
-        r.bind("<Shift-Delete>", guard(lambda: show("remove", lambda: self.remove_selected(delete_files=True))))
-        r.bind("<Control-a>", guard(self.select_all))
-        r.bind("<Control-c>", guard(self.copy_url))
-        r.bind("<Control-h>", guard(self.hashes_selected))
-        r.bind("<Control-v>", guard(self.add_from_clipboard))
-        r.bind("<Control-Up>", guard(lambda: self.move_selected("up")))
-        r.bind("<Control-Down>", guard(lambda: self.move_selected("down")))
+
+    def _bind_tree_keys(self):
+        """(Open and Properties are the list's own keys.)"""
+        for sequence in getattr(self.tree, "_own_keys", ()):
+            self.tree.unbind(sequence)
+        self.tree._own_keys = []
+        for action, run in (("open", self.open_selected), ("properties", self.properties_selected)):
+            if self.keys.get(action):
+                sequence = keymap.sequence(self.keys[action])
+                self.tree.bind(sequence, lambda e, run=run: (run(), "break")[1])
+                self.tree._own_keys.append(sequence)
 
     def _on_toolbar(self, key: str, action) -> None:
         """A shortcut that's also a toolbar button. In the modern look the button presses in as if clicked
@@ -1130,6 +1231,11 @@ class App:
                 "eta": lambda t: t.eta if t.eta is not None else math.inf,
                 "status": lambda t: (_STATUS_ORDER.get(t.status, 9), t.filename.lower()),
                 "added": lambda t: t.created,
+                "finished": lambda t: t.completed_at or 0.0,
+                "site": lambda t: (t.site, t.filename.lower()),
+                "category": lambda t: (t.category, t.filename.lower()),
+                "queue": lambda t: (self.manager.queue_name(self.manager.queue_of(t)).lower(), t.filename.lower()),
+                "folder": lambda t: (t.folder.lower(), t.filename.lower()),
             }[key]
             out.sort(key=keyfn, reverse=self.sort_reverse)
         return out
@@ -1153,8 +1259,14 @@ class App:
         if s == Status.VERIFYING:
             return tr("Verifying checksum…")
         if s == Status.QUEUED:
+            if t.start_at:
+                return tr("Starts {when}", when=self._when(t.start_at))
             if t.force_start:
                 return tr("Starting…")
+            if self.manager.hold:
+                return tr("Waiting · metered connection") if self.manager.hold == "metered" else tr("Waiting · low battery")
+            if t.wanted:
+                return tr("Waiting for room")
             if not self.manager.queue_running:
                 return tr("Queued · queue stopped")
             return tr("Queued")
@@ -1251,6 +1363,7 @@ class App:
         running = t.is_running and t.status == Status.DOWNLOADING
         name = self._fitted(t.filename, self._fit_name)
         status = STATUS_GAP + self._fitted(self.status_text(t), self._fit_status)
+        category, queue_name = t.category, self.manager.queue_name(self.manager.queue_of(t))
         values = (
             size,
             self._progress_text(t),
@@ -1258,6 +1371,11 @@ class App:
             human_duration(t.eta) if running else "",
             status,
             self._when(t.created),
+            self._when(t.completed_at) if t.completed_at else "",
+            t.site,
+            tr(category),
+            tr(queue_name),
+            t.folder,
         )
         state = self._dot_key(t)
         fraction = 1.0 if state in ("failed", "completed") else (t.progress or 0)
@@ -1361,16 +1479,22 @@ class App:
         with self.manager.lock:
             tasks = list(self.manager.tasks)
         for key, item in self.side_items.items():
-            item.set_count(sum(1 for t in tasks if self._matches(t, key)))
+            item.set_count(sum(1 for t in tasks if self._matches(t, key)) if self.settings.sidebar_counts else 0)
 
     def _update_toolbar(self):
         sel = self.selected_tasks()
-        self.buttons["resume"].set_enabled(any(self._can_resume(t) for t in sel))
-        self.buttons["pause"].set_enabled(any(self._can_pause(t) for t in sel))
-        self.buttons["remove"].set_enabled(bool(sel))
+        able = {
+            "resume": lambda: any(self._can_resume(t) for t in sel), "pause": lambda: any(self._can_pause(t) for t in sel),
+            "remove": lambda: bool(sel), "pause_all": lambda: any(self._can_pause(t) for t in self.manager.tasks),
+            "undo": lambda: bool(self.manager.removed), "retry": lambda: self.manager.counts()["failed"] > 0,
+        }
+        for key, can in able.items():
+            if key in self.buttons:
+                self.buttons[key].set_enabled(can())
         running = self.manager.queue_running
-        self.buttons["queue"].set_glyph("stop" if running else "play", tr("Stop queue") if running else tr("Start queue"))
-        self.buttons["pause_all"].set_enabled(any(self._can_pause(t) for t in self.manager.tasks))
+        if "queue" in self.buttons:
+            self.buttons["queue"].set_glyph("stop" if running else "play",
+                                            tr("Stop queue") if running else tr("Start queue"))
 
     def _update_statusbar(self):
         c = self.manager.counts()
@@ -1412,7 +1536,9 @@ class App:
         else:
             q = tr("Queue running") if self.manager.queue_running else tr("Queue stopped")
             scheduled = self.settings.sched_enabled
-        if scheduled:
+        if self.manager.hold:
+            q = tr("Waiting: metered connection") if self.manager.hold == "metered" else tr("Waiting: low battery")
+        elif scheduled:
             q = tr("{queue} · scheduled", queue=q)
         self._set_text(self.status_queue, q)
         if self.status_server is not None:
@@ -1744,8 +1870,11 @@ class App:
             what = f"“{tasks[0].filename}”" if len(tasks) == 1 else f"{len(tasks)} downloads"
             dialog = MessageDialog(
                 self.root, self.theme, "Remove downloads",
-                f"Remove {what} from the list? Unfinished parts are always deleted.",
-                kind="warning", buttons=("Remove", "Cancel"), checkbox="Also delete the downloaded files from disk",
+                f"Remove {what} from the list? You can put {'it' if len(tasks) == 1 else 'them'} back for 10 minutes "
+                f"({self.keys['undo'] or 'Downloads > Undo'}); then unfinished parts are deleted.",
+                kind="warning", buttons=("Remove", "Cancel"),
+                checkbox="Also move the downloaded files to the Recycle Bin" if self.settings.delete_to_bin else
+                "Also delete the downloaded files from disk",
                 checkbox_value=delete_files, danger=True,
             )
             if dialog.show() != 0:
@@ -1754,6 +1883,7 @@ class App:
         index = min((self._shown_ids.index(t.id) for t in tasks if t.id in self._shown_ids), default=0)
         self.manager.remove(tasks, delete_files=delete_files)
         self.refresh()
+        self._say_removed(len(tasks))
         children = self.tree.get_children()
         if children:
             iid = children[min(index, len(children) - 1)]
@@ -1766,7 +1896,143 @@ class App:
         if done:
             self.manager.remove(done, delete_files=False)
             self.refresh()
-            self.confirm(f"Cleared {len(done)} finished download{'s' if len(done) != 1 else ''} from the list")
+            self._say_removed(len(done), "Cleared", "finished download")
+
+    def _say_removed(self, n: int, what: str = "Removed", of: str = "download"):
+        undo = f". {self.keys['undo']} puts {'it' if n == 1 else 'them'} back" if self.keys["undo"] else ""
+        self.confirm(f"{what} {n} {of}{'s' if n != 1 else ''}{undo}")
+
+    def _undo_label(self) -> str:
+        n = len(self.manager.removed[-1].tasks) if self.manager.removed else 0
+        return ntr("Undo removing {n} download", "Undo removing {n} downloads", n) if n else tr("Undo removing")
+
+    def undo_remove(self):
+        back = self.manager.undo_remove()
+        if not back:
+            self.confirm("There's nothing to put back")
+            return
+        if not all(self._matches(t, self.filter_key) for t in back):
+            self.set_filter("all")
+        self.refresh()
+        shown = [t.id for t in back if self.tree.exists(t.id)]
+        if shown:
+            self.tree.selection_set(shown)
+            self.tree.see(shown[0])
+            for t in back:
+                self._glow(t, "accent")
+        self.confirm(f"Put back {len(back)} download{'s' if len(back) != 1 else ''}")
+
+    def retry_failed(self):
+        n = self.manager.retry_failed()
+        self.refresh()
+        self.confirm(f"Trying {n} failed download{'s' if n != 1 else ''} again" if n else "No downloads have failed")
+
+    @staticmethod
+    def _can_start_later(tasks: list[DownloadTask]) -> bool:
+        return any(t.status != Status.COMPLETED and not t.is_running for t in tasks)
+
+    def start_selected_later(self):
+        tasks = [t for t in self.selected_tasks() if t.status != Status.COMPLETED and not t.is_running]
+        if not tasks:
+            return
+        when = StartAtDialog(self, next((t.start_at for t in tasks if t.start_at), 0.0)).show()
+        if when is not None:
+            self.manager.start_later(tasks, when)
+            self.refresh()
+
+    # ---- rows dragged to another place, and what's dropped on the window
+
+    def _why_fixed_order(self, say: bool = False) -> str:
+        """Why rows can't be put in another order by hand just now."""
+        if self.sort_key is None:
+            return ""
+        why = f"They're sorted by {SORT_LABELS[self.sort_key].lower()}. Choose View > Sort by > Queue order to arrange them by hand"
+        if say:
+            self.confirm(why)
+        return why
+
+    def _rows_dropped(self, rows, before):
+        tasks = [t for t in (self.manager.get(iid) for iid in rows) if t is not None]
+        self.manager.move_before(tasks, self.manager.get(before) if before else None)
+        self.refresh()
+
+    def _take_drops(self):
+        """What has been dragged over the window or dropped on it (see drops.py, which can't say so itself)."""
+        if self._quitting:
+            return
+        if self.drop is None and self._shown and winapi.IS_WINDOWS:
+            self.drop = DropTarget(winapi.top_window(self.root.winfo_id()))
+        for kind, *what in self.drop.take() if self.drop is not None else ():
+            if kind == "enter":
+                self._show_drop_note(what[0])
+            elif kind == "leave":
+                self._show_drop_note(False)
+            else:
+                self._dropped(kind, what[0])
+        self.root.after(100, self._take_drops)
+
+    def _show_drop_note(self, on: bool):
+        if self._drop_note is not None:
+            self._drop_note.destroy()
+            self._drop_note = None
+        if on:
+            c, px = self.theme.c, self.theme.px
+            note = self._drop_note = tk.Frame(self.root, bg=c["surface2"], highlightthickness=max(2, px(2)),
+                                              highlightbackground=c["accent"])
+            tk.Label(note, text=self.theme.glyph("download"), font=self.theme.fonts["icon_big"], bg=c["surface2"],
+                     fg=c.get("link", c["accent"])).pack(padx=px(48), pady=(px(20), px(6)))
+            tk.Label(note, text=tr("Drop to download"), font=self.theme.fonts["heading"], bg=c["surface2"],
+                     fg=c["text"]).pack(padx=px(48), pady=(0, px(20)))
+            note.place(relx=0.5, rely=0.5, anchor="center")
+            note.lift()
+
+    def _dropped(self, kind: str, things: list[str]):
+        links, other = list(things) if kind == "links" else [], 0
+        for path in things if kind == "files" else ():
+            ext = os.path.splitext(path)[1].lower()
+            if ext in (".metalink", ".meta4"):
+                self.open_metalink(path)
+            elif ext == ".dsbackup":
+                self.restore(path)
+            elif ext == ".url":
+                links += links_in(link_in_file(path))
+            elif ext == ".txt":
+                try:
+                    with open(path, encoding="utf-8-sig", errors="replace") as f:
+                        links += links_in(f.read(4 * 1024 * 1024))
+                except OSError:
+                    other += 1
+            else:
+                other += 1
+        links = list(dict.fromkeys(links))
+        if len(links) == 1:
+            self.bring_to_front()
+            self.add_dialog(url=links[0])
+        elif links:
+            self.bring_to_front()
+            self.batch_dialog(text="\n".join(links))
+        elif other or not things:
+            self.confirm("Drop links, or .url, .txt or Metalink files" if other else "There's no link in that")
+
+    def _minimized(self, event):
+        if event.widget is self.root and self.settings.minimize_to_tray and self.tray_running and not self._quitting:
+            self.root.after(10, lambda: self.root.state() == "iconic" and self.hide_to_tray())
+
+    # ---- backups
+
+    def back_up(self):
+        from .customize import BackupDialog
+
+        BackupDialog(self).show()
+
+    def restore(self, path: str = ""):
+        from .customize import RestoreDialog
+
+        if not path:
+            path = filedialog.askopenfilename(parent=self.root, title="Restore a backup",
+                                              filetypes=[("Downstream backups", "*.dsbackup"), ("All files", "*.*")])
+        if path:
+            RestoreDialog.open(self, path)
 
     def move_selected(self, where: str):
         tasks = self.selected_tasks()
@@ -1845,7 +2111,21 @@ class App:
             HashDialog.open(self, path)
 
     def _on_double_click(self, event):
-        if self.tree.identify_region(event.x, event.y) in ("tree", "cell"):
+        tasks = self.selected_tasks()
+        if self.tree.identify_region(event.x, event.y) not in ("tree", "cell") or len(tasks) != 1:
+            return
+        t = tasks[0]
+        what = self.settings.open_done if t.status == Status.COMPLETED else self.settings.open_other
+        if what == "folder":
+            self.open_folder_selected()
+        elif what == "toggle":
+            if self._can_pause(t):
+                self.pause_selected()
+            else:
+                self.resume_selected()
+        elif what == "properties":
+            self.properties_selected()
+        else:
             self.open_selected()
 
     def toggle_queue(self, qid: str = ""):
@@ -1860,7 +2140,7 @@ class App:
         self.refresh()
 
     def set_filter(self, key: str):
-        if key not in self.side_items:  # (a queue that's gone)
+        if key not in self.side_items and key not in [f[0] for f in FILTERS]:  # (a queue that's gone)
             key = "all"
         self.filter_key = key
         for k, item in self.side_items.items():
@@ -1944,12 +2224,24 @@ class App:
     def _appearance(self) -> tuple:
         """What the settings say the window should look like."""
         s = self.settings
-        return s.theme, s.look, access.moving(s), access.from_settings(s, self.theme.dpi_scale)
+        layout = (s.accent, s.accent_icon, s.density, *map(tuple, (s.columns, s.toolbar, s.status_items)), s.toolbar_text, s.show_sidebar,
+                  s.sidebar_categories, s.sidebar_counts, s.show_statusbar, tuple(categories.names()), tuple(sorted(self.keys.items())))
+        return s.theme, s.look, access.moving(s), access.from_settings(s, self.theme.dpi_scale), layout
+
+    def set_layout(self, **changes):
+        """Change how the window is laid out (from its menus)."""
+        old = self._appearance()
+        for name, value in changes.items():
+            setattr(self.settings, name, value)
+        self.settings.validate()
+        self._apply_appearance(old)
+        self._save_settings()
 
     def _set_up_toasts(self):
         s = self.settings
         self.toasts.seconds, self.toasts.still = s.notify_seconds, access.still(s)
         self.toasts.speak = self.say if s.speak else None
+        self.toasts.corner, self.toasts.quiet = s.toast_corner, s.quiet_fullscreen
         if not s.speak:
             self.speaker.stop()
 
@@ -1962,16 +2254,54 @@ class App:
         new = self._appearance()
         if new == old:
             return
-        theme, look, moving, acc = new
+        theme, look, moving, acc, layout = new
         self.clock.enabled = moving
         if not moving:
             self.clock.finish_all()
-        if look == "legacy" and old[1] == "legacy" and acc == old[3]:
+        if look == "legacy" and old[1] == "legacy" and acc == old[3] and layout == old[4]:
             self.theme.switch(theme, look)  # the legacy widgets recolour themselves, as they always have
         else:
-            self._rebuild(lambda: self.theme.switch(theme, look, acc))
+            s = self.settings
+            self._rebuild(lambda: self.theme.switch(theme, look, acc, s.accent, s.density, s.accent_icon))
         self._fits.clear()
         style_window(self.root, self.theme)
+        self._sync_icon()
+
+    def _sync_icon(self):
+        """The icon in the notification area, and the shortcuts', in the same colours as the window's. (A file is made for
+        them, off this thread; see appicon.)"""
+        stops = self._icon_stops = self.theme.logo_stops
+        if stops is None and not self.settings.icon_file:
+            self._show_icon("")
+            return
+
+        def work():
+            path = ""
+            try:
+                path = str(appicon.make(stops)) if stops else ""
+            except OSError as e:
+                log.warning("The icon couldn't be made: %s", e)
+            if stops == self._icon_stops and not self._quitting:
+                self.ui_queue.put(("icon", {"path": path}))
+
+        threading.Thread(target=work, daemon=True, name="ds-icon").start()
+
+    def _show_icon(self, path: str):
+        self._icon_path = shortcuts.custom_icon = path
+        if self.tray is not None:
+            self.tray.set_icon(path)
+        if not path and not self.settings.icon_file:
+            return
+        if path != self.settings.icon_file:
+            self.settings.icon_file = path
+            self._save_settings()
+            self._set_jump_list()
+
+        def work():
+            appicon.dress(path)
+            appicon.tidy(path)
+
+        threading.Thread(target=work, daemon=True, name="ds-icon").start()
 
     def _rebuild(self, between=None):
         """Build the window's contents again (for a change of look), keeping what's shown and selected."""
@@ -2089,17 +2419,11 @@ class App:
                                            f"{os.path.basename(path)}", "success")
 
     def show_shortcuts(self):
-        d = Dialog(self.root, self.theme, tr("Keyboard shortcuts"))
-        px = self.theme.px
-        ttk.Label(d.body, text=tr("Keyboard shortcuts"), style="Title.TLabel").grid(row=0, column=0, columnspan=2,
-                                                                               sticky="w", pady=(0, px(10)))
-        for i, (keys, what) in enumerate(SHORTCUTS, start=1):
-            ttk.Label(d.body, text=keys, style="Bold.TLabel").grid(row=i, column=0, sticky="w", padx=(0, px(24)),
-                                                                   pady=px(1))
-            ttk.Label(d.body, text=tr(what)).grid(row=i, column=1, sticky="w")
-        make_button(d.body, text=tr("Close"), style="Accent.TButton", command=d.destroy).grid(
-            row=99, column=0, columnspan=2, sticky="e", pady=(px(14), 0))
-        d.show()
+        changed = KeysDialog(self).show()
+        if changed is not None:
+            new = self.settings.copy()
+            new.keys = changed
+            self.apply_settings(new)
 
     def extension_folder(self) -> Path:
         """Where browsers should load the extension from: Downstream's own copy, holding the pairing key."""
@@ -2136,9 +2460,15 @@ class App:
         old_port, old_startup = current.server_port, current.launch_at_startup
         old_way = self.manager.way_out()
         for f in dataclasses.fields(Settings):
-            if f.name not in ("geometry", "column_widths", "show_details"):
+            if f.name not in ("geometry", "column_widths", "show_details", "icon_file"):
                 setattr(current, f.name, getattr(new, f.name))
         self.manager.global_limiter.set_rate(current.global_speed_limit)
+        categories.configure(current.categories)
+        util.set_units(current.size_units, current.speed_units)
+        self.keys = keymap.current(current.keys)
+        self._bind_keys()
+        self._bind_tree_keys()
+        self._row_cache.clear()
         self._apply_appearance(old_look)
         if self.manager.way_out() != old_way:
             kept = self.manager.reroute()
@@ -2172,7 +2502,7 @@ class App:
     def _apply_tray(self):
         want = winapi.IS_WINDOWS and self.settings.tray_icon
         if want and not self.tray_running:
-            self.tray = TrayIcon(APP_NAME, lambda cmd: self.ui_queue.put(("tray", {"command": cmd})))
+            self.tray = TrayIcon(APP_NAME, lambda cmd: self.ui_queue.put(("tray", {"command": cmd})), self._icon_path)
             if not self.tray.start():
                 log.warning("No tray icon; closing the window will quit")
                 self.tray = None
@@ -2204,6 +2534,9 @@ class App:
             tray.state["browser"] = self.settings.browser_integration
 
     def _tray_command(self, command: str):
+        if command == "click":
+            command = {"show": "show", "add": "add"}.get(self.settings.tray_click) or (
+                "pause_all" if any(self._can_pause(t) for t in self.manager.tasks) else "resume_all")
         if command == "show":
             self.bring_to_front()
         elif command == "add":
@@ -2335,7 +2668,9 @@ class App:
                 return
             self.refresh()
             self._show_speed()
-            self.taskbar.show(*taskbar.progress(list(self.manager.tasks)))
+            done = taskbar.progress(list(self.manager.tasks))
+            self.taskbar.show(*done)
+            self._show_title(done[1] if done[0] in (taskbar.NORMAL, taskbar.PAUSED) else None)
             self._clip_tick += 1
             if self._clip_tick % 3 == 0:
                 self._check_clipboard()
@@ -2348,6 +2683,15 @@ class App:
             log.exception("UI refresh failed")
         self.root.after(300, self._poll)
 
+    def _show_title(self, fraction):
+        title = APP_NAME
+        if self.settings.title_progress and self.manager.any_running():
+            speed = human_speed(self.manager.total_speed())
+            parts = [f"{round(fraction * 100)}%" if isinstance(fraction, (int, float)) and 0 <= fraction <= 1 else "", speed]
+            title = " · ".join(p for p in parts if p) + f" - {APP_NAME}" if any(parts) else APP_NAME
+        if self.root.title() != title:
+            self.root.title(title)
+
     def _show_speed(self):
         """The speed graph, once a second: in the status bar for as long as there's something in it."""
         now, graph = time.monotonic(), self.speed_graph
@@ -2355,6 +2699,8 @@ class App:
             return
         self._speed_at = now
         graph.add(self.manager.total_speed())
+        if "graph" not in self.settings.status_items:
+            return
         if graph.busy and not graph.winfo_manager():
             graph.pack(side="right", after=self.status_speed, pady=self.theme.px(3))
             graph.draw()
@@ -2383,7 +2729,7 @@ class App:
                     ("Show in folder", lambda p=path: winapi.reveal_in_folder(p)),
                 ])
                 if s.sound:
-                    winapi.message_beep()
+                    winapi.play_sound(s.sound_done)
             if kind == "completed":
                 self._when_done(task)
             elif kind == "extracted":
@@ -2407,7 +2753,17 @@ class App:
                 self.toasts.show("Download failed", f"{self.named(task)}\n{task.error}", "error",
                                  actions=actions, duration=9000)
                 if s.sound:
-                    winapi.message_beep()
+                    winapi.play_sound(s.sound_failed)
+            elif kind == "hold":
+                self.toasts.show("Downloads wait", "This internet connection is metered. They go on once it isn't; resume one "
+                                 "yourself to get it anyway." if task == "metered" else
+                                 "The battery is low. They go on once this PC is plugged in; resume one yourself to get it "
+                                 "anyway.", "warning", duration=9000)
+            elif kind == "hold_over":
+                self.toasts.show("Downloads go on", "The connection isn't metered any more." if task == "metered" else
+                                 "The battery is charged enough again.", "info")
+            elif kind == "start_missed":
+                self.toasts.show("Its start time has passed", f"{self.named(task)} waits for you to start it.", "info")
             elif kind == "queue_finished":
                 self._queue_finished()
             elif kind == "cap_reached":
@@ -2487,6 +2843,8 @@ class App:
                 self._update_checked(payload)
             elif kind == "tray":
                 self._tray_command(payload["command"])
+            elif kind == "icon":
+                self._show_icon(payload["path"])
             elif kind == "command":
                 self._command(payload["command"], payload.get("path", ""))
             elif kind == "add":
@@ -2672,6 +3030,9 @@ class App:
         if self.root.state() == "normal":
             s.geometry = self.root.winfo_geometry()
         self._remember_widths()
+        s.last_view = self.filter_key
+        if self.drop is not None:
+            self.drop.close()
         self._save_settings()
         self.server.stop()
         if self.contacts is not None:

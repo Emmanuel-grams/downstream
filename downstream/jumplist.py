@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 
 from . import APP_ID, shortcuts
 from .com import Apartment, create_instance
@@ -38,7 +39,8 @@ def set_tasks(exe: str, tasks: list[tuple[str, str]], app_id: str = APP_ID) -> b
                 with shortcuts._shell_link() as link:
                     link.call(20, (W,), exe)  # IShellLinkW: SetPath 20, SetArguments 11, SetIconLocation 17
                     link.call(11, (W,), argument)
-                    link.call(17, (W, ctypes.c_int), exe, 0)
+                    own = shortcuts.custom_icon
+                    link.call(17, (W, ctypes.c_int), own if own and os.path.isfile(own) else exe, 0)
                     with link.query(shortcuts._IID_PROPERTY_STORE) as store:
                         shortcuts.set_text(store, _PKEY_TITLE, title)
                     collection.call(5, (ctypes.c_void_p,), link.ptr)  # IObjectCollection: AddObject 5

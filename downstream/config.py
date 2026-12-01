@@ -77,6 +77,10 @@ class Settings:
     preserve_timestamp: bool = True
     clipboard_monitor: bool = False  # offer to download links that are copied
     clipboard_exts: str = DEFAULT_MONITORED_EXTS
+    delete_to_bin: bool = True  # deleted files go to the Recycle Bin
+    folder_by: str = "none"  # more folders inside those: none | site | month
+    # Categories of one's own, or changed ones: [{"name", "exts": "mp4 mkv …", "folder": "" for its name}] (see categories.py)
+    categories: list = field(default_factory=list)
     auto_extract: bool = False  # extract zip and tar archives when they finish
     extract_delete: bool = False  # ...and then delete the archive
     # Updates, from Downstream's GitHub releases (see updates.py)
@@ -110,6 +114,10 @@ class Settings:
     # its own: [{"site": "example.com", "user": "…", "secret": password encrypted for this Windows user, "plain": it
     # may be sent unencrypted}]
     site_logins: list = field(default_factory=list)
+    # What's different for downloads from a site (or one of its subdomains), unless they're given something else:
+    # [{"site", "folder": "" as usual, "connections": 0 as usual, -1 automatic, "limit": bytes/s, 0 none, "queue": its
+    # id, "at_once": at most so many of its downloads at once, 0 any}]
+    site_rules: list = field(default_factory=list)
     # Speed limits by time of day: [{"days": [0-6], "start": "HH:MM", "end": "HH:MM", "limit": bytes/s}].
     # The first that covers the time wins over global_speed_limit; an end before the start runs past midnight.
     speed_rules: list = field(default_factory=list)
@@ -117,6 +125,9 @@ class Settings:
     cap_enabled: bool = False
     cap_bytes: int = 50 * 1024 ** 3
     cap_period: str = "month"  # day | month
+    pause_metered: bool = False  # the queues wait while the internet connection is metered...
+    pause_battery: bool = False  # ...or this PC runs on a battery that's down to battery_level percent
+    battery_level: int = 20
 
     # Browser integration
     browser_integration: bool = True
@@ -135,6 +146,34 @@ class Settings:
     # Queues besides the main one (whose settings are the ones above): [{"id", "name", "max": downloads at
     # once (0: only the overall limit), "sched_enabled", "start", "stop" ("HH:MM" or ""), "days"}]
     queues: list = field(default_factory=list)
+
+    # How the window is laid out, and what it does (Settings > Window)
+    accent: str = "default"  # a set of colours (see ui/accents.py)
+    accent_icon: bool = True  # the app's icon in those colours too
+    icon_file: str = ""  # the icon its shortcuts have now ("": the program's own)
+    density: str = "normal"  # how tall the list's rows are: compact | normal | roomy
+    columns: list = field(default_factory=list)  # the list's, in order (none: the usual ones)
+    toolbar: list = field(default_factory=list)  # its buttons (none: the usual ones)
+    toolbar_text: bool = True  # with their captions
+    show_sidebar: bool = True
+    sidebar_categories: bool = True
+    sidebar_counts: bool = True
+    show_statusbar: bool = True
+    status_items: list = field(default_factory=lambda: ["graph", "limit", "queue", "version"])
+    title_progress: bool = False  # how far the downloads are, in the window's title
+    open_done: str = "open"  # double-clicking a finished download: open | folder | properties
+    open_other: str = "properties"  # and another: properties | toggle (pause or resume) | folder
+    start_view: str = "all"  # what's shown first: all | active | queued | paused | completed | failed | last
+    last_view: str = "all"
+    minimize_to_tray: bool = False
+    tray_click: str = "show"  # show | add | toggle (pause or resume all)
+    toast_corner: str = "br"  # where notifications appear: br | bl | tr | tl
+    quiet_fullscreen: bool = False  # none while a full-screen program, or a presentation, is in front
+    sound_done: str = ""  # "" Windows' own, "none", or a .wav file
+    sound_failed: str = ""
+    speed_units: str = "bytes"  # bytes | bits
+    size_units: str = "1024"  # 1024 | 1000
+    keys: dict = field(default_factory=dict)  # changed keyboard shortcuts (see ui/keys.py)
 
     # Window state
     geometry: str = ""
@@ -234,6 +273,25 @@ class Settings:
             self.cap_period = "month"
         if not self.download_dir:
             self.download_dir = str(downloads_folder())
+        self.battery_level = min(max(5, self.battery_level), 95)
+        if not re.fullmatch(r"[a-z]{1,20}|#[0-9a-f]{6}", self.accent):
+            self.accent = "default"
+        for name, allowed in CHOICES.items():
+            if getattr(self, name) not in allowed:
+                setattr(self, name, allowed[0])
+        for name in ("columns", "toolbar", "status_items"):
+            setattr(self, name, list(dict.fromkeys(x for x in getattr(self, name) if isinstance(x, str))))
+        self.keys = {k: v for k, v in self.keys.items() if isinstance(k, str) and isinstance(v, str)}
+        self.site_rules = [r for r in map(_clean_site_rule, self.site_rules) if r]
+        self.categories = [c for c in map(_clean_category, self.categories) if c]
+
+    # ------------------------------------------------------------------ rules for sites
+
+    def rule_for(self, url: str) -> dict | None:
+        """The rule for this address: its site's, or the closest parent domain's."""
+        host = site_of(url)
+        found = [r for r in self.site_rules if host == r["site"] or host.endswith("." + r["site"])]
+        return max(found, key=lambda r: len(r["site"]), default=None)
 
     # ------------------------------------------------------------------ saved logins
 
@@ -305,6 +363,38 @@ _save_lock = threading.Lock()
 def _minutes(hhmm: str) -> int:
     hours, minutes = hhmm.split(":")
     return int(hours) * 60 + int(minutes)
+
+
+# What these may be set to (the first is the usual).
+CHOICES = {
+    "density": ("normal", "compact", "roomy"), "open_done": ("open", "folder", "properties"),
+    "open_other": ("properties", "toggle", "folder"), "tray_click": ("show", "add", "toggle"),
+    "start_view": ("all", "active", "queued", "paused", "completed", "failed", "last"),
+    "toast_corner": ("br", "bl", "tr", "tl"), "speed_units": ("bytes", "bits"), "size_units": ("1024", "1000"),
+    "folder_by": ("none", "site", "month"),
+}
+
+
+def _number(value, low: int, high: int) -> int:
+    return min(high, max(low, value)) if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _clean_site_rule(r) -> dict | None:
+    if not isinstance(r, dict) or not isinstance(r.get("site"), str) or not site_of(r["site"]):
+        return None
+    folder, queue = r.get("folder"), r.get("queue")
+    return {"site": site_of(r["site"]), "folder": folder.strip() if isinstance(folder, str) else "",
+            "connections": _number(r.get("connections"), -1, 32), "limit": _number(r.get("limit"), 0, 10 ** 12),
+            "queue": queue if isinstance(queue, str) else "", "at_once": _number(r.get("at_once"), 0, 50)}
+
+
+def _clean_category(c) -> dict | None:
+    if not isinstance(c, dict) or not isinstance(c.get("name"), str) or not c["name"].strip():
+        return None
+    exts = c.get("exts") if isinstance(c.get("exts"), str) else ""
+    folder = c.get("folder") if isinstance(c.get("folder"), str) else ""
+    return {"name": c["name"].strip()[:40], "folder": folder.strip(),
+            "exts": " ".join(dict.fromkeys(e for e in re.split(r"[\s,;.]+", exts.lower()) if re.fullmatch(r"[a-z0-9_+-]{1,12}", e)))}
 
 
 def _clean_queue(q: dict) -> dict:

@@ -481,6 +481,15 @@ def register() -> None:
            URLInfoAbout="https://github.com/Emmanuel-grams/downstream")
 
 
+def set_icon(path: str) -> bool:
+    """Its icon in Settings > Apps ("": the program's own). False if it has that one."""
+    wanted = path or f"{program()},0"
+    if _read(_UNINSTALL, "DisplayIcon") in (wanted, ""):
+        return False
+    _write(_UNINSTALL, DisplayIcon=wanted)
+    return True
+
+
 def set_startup(on: bool) -> None:
     """Start with Windows: the installed copy."""
     path = r"Microsoft\Windows\CurrentVersion\Run"

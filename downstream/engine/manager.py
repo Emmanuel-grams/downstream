@@ -13,13 +13,16 @@ import time
 import urllib.parse
 import uuid
 from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import winapi
+from .. import categories
 from ..categories import category_for
-from ..config import Settings, atomic_write_json
-from ..util import guess_filename, sanitize_filename, unique_name
-from ..winapi import protect_secret
+from ..config import Settings, atomic_write_json, site_of
+from ..util import PART_SUFFIX, guess_filename, sanitize_filename, unique_name
+from ..winapi import protect_secret, unprotect_secret
+from .. import power
 from . import http, streams
 from .http import TransportOptions
 from .ratelimit import RateLimiter
@@ -93,6 +96,33 @@ class _Previews:
                 self._links.pop(link, None)
 
 
+UNDO_SECONDS = 600  # how long what's removed can be put back
+UNDO_STEPS = 20
+LATE = 900  # seconds a download may be late to start at its time
+HOLD_EVERY = 10.0  # seconds between looks at the battery and the connection
+
+
+@dataclass(eq=False)
+class Removal:
+    at: float
+    tasks: list[tuple[int, DownloadTask, Status]] = field(default_factory=list)  # (where in the list, it, how it was)
+    deleted: bool = False  # their files too
+
+
+def _delete_leftover(path: str) -> None:
+    """An unfinished download's part, or a stream's pieces: nothing else."""
+    if not isinstance(path, str):
+        return
+    name = os.path.basename(path)
+    if name.endswith(PART_SUFFIX):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    elif name.startswith(".") and name.endswith(".pieces"):
+        streams.clear(path)
+
+
 class DownloadManager:
     def __init__(self, settings: Settings, state_path: Path):
         self.settings = settings
@@ -117,6 +147,10 @@ class DownloadManager:
         self._counted: dict[str, int] = {}  # task id -> its bytes already counted in usage
         self.speed_rule: dict | None = None  # the time-of-day speed rule in force, if any
         self.capped = False  # the data cap is reached: the queue waits for the next day or month
+        self.hold = ""  # why the queues wait meanwhile: "metered" or "battery"
+        self._hold_checked = 0.0
+        self.removed: list[Removal] = []  # what was removed lately, which can be put back
+        self._leftovers: list[str] = []  # what a removal's clearing up hasn't got to yet
         self.network = Network()  # what's known about the internet connection, for automatic connections
         self.total_speed_seen = 0.0  # all the downloads' speed together, as of the last look
         self.previews = _Previews()  # the links players opened partial files through (see DownloadTask.make_preview)
@@ -156,7 +190,23 @@ class DownloadManager:
                         pass
                 continue
             task.manager = self
+            self._note_missed(task)
             self.tasks.append(task)
+        raw = unprotect_secret(data["leftovers"]) if isinstance(data.get("leftovers"), str) else ""
+        try:  # (what was removed shortly before Downstream was cut short)
+            for path in json.loads(raw) if raw else []:
+                _delete_leftover(path)
+        except (ValueError, TypeError):
+            pass
+
+    @staticmethod
+    def _note_missed(task: DownloadTask) -> None:
+        """Nothing starts by itself when Downstream opens, not even what was to start while it was closed."""
+        if task.start_at and task.start_at < time.time():
+            task.start_at = 0.0
+            if task.status == Status.QUEUED:
+                task.status = Status.PAUSED
+            task.log("The time it was to start passed while Downstream was closed")
 
     def hold_queues(self) -> int:
         """Downstream is opening: its queues are stopped, unless they're set to go on. Returns how many downloads wait
@@ -186,6 +236,7 @@ class DownloadManager:
             t.join(max(0.1, deadline - time.monotonic()))
         if self._thread is not None:
             self._thread.join(2.0)
+        self.forget_removed()
         self.save()
         http.POOL.close_all()  # the kept-alive connections
         self.previews.tidy(force=True)
@@ -217,12 +268,22 @@ class DownloadManager:
             t.request_stop(Status.PAUSED)
         return kept
 
-    def default_folder(self, category: str) -> str:
-        base = self.settings.download_dir
-        return os.path.join(base, category) if self.settings.category_subfolders else base
+    def default_folder(self, category: str, url: str = "") -> str:
+        s = self.settings
+        own = categories.folder_of(category)
+        if own and os.path.isabs(os.path.expandvars(own)):
+            base = os.path.expandvars(own)
+        else:
+            base = os.path.join(s.download_dir, own or category) if s.category_subfolders or own else s.download_dir
+        if s.folder_by == "site" and url:
+            base = os.path.join(base, sanitize_filename(site_of(url)) or "site")
+        elif s.folder_by == "month":
+            base = os.path.join(base, f"{winapi.local_now():%Y-%m}")
+        return base
 
     def unique_name(self, folder: str, name: str, exclude: DownloadTask | None = None) -> str:
         folder_key = os.path.normcase(os.path.abspath(folder))
+        self._let_go(folder_key, name)
         with self.lock:
             taken = {
                 t.filename.lower()
@@ -267,13 +328,21 @@ class DownloadManager:
         sequential: bool = False,
         mirrors: list[str] | None = None,
         quality: int = 0,
+        rules: bool = True,
     ) -> DownloadTask:
+        """rules: what's left as usual goes by the rule for its site, if there is one."""
         url = url.strip()
+        rule = self.settings.rule_for(url) if rules else None
+        if rule:
+            folder = folder or os.path.expandvars(rule["folder"])
+            connections = connections or rule["connections"]
+            speed_limit = speed_limit or rule["limit"]
+            queue = queue or rule["queue"]
         name_locked = bool(filename and filename.strip())
         name = sanitize_filename(filename.strip()) if name_locked else guess_filename(url)
         category = category_for(name)
         folder_auto = not folder
-        folder = folder or self.default_folder(category)
+        folder = folder or self.default_folder(category, url)
         name = self.unique_name(folder, name)
         task = DownloadTask(url, folder, name)
         task.category = category
@@ -300,6 +369,7 @@ class DownloadManager:
         # (extracting is checked when it finishes: the server may give it an archive's name only then)
         task.queue = queue if queue and self.queue_settings(queue) else ""
         task.sequential = bool(sequential)
+        task.folder_auto = task.folder_auto and not (rule and rule["folder"])
         task.quality = int(quality)  # (of a stream: see streams.py)
         task.mirrors = [m.strip() for m in (mirrors or []) if m.strip() and m.strip() != url]
         task.manager = self
@@ -350,7 +420,32 @@ class DownloadManager:
         elif task.status == Status.QUEUED:
             task.status = Status.PAUSED
             task.force_start = False
+        task.wanted, task.start_at = False, 0.0
         self.mark_dirty()
+
+    def retry_failed(self) -> int:
+        """Try every failed download again, as soon as there's room (whether or not its queue is running)."""
+        with self.lock:
+            failed = [t for t in self.tasks if t.status == Status.FAILED and not t.is_running]
+        for t in failed:
+            t.error = t.problem = ""
+            t.status, t.wanted = Status.QUEUED, True
+        self.mark_dirty()
+        self.wake()
+        return len(failed)
+
+    def start_later(self, tasks: list[DownloadTask], when: float) -> None:
+        """Start them at a time (0: not by themselves any more)."""
+        for t in tasks:
+            if t.is_running or t.status == Status.COMPLETED:
+                continue
+            t.start_at, t.force_start, t.wanted = when, False, False
+            if when and t.status == Status.FAILED:
+                t.error = t.problem = ""
+            if when:
+                t.status = Status.QUEUED
+        self.mark_dirty()
+        self.wake()
 
     def redownload(self, task: DownloadTask) -> None:
         def worker():
@@ -372,31 +467,95 @@ class DownloadManager:
         threading.Thread(target=worker, daemon=True).start()
 
     def remove(self, tasks: list[DownloadTask], delete_files: bool = False) -> None:
+        """Take them off the list. Their unfinished parts stay for a few minutes, so they can be put back."""
+        gone = Removal(time.monotonic())
         with self.lock:
             for t in tasks:
                 if t in self.tasks:
+                    gone.tasks.append((self.tasks.index(t) + len(gone.tasks), t, t.status))
                     self.tasks.remove(t)
+            if gone.tasks:
+                self.removed.append(gone)
         for t in tasks:
+            t.resume_after_stop = t.force_start = t.wanted = False
+            if t.is_running:
+                t.request_stop(Status.PAUSED)
             self.emit("removed", t)
 
-        def cleanup():
-            for t in tasks:
-                if t.is_running:
-                    t.request_stop(Status.PAUSED)
+        def delete():
             for t in tasks:
                 t.join(10)
-                paths = [t.part_path]
-                streams.clear(t.pieces_folder)
-                if delete_files:
-                    paths.append(t.path)
-                for p in paths:
-                    try:
-                        os.remove(p)
-                    except OSError:
-                        pass
+                if t.status == Status.COMPLETED or t.file_complete:
+                    winapi.delete_file(t.path, self.settings.delete_to_bin)
 
-        threading.Thread(target=cleanup, daemon=True).start()
+        if delete_files:
+            gone.deleted = True
+            threading.Thread(target=delete, daemon=True).start()
+        while len(self.removed) > UNDO_STEPS:
+            self._clear_away(self.removed.pop(0))
         self.mark_dirty()
+
+    def undo_remove(self) -> list[DownloadTask]:
+        """Put back what was removed last."""
+        with self.lock:
+            gone = self.removed.pop() if self.removed else None
+            if gone is None:
+                return []
+            back = []
+            for index, t, status in sorted(gone.tasks, key=lambda x: x[0]):
+                t.join(5)
+                t.status = status if status in (Status.COMPLETED, Status.FAILED, Status.QUEUED) else Status.PAUSED
+                if status != Status.COMPLETED and t.file_complete and os.path.exists(t.path):
+                    t.status = Status.COMPLETED
+                t.manager = self
+                self.tasks.insert(min(index, len(self.tasks)), t)
+                back.append(t)
+        for t in back:
+            t.log("Put back in the list")
+            self.emit("added", t)
+        self.mark_dirty()
+        return back
+
+    def forget_removed(self, older_than: float = 0.0) -> None:
+        """Clear up after what was removed (and can't be put back any more)."""
+        now = time.monotonic()
+        with self.lock:
+            old = [g for g in self.removed if now - g.at >= older_than]
+            self.removed = [g for g in self.removed if g not in old]
+        for gone in old:
+            self._clear_away(gone, wait=older_than == 0.0)
+
+    def _clear_away(self, gone: "Removal", wait: bool = False) -> None:
+        tasks = [t for _, t, _ in gone.tasks]
+        self._leftovers += [p for t in tasks for p in (t.part_path, t.pieces_folder)]
+
+        def clear():
+            for t in tasks:
+                t.join(10)
+                for p in (t.part_path, t.pieces_folder):
+                    _delete_leftover(p)
+                    if p in self._leftovers:
+                        self._leftovers.remove(p)
+
+        self.mark_dirty()
+        if wait:
+            clear()
+        else:
+            threading.Thread(target=clear, daemon=True).start()
+
+    def _let_go(self, folder_key: str, name: str) -> None:
+        """A name is asked for that something removed still has an unfinished part under: that part goes."""
+        with self.lock:
+            for gone in list(self.removed):
+                for entry in list(gone.tasks):
+                    t = entry[1]
+                    if t.filename.lower() == name.lower() and os.path.normcase(os.path.abspath(t.folder)) == folder_key \
+                            and t.status != Status.COMPLETED and not t.is_running:
+                        gone.tasks.remove(entry)
+                        for p in (t.part_path, t.pieces_folder):
+                            _delete_leftover(p)
+                if not gone.tasks:
+                    self.removed.remove(gone)
 
     def move(self, tasks: list[DownloadTask], where: str) -> None:
         with self.lock:
@@ -419,6 +578,18 @@ class DownloadManager:
                     i = self.tasks.index(t)
                     if i < len(self.tasks) - 1 and self.tasks[i + 1] not in chosen:
                         self.tasks[i + 1], self.tasks[i] = self.tasks[i], self.tasks[i + 1]
+        self.mark_dirty()
+
+    def move_before(self, tasks: list[DownloadTask], before: DownloadTask | None) -> None:
+        """Put them, as they're ordered now, just before another (None: at the end)."""
+        with self.lock:
+            chosen = [t for t in self.tasks if t in tasks]
+            rest = [t for t in self.tasks if t not in chosen]
+            while before is not None and before in chosen:  # (dropped on one of themselves: before the next that isn't)
+                at = self.tasks.index(before) + 1
+                before = self.tasks[at] if at < len(self.tasks) else None
+            at = rest.index(before) if before in rest else len(rest)
+            self.tasks[:] = rest[:at] + chosen + rest[at:]
         self.mark_dirty()
 
     def pause_all(self) -> None:
@@ -482,7 +653,7 @@ class DownloadManager:
                 continue
             if t.is_running:
                 t.request_stop(Status.QUEUED)
-            t.force_start = False
+            t.force_start = t.wanted = False
         self.mark_dirty()
 
     def add_queue(self, name: str, max_at_once: int = 0) -> str:
@@ -624,6 +795,9 @@ class DownloadManager:
         self._apply_speed_rules(clock)
         self._check_cap(clock.date(), running)
         self._check_schedule(clock)
+        self._check_hold(running)
+        self._check_start_times(tasks)
+        self.forget_removed(UNDO_SECONDS)
 
         # Explicit user starts (Resume / Download now) go immediately, even past the data cap; the queue
         # fills free slots.
@@ -631,25 +805,31 @@ class DownloadManager:
             if t.force_start and t.status == Status.QUEUED and not t.is_running:
                 self._start(t)
                 running.append(t)
-        if not self.capped:
+        if not self.capped and not self.hold:
             slots = self.settings.max_concurrent - len(running)  # over all the queues
             per_queue = Counter(self.queue_of(t) for t in running)
+            per_site = Counter(self._limited_site(t) for t in running)
             for t in tasks:
                 if slots <= 0:
                     break
-                if t.status != Status.QUEUED or t.is_running:
+                if t.status != Status.QUEUED or t.is_running or t.start_at:
                     continue
                 qid = self.queue_of(t)
                 own = self.queue_settings(qid) if qid else None
-                if not self.queue_is_running(qid) or (own and own["max"] and per_queue[qid] >= own["max"]):
+                if not (self.queue_is_running(qid) or t.wanted) or (own and own["max"] and per_queue[qid] >= own["max"]):
+                    continue
+                site = self._limited_site(t)
+                if site and per_site[site] >= self.settings.rule_for(t.url)["at_once"]:
                     continue
                 self._start(t)
                 running.append(t)
                 per_queue[qid] += 1
+                per_site[site] += 1
                 slots -= 1
 
         busy = bool(running) or any(
-            t.status == Status.QUEUED and (self.queue_is_running(self.queue_of(t)) or t.force_start) for t in tasks
+            t.status == Status.QUEUED and (self.queue_is_running(self.queue_of(t)) or t.force_start or t.wanted or t.start_at)
+            for t in tasks
         )
         if self._was_busy and not busy and self._completed_this_run:
             self.emit("queue_finished")
@@ -658,6 +838,53 @@ class DownloadManager:
         if self._dirty and now - self._last_save > 1.0 or (running and now - self._last_save > 5.0):
             self.save()
         self.previews.tidy()
+
+    def _limited_site(self, t: DownloadTask) -> str:
+        """The site whose rule says how many of its downloads may run at once ("" if none does)."""
+        rule = self.settings.rule_for(t.url) if self.settings.site_rules else None
+        return rule["site"] if rule and rule["at_once"] else ""
+
+    def _check_start_times(self, tasks: list[DownloadTask]) -> None:
+        now = time.time()
+        for t in tasks:
+            if not t.start_at or t.start_at > now or t.is_running:
+                continue
+            late, t.start_at = now - t.start_at, 0.0
+            if t.status == Status.COMPLETED:
+                continue
+            if late > LATE:  # (the PC was asleep, say: it isn't caught up later, as with the scheduler)
+                t.status = Status.PAUSED if t.status == Status.QUEUED else t.status
+                t.log("The time it was to start has passed")
+                self.emit("start_missed", t)
+            else:
+                t.log("Starting at the time it was set to")
+                t.error = t.problem = ""
+                t.status, t.force_start = Status.QUEUED, True
+            self.mark_dirty()
+
+    def _check_hold(self, running: list[DownloadTask]) -> None:
+        """The queues wait while the connection is metered, or the battery low, if they're set to."""
+        s, now = self.settings, time.monotonic()
+        if not (s.pause_metered or s.pause_battery):
+            why = ""
+        elif now - self._hold_checked < HOLD_EVERY:
+            return
+        else:
+            self._hold_checked = now
+            on_battery, level = power.battery()
+            why = "metered" if s.pause_metered and power.metered() else \
+                "battery" if s.pause_battery and on_battery and level is not None and level <= s.battery_level else ""
+        before, self.hold = self.hold, why
+        if why and not before:
+            for t in running:
+                if t.lost_if_stopped:  # (it would start over: it goes on)
+                    continue
+                t.request_stop(Status.QUEUED)
+                t.force_start, t.wanted = False, True  # it goes on by itself afterwards
+            self.emit("hold", why)
+        elif before and not why:
+            self.emit("hold_over", before)
+            self.wake()
 
     def _start(self, t: DownloadTask) -> None:
         self._counted[t.id] = t.downloaded  # what it has so far is already counted (or came before)
@@ -749,6 +976,9 @@ class DownloadManager:
                 "queues_running": sorted(self.running_queues),
                 "tasks": [t.to_dict() for t in tasks],
             }
+            left = self._leftovers + [p for g in list(self.removed) for _, t, _ in g.tasks for p in (t.part_path, t.pieces_folder)]
+            if left:  # (to clear up after a crash)
+                data["leftovers"] = protect_secret(json.dumps(left))
             try:
                 atomic_write_json(self.state_path, data)
             except OSError as e:

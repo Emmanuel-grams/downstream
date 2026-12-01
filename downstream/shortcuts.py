@@ -19,12 +19,14 @@ from .com import ComPtr as _Com
 from .com import create_instance
 from .winapi import IS_WINDOWS, launch_target
 
+custom_icon = ""  # an icon of its own colours, for the shortcuts made from now on (see ui/appicon.py)
 PLACES = ("desktop", "start_menu")
 DESCRIPTION = "Download manager"
 
 _FOLDER_IDS = {
     "desktop": "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}",  # FOLDERID_Desktop (follows OneDrive redirection)
     "start_menu": "{A77F5D77-2E2B-44C3-A6A2-ABA601054A51}",  # FOLDERID_Programs
+    "pinned": "{9E3995AB-1F9C-4F13-B827-48B24B6C7174}",  # FOLDERID_UserPinned
 }
 
 if IS_WINDOWS:
@@ -109,6 +111,20 @@ def read_shortcut(path: Path) -> tuple[str, str] | None:
         return None
 
 
+def set_icon(path: Path, icon: str) -> bool:
+    """Change a shortcut's icon, and nothing else about it. False if it has that one already."""
+    with _Apartment(), _shell_link() as link:
+        with link.query(_IID_PERSIST_FILE) as file:
+            file.call(5, (_W, wintypes.DWORD), str(path), 0)  # Load, STGM_READ
+            now, index = ctypes.create_unicode_buffer(32768), ctypes.c_int()
+            link.call(16, (_WBUF, ctypes.c_int, ctypes.POINTER(ctypes.c_int)), now, len(now), ctypes.byref(index))  # GetIconLocation
+            if now.value and _same(now.value, icon) and not index.value:
+                return False
+            link.call(17, (_W, ctypes.c_int), icon, 0)
+            file.call(6, (_W, wintypes.BOOL), str(path), True)  # Save
+    return True
+
+
 # --------------------------------------------------------------------------- Downstream's own shortcuts
 
 def folder(place: str) -> Path:
@@ -138,12 +154,9 @@ def _same(a: str, b: str) -> bool:
     return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
 
 
-def has_shortcut(place: str) -> bool:
-    """True if the shortcut exists and starts this copy of Downstream (not one that was moved)."""
-    try:
-        found = read_shortcut(shortcut_path(place))
-    except OSError:
-        return False
+def is_ours(path: Path) -> bool:
+    """It starts this copy of Downstream."""
+    found = read_shortcut(path)
     if not found:
         return False
     target, args = found
@@ -151,15 +164,43 @@ def has_shortcut(place: str) -> bool:
     return _same(target, want_target) and args.strip().replace('"', "") == want_args.replace('"', "")
 
 
+def has_shortcut(place: str) -> bool:
+    """True if the shortcut exists and starts this copy of Downstream (not one that was moved)."""
+    try:
+        return is_ours(shortcut_path(place))
+    except OSError:
+        return False
+
+
+def our_links() -> list[Path]:
+    """The shortcuts that start this copy: on the desktop, in the Start menu, and pinned to the taskbar or Start."""
+    found = []
+    for place in PLACES:
+        try:
+            found.append(shortcut_path(place))
+        except OSError:
+            pass
+    try:
+        for name in ("TaskBar", "StartMenu"):
+            found += sorted((folder("pinned") / name).glob("*.lnk"))
+    except OSError:
+        pass
+    return [p for p in found if is_ours(p)]
+
+
+def usual_icon() -> str:
+    """Where the program's own icon is."""
+    if getattr(sys, "frozen", False):
+        return _ours()[0]
+    return str(Path(__file__).resolve().parent.parent / "assets" / "downstream.ico")
+
+
 def set_shortcut(place: str, enabled: bool) -> None:
     path = shortcut_path(place)
     if enabled:
         exe, args = _ours()
-        if getattr(sys, "frozen", False):
-            icon, workdir = exe, str(Path(exe).parent)
-        else:
-            root = Path(__file__).resolve().parent.parent
-            icon, workdir = str(root / "assets" / "downstream.ico"), str(root)
+        workdir = str(Path(exe).parent) if getattr(sys, "frozen", False) else str(Path(__file__).resolve().parent.parent)
+        icon = custom_icon if custom_icon and os.path.isfile(custom_icon) else usual_icon()
         write_shortcut(path, exe, args, workdir, icon, DESCRIPTION, APP_ID)
     elif has_shortcut(place):
         path.unlink()  # only ever remove a shortcut that points at us

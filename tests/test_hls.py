@@ -578,6 +578,9 @@ class StreamTests(EngineTestCase):
         task, whole = self.paused_midway()
         self.assertTrue(os.path.isdir(task.pieces_folder))
         self.mgr.remove([task])
+        time.sleep(0.3)
+        self.assertTrue(os.path.exists(task.part_path), "it can be put back for a while")
+        self.mgr.forget_removed()
         deadline = time.monotonic() + 10
         while os.listdir(task.folder) and time.monotonic() < deadline:
             time.sleep(0.05)

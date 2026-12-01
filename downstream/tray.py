@@ -104,6 +104,7 @@ WM_NULL, WM_DESTROY, WM_CLOSE, WM_TIMER = 0x0000, 0x0002, 0x0010, 0x0113
 WM_CONTEXTMENU, WM_LBUTTONUP, WM_RBUTTONUP = 0x007B, 0x0202, 0x0205
 WM_APP = 0x8000
 _WM_TRAY = WM_APP + 1  # the icon's mouse messages
+_WM_ICON = WM_APP + 3  # it has another picture
 _WM_REFRESH = WM_APP + 2  # new tooltip text
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x1, 0x2, 0x4
@@ -144,8 +145,10 @@ def icon_file() -> Path:
 
 
 class TrayIcon:
-    def __init__(self, tooltip: str, on_command: Callable[[str], None]):
+    def __init__(self, tooltip: str, on_command: Callable[[str], None], icon: str = ""):
+        """icon: an .ico file ("": the program's own)."""
         self._tip = tooltip
+        self._icon_path = icon
         self._on_command = on_command
         # Written by the UI thread, read here when the menu opens (one dict swap, so no lock).
         self.state: dict = {}
@@ -180,6 +183,12 @@ class TrayIcon:
             self._tip = text
             if self._hwnd is not None:
                 self._u.PostMessageW(self._hwnd, _WM_REFRESH, 0, 0)
+
+    def set_icon(self, path: str) -> None:
+        if path != self._icon_path:
+            self._icon_path = path
+            if self._hwnd is not None:
+                self._u.PostMessageW(self._hwnd, _WM_ICON, 0, 0)
 
     # ------------------------------------------------------------------ tray thread
 
@@ -222,11 +231,11 @@ class TrayIcon:
 
     def _load_icon(self):
         size = self._u.GetSystemMetrics(49) or 16  # SM_CXSMICON: the tray's icon size at this DPI
-        path = icon_file()
-        if path.is_file():
-            h = self._u.LoadImageW(None, str(path), 1, size, size, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
-            if h:
-                return h
+        for path in (Path(self._icon_path) if self._icon_path else None, icon_file()):
+            if path is not None and path.is_file():
+                h = self._u.LoadImageW(None, str(path), 1, size, size, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
+                if h:
+                    return h
         return self._u.LoadIconW(None, ctypes.c_void_p(32512))  # IDI_APPLICATION
 
     def _data(self, flags: int) -> "NOTIFYICONDATAW":
@@ -251,13 +260,20 @@ class TrayIcon:
             if msg == _WM_TRAY:
                 event = lparam & 0xFFFF
                 if event == WM_LBUTTONUP:
-                    self._send("show")
+                    self._send("click")
                 elif event in (WM_RBUTTONUP, WM_CONTEXTMENU):
                     self._menu(hwnd)
                 return 0
             if msg == _WM_REFRESH:
                 if self.added:
                     self._s.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self._data(NIF_TIP)))
+                return 0
+            if msg == _WM_ICON:
+                old, self._hicon = self._hicon, self._load_icon()
+                if self.added:
+                    self._s.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self._data(NIF_ICON)))
+                if old:
+                    self._u.DestroyIcon(old)
                 return 0
             if msg == WM_TIMER and wparam == _RETRY_TIMER:
                 self._add()

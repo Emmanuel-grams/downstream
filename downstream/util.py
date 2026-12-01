@@ -16,22 +16,38 @@ PART_SUFFIX = ".dspart"
 _UNITS = ("B", "KB", "MB", "GB", "TB", "PB")
 
 
-def human_size(n: int | float | None, precision: int = 1) -> str:
+_step = 1024  # (Settings > Appearance: sizes by 1024, as Windows shows them, or by 1000; speeds in bytes or bits)
+_bits = False
+
+
+def set_units(sizes: str = "1024", speeds: str = "bytes") -> None:
+    global _step, _bits
+    _step, _bits = 1000 if sizes == "1000" else 1024, speeds == "bits"
+
+
+def human_size(n: int | float | None, precision: int = 1, step: int = 0) -> str:
+    """step: what a unit is of the one below it (0: as it's set; 1024 for what's typed in again)."""
     if n is None or n < 0:
         return "Unknown"
-    value = float(n)
+    value, step = float(n), step or _step
     for unit in _UNITS:
-        if value < 1024 or unit == _UNITS[-1]:
+        if value < step or unit == _UNITS[-1]:
             if unit == "B":
                 return f"{int(value)} B"
             return f"{value:.{precision}f} {unit}"
-        value /= 1024
+        value /= step
     return f"{value:.{precision}f} PB"  # pragma: no cover
 
 
 def human_speed(bps: float | None) -> str:
     if not bps or bps <= 0:
         return ""
+    if _bits:  # (counted by 1000, as internet connections are sold)
+        value = bps * 8.0
+        for unit in ("b/s", "Kb/s", "Mb/s", "Gb/s"):
+            if value < 1000 or unit == "Gb/s":
+                return f"{int(value)} {unit}" if unit == "b/s" else f"{value:.1f} {unit}"
+            value /= 1000
     return f"{human_size(bps)}/s"
 
 

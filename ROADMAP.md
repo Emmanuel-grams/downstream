@@ -7,8 +7,6 @@ Plans that are agreed but not started, and work that's parked. Newest first.
 Features left out of the 1.15–1.19 run because each needs something installed, a decision, or trying on real
 sites. Rough sizes from the planning list.
 
-- **Drag and drop** (links and files onto the window): Tk has no drop support of its own. Either a small
-  package (tkinterdnd2, which brings a DLL) or Windows' OLE drop interface by hand; then trying it from Comet.
 - **Video from web pages:** yt-dlp and ffmpeg (and Deno, which yt-dlp now wants for some sites). About 100 MB
   more, or a separate download, which ends the one-file design. Your call on how it's shipped.
   (Since 1.28 unprotected `.m3u8` streams are downloaded as they are, given their playlist's address: `engine/hls.py`,
@@ -40,7 +38,7 @@ Since 1.19.0 the interface's text can come from translation tables, but no trans
   `N_()` marks text written down before a language is chosen. Values go in after the lookup, so a
   translation can reorder them.
 - Tables are `downstream/locales/<code>.json`. `python -m tools.strings` writes `_template.json` with every
-  text (184 so far), and reports for each table what's missing, what's no longer used, and any `{value}`
+  text, and reports for each table what's missing, what's no longer used, and any `{value}`
   that doesn't match the English. The tests run the same check.
 - Settings > General gets a Language choice (Same as Windows, or a language) once there's a table besides
   English; it takes effect when Downstream starts again. The build carries every table.

@@ -11,7 +11,7 @@ from tkinter import font as tkfont
 from tkinter import ttk
 
 from .. import winapi
-from . import fx
+from . import accents, fx
 from .access import Access, colors
 
 LOOKS = ("modern", "legacy")
@@ -169,6 +169,7 @@ GLYPHS = {
     "warning": "", "info": "", "download": "", "video": "", "music": "",
     "document": "", "package": "", "apps": "", "picture": "", "page": "",
     "all": "", "queue": "", "speed": "", "menu": "", "clear": "",
+    "undo": "\ue7a7", "chart": "\ue9d2", "window": "\ue737", "keyboard": "\ue765",
     "lock": "\ue72e", "shield": "\uea18", "paint": "\ue790", "person": "\ue776",
     "paused": "", "done": "", "failed": "", "active": "", "copy": "",
 }
@@ -179,6 +180,7 @@ FALLBACK_GLYPHS = {
     "down": "▼", "refresh": "↻", "search": "⌕", "globe": "◍", "check": "✓", "error": "✕", "warning": "!",
     "info": "i", "download": "↓", "video": "▶", "music": "♪", "document": "▤", "package": "▦",
     "apps": "▣", "picture": "▨", "page": "▯", "all": "≡", "queue": "☰", "speed": "»", "menu": "☰",
+    "undo": "↶", "chart": "▤", "window": "▢", "keyboard": "⌨",
     "lock": "⚿", "shield": "⛉", "paint": "◑", "person": "☺", "clear": "✕", "paused": "॥", "done": "✓", "failed": "✕", "active": "↓", "copy": "⎘", "chevron": "›",
 }
 
@@ -199,10 +201,18 @@ def _over(dst: bytes | bytearray, src: bytes | bytearray) -> bytearray:
     return out
 
 
+# How tall the list's rows are, in each look (and how the settings call them).
+ROWS = {"modern": {"compact": 29, "normal": 36, "roomy": 44}, "legacy": {"compact": 23, "normal": 28, "roomy": 36}}
+
+
 class Theme:
-    def __init__(self, root: tk.Tk, name: str = "dark", look: str = "modern", access: Access = Access()):
+    def __init__(self, root: tk.Tk, name: str = "dark", look: str = "modern", access: Access = Access(),
+                 accent: str = "default", density: str = "normal", accent_icon: bool = True):
         self.root = root
         self.access = access
+        self.accent_icon = accent_icon  # the app's icon is in those colours too
+        self.accent = accent if accents.valid(accent) else "default"  # a set of colours (see accents.py)
+        self.density = density if density in ROWS["modern"] else "normal"
         self.name = name if name in PALETTES else "dark"
         self.look = look if look in LOOKS else "modern"
         self._set_colors()
@@ -253,13 +263,22 @@ class Theme:
 
     def _set_colors(self) -> None:
         self.legacy = colors(PALETTES[self.name], self.name, "legacy", self.access)
-        self.c = colors((MODERN_PALETTES if self.look == "modern" else PALETTES)[self.name], self.name, self.look,
-                        self.access)
+        palette = (MODERN_PALETTES if self.look == "modern" else PALETTES)[self.name]
+        if self.accent != "default" and not self.access.contrast:
+            palette = {**palette, **accents.colours(self.accent, palette, self.dark, self.modern)}
+        self.c = colors(palette, self.name, self.look, self.access)
         c = self.c
         self.gradient = fx.Gradient([c.get("grad_a", c["accent"]), c.get("grad_b", c["accent"]),
                                      c.get("grad_c", c["accent_hover"])])
         # The same colours as a loop, for things that slide along forever.
         self.flow = fx.Gradient(self.gradient.stops, cyclic=True)
+
+    @property
+    def logo_stops(self):
+        """The app's icon's colours, as three stops (None for its own)."""
+        if not self.accent_icon or self.accent == "default" or self.access.contrast:
+            return None
+        return accents.icon_stops(self.accent)
 
     @property
     def dark(self) -> bool:
@@ -293,13 +312,18 @@ class Theme:
         if callback in self._listeners:
             self._listeners.remove(callback)
 
-    def switch(self, name: str | None = None, look: str | None = None, access: Access | None = None) -> None:
+    def switch(self, name: str | None = None, look: str | None = None, access: Access | None = None,
+               accent: str | None = None, density: str | None = None, accent_icon: bool | None = None) -> None:
+        if accent_icon is not None:
+            self.accent_icon = accent_icon
         name = name if name in PALETTES else self.name
         look = look if look in LOOKS else self.look
         access = self.access if access is None else access
-        if name == self.name and look == self.look and access == self.access:
+        accent = accent if accent and accents.valid(accent) else self.accent
+        density = density if density in ROWS["modern"] else self.density
+        if (name, look, access, accent, density) == (self.name, self.look, self.access, self.accent, self.density):
             return
-        self.name, self.look, self.access = name, look, access
+        self.name, self.look, self.access, self.accent, self.density = name, look, access, accent, density
         self._set_colors()
         self.apply()
         for cb in list(self._listeners):
@@ -477,7 +501,7 @@ class Theme:
 
         style.configure(
             "Treeview", background=c["surface"], fieldbackground=c["surface"], foreground=c["text"],
-            bordercolor=c["surface"], lightcolor=c["surface"], darkcolor=c["surface"], rowheight=px(28),
+            bordercolor=c["surface"], lightcolor=c["surface"], darkcolor=c["surface"], rowheight=px(ROWS["legacy"][self.density]),
             font=f["base"],
         )
         style.map("Treeview", background=[("selected", c["select"])], foreground=[("selected", c["text"])])
@@ -793,7 +817,7 @@ class Theme:
         style.configure("Sash", sashthickness=px(3))  # (between the cards, whose shadows make up the rest of the gap)
 
         # ---- the download list: taller rows, quieter headings
-        style.configure("Treeview", rowheight=px(36))
+        style.configure("Treeview", rowheight=px(ROWS["modern"][self.density]))
         style.configure("Treeview.Heading", padding=(px(4), px(7)), foreground=c["muted"])
         style.map("Treeview.Heading", foreground=[("active", c["text"])])
         # The headings stand a little proud of the rows: a band that's lighter at the top, with a hairline

@@ -1501,7 +1501,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(app.settings.login_for("http://localhost/x")["user"], "zed", "remembered")
 
         s = self.open_settings(app, "logins")
-        self.assertEqual(s.notebook.tab("current", "text"), "Logins")
+        self.assertEqual(s.notebook.tab("current", "text"), "Sites and logins")
         self.assertEqual(set(s.logins_list.get_children()), {"127.0.0.1", "localhost"})
         with mock.patch.object(dialogs.LoginDialog, "show", lambda self, **kw: ("files.example.com", "amy", "x", False, "")):
             s._add_login()
@@ -1755,16 +1755,17 @@ class WindowTests(unittest.TestCase):
                 app = self.make(look=look)
                 d = self.open_settings(app, "general")
                 labels = [d.notebook.tab(t, "text") for t in d.notebook.tabs()]
-                self.assertEqual(labels, ["General", "Downloads", "Appearance", "Accessibility", "Connection", "Limits",
-                                          "Privacy", "Logins", "Browser", "Scheduler", "Advanced", "Updates", "About"])
-                self.assertEqual(list(d.nav.items), [label.lower() for label in labels], "listed down the side")
+                self.assertEqual(labels, ["General", "Downloads", "Appearance", "Window", "Accessibility", "Connection", "Limits",
+                                          "Privacy", "Sites and logins", "Browser", "Scheduler", "Advanced", "Updates", "About"])
+                self.assertEqual(list(d.nav.items), [label.lower().replace("sites and ", "") for label in labels],
+                                 "listed down the side")
                 self.assertEqual(str(d.notebook.cget("style")), "Bare.TNotebook")
-                d.notebook.select(4)
+                d.notebook.select(5)
                 self.pump(0.5)
                 self.assertEqual((d.nav.current, d.page_title.cget("text")), ("connection", "Connection"))
                 d.nav.on_select("about")
                 self.pump(0.5)
-                self.assertEqual((d.notebook.index("current"), d.nav.current), (12, "about"))
+                self.assertEqual((d.notebook.index("current"), d.nav.current), (13, "about"))
                 # every page is all there: nothing cut off by the window's size
                 room = d.notebook.winfo_height(), d.notebook.winfo_width()
                 for i, label in enumerate(labels):

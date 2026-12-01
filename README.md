@@ -219,6 +219,25 @@ switch between them.
   Addresses other than web and FTP ones (such as magnet links) are passed over.
 
 **Organising**
+- **Undo a removal** (Ctrl+Z, or Downloads > Undo): what's removed from the list can be put back for 10 minutes, and goes on
+  from where it was. Its unfinished part is kept that long, then deleted. Deleted files go to the Recycle Bin (Settings >
+  Downloads).
+- **Retry all failed** (Ctrl+Shift+R): every failed download is tried again as soon as there's room, whether or not its queue
+  is running.
+- **Start at a set time:** a download can start by itself at a time up to a week away (Later… when adding it, or its
+  right-click menu), whether or not its queue is running. If the time passes while Downstream is closed or the PC asleep, it
+  stays paused and says so.
+- **Rules for sites** (Settings > Sites and logins): a site's own folder, number of connections, speed limit, queue, and how
+  many of its downloads run at the same time. They cover its subdomains too; the closest rule counts. The Add window fills
+  them in, to see and change.
+- **Drag and drop:** links, `.url` shortcuts, text files of links and Metalink files dropped on the window are added. Rows
+  can be dragged to another place in the queue (while the list is in queue order).
+- **Waiting meanwhile** (Settings > Limits): the queues can wait while the internet connection is metered, or while this PC
+  runs on a battery that's down to a level you choose. They go on by themselves afterwards. A download you resume yourself
+  goes all the same, and one that would have to start over isn't stopped.
+- **Backups** (File > Back up): the settings and the download list in one file. One kind is for this Windows account only:
+  everything, logins too, encrypted so that nobody else can read it. The other is for another PC: plain text, without logins,
+  cookies, folders or the proxy. Restoring adds what isn't in the list, the unfinished ones paused.
 - A queue with a limit on how many downloads run at once, reordering (Ctrl+Up/Down), "Download
   now" and "Add to queue".
 - The queue is stopped when Downstream opens: downloads that were running wait in it, with a note saying so, until you
@@ -230,7 +249,8 @@ switch between them.
   menu); the sidebar then lists the queues, with their counts. Removing a queue moves its downloads
   to the main queue.
 - Category folders (Video, Music, Documents, Compressed, Programs, Images, Other), a filter
-  sidebar, search, and sortable columns.
+  sidebar, search, and sortable columns. **Categories** (Settings > Downloads) changes their file types and folders, and adds
+  your own. Inside those, downloads can be sorted by site or month too.
 - Batch add with patterns: `https://site.com/photo[001-120].jpg`, `disc[a-d].iso`,
   `part[0-100:10]`. You can also import or export links as text files.
 - **Grab links from a page** (File menu, or Ctrl+G): give it a web page's address and it lists every
@@ -239,6 +259,20 @@ switch between them.
   deep (at most 200 pages). Pick the files you want, and they go to the Batch window with their
   page as the Referer. A login saved for the site is used to read its pages. It sees what's in the
   page's HTML: links a page builds with JavaScript can't be found this way.
+
+**Making it your own** (in either look)
+- **Colours** (Settings > Appearance): seven sets, Windows' accent colour, or any colour. Text stays readable with every one.
+  Notifications keep theirs. The app's icon takes the colours too (unless you turn that off): in the window and on the taskbar,
+  in the notification area, on its shortcuts and taskbar pin, in Settings > Apps, and inside Downstream. The program files
+  themselves keep the usual icon.
+- **The window** (Settings > Window, and the View menu): how tall the rows are, which columns the list has (also by
+  right-clicking its headings; Site, Category, Queue, Folder and Finished are there to add), which buttons the toolbar has and
+  whether they have captions, the sidebar, its categories and numbers, the status bar and what's in it, progress in the
+  window's title, what's shown first, and what double-clicking, minimizing and the tray icon do.
+- **Keyboard shortcuts** (Help > Keyboard shortcuts): change any of them, or turn it off.
+- **Notifications** (Settings > General): which corner they appear in, their sounds (Windows', a .wav file, or none, for
+  finished and failed downloads each), and none while something is full screen.
+- **Numbers** (Settings > Appearance): speeds in bytes or bits, sizes by 1024 or 1000.
 
 **Convenience**
 - A scheduler that starts or stops the queue at set times on chosen days. When everything is
@@ -335,7 +369,7 @@ switch between them.
       - Labels that change, such as Start queue and Stop queue or Pause and Download again, fade
         from one to the other. A button that needs a different width grows or shrinks smoothly.
       - Actions that show nothing else, such as copying an address, say so in the status bar for a
-        moment ("âœ“ Copied the address"). Notifications are kept for news.
+        moment ("✓ Copied the address"). Notifications are kept for news.
       - In dialogs, the line under the chosen tab glides to the tab you pick, and a tick draws
         itself into a check box.
     - Everything moves to one set of timings, so the whole app moves alike.
@@ -575,7 +609,7 @@ Unfinished downloads sit next to their final name as `name.ext.dspart`.
 python -m unittest discover -s tests -t .
 ```
 
-There are 588 tests. Most run against a local test server that imitates difficult servers: no
+There are 656 tests. Most run against a local test server that imitates difficult servers: no
 range support (or a wrong idea of it), no length, dropped connections, a cap on connections, throttling,
 connections that go silent, redirects, `Content-Disposition`, files with no name, and files that change
 between pause and resume. The security tests check:

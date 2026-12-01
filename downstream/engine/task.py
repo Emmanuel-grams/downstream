@@ -265,6 +265,7 @@ class DownloadTask:
         "size", "resumable", "etag", "last_modified", "content_type", "created",
         "completed_at", "name_locked", "folder_auto", "file_complete", "active_seconds",
         "when_done", "when_done_target", "queue", "sequential", "problem", "login_saved", "quality", "stream",
+        "start_at",
     )
     # (these too, unless it's saved for other PCs to read: see to_dict)
     NAMES = ("folder", "filename", "category", "auth_user", "auth_key", "checksum_value", "checksum_actual", "etag",
@@ -306,6 +307,8 @@ class DownloadTask:
         self.queue = ""  # the queue it waits in: "" for the main one, else a queue's id (Settings.queues)
         # Downloaded from the start onwards (in small pieces, taken in order) so it can be previewed.
         self.sequential = False
+        self.start_at = 0.0  # when it starts by itself (time.time()), 0 if it doesn't
+        self.wanted = False  # (runtime) it starts as soon as there's room, whether or not its queue is running
         # A stream of pieces (see streams.py): which of its qualities (by bits a second, 0 for the best), and how far it is.
         self.quality = 0
         self.stream: dict | None = None
@@ -556,7 +559,8 @@ class DownloadTask:
         self._wake = threading.Event()
         self._stop_status = Status.PAUSED
         self.resume_after_stop = False
-        self.force_start = False
+        self.force_start = self.wanted = False
+        self.start_at = 0.0
         self._bad_mirrors = set()  # (each run gives every mirror another chance)
         self.error = self.problem = ""
         self.attempt = 0
@@ -1382,6 +1386,8 @@ class DownloadTask:
         task.segments = [Segment(int(a), None if b is None else int(b), int(p)) for a, b, p in data.get("segments", [])]
         task.downloaded = sum(s.pos - s.start for s in task.segments)
         task.stream = streams.restored(task.stream)
+        if not isinstance(task.start_at, (int, float)) or isinstance(task.start_at, bool) or not 0 <= task.start_at < 1e11:
+            task.start_at = 0.0
         if not isinstance(task.quality, int):
             task.quality = 0
         if task.stream:

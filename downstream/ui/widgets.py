@@ -68,15 +68,16 @@ class ToolButton(Fading, tk.Frame):
     """Icon above a short caption, flat, with hover, pressed and disabled states."""
 
     def __init__(self, master, theme: Theme, glyph: str, text: str, command: Callable, tooltip: str = "",
-                 bg_key: str = "bg"):
+                 bg_key: str = "bg", caption: bool = True):
         super().__init__(master, cursor="hand2")
         self.theme, self.command, self.bg_key = theme, command, bg_key
         self._enabled = True
         self._hover = self._down = False
         self.icon = tk.Label(self, text=theme.glyph(glyph), font=theme.fonts["icon"])
         self.caption = tk.Label(self, text=text, font=theme.fonts["small"])
-        self.icon.pack(padx=theme.px(10), pady=(theme.px(6), 0))
-        self.caption.pack(padx=theme.px(8), pady=(theme.px(1), theme.px(5)))
+        self.icon.pack(padx=theme.px(10), pady=(theme.px(6), 0 if caption else theme.px(6)))
+        if caption:
+            self.caption.pack(padx=theme.px(8), pady=(theme.px(1), theme.px(5)))
         for w in (self, self.icon, self.caption):
             w.bind("<Enter>", self._enter)
             w.bind("<Leave>", self._leave)
@@ -446,9 +447,13 @@ class ToastManager:
         self.seconds = 0  # how long they stay: 0 as usual, -1 until closed
         self.still = False  # they appear at once, rather than fade in
         self.speak: Callable[[str, str], None] | None = None  # given the title and message of each
+        self.corner = "br"  # where they appear: bottom or top, right or left (Settings > General)
+        self.quiet = False  # none while something is full screen
 
     def show(self, title: str, message: str, kind: str = "info", actions: list[tuple[str, Callable]] | None = None,
              duration: int = 6000):
+        if self.quiet and winapi.busy_screen():
+            return
         c, px, f = self.theme.legacy, self.theme.px, self.theme.toast_fonts
         win = tk.Toplevel(self.root)
         win.withdraw()
@@ -538,16 +543,15 @@ class ToastManager:
     def _layout(self):
         px = self.theme.px
         area = winapi.work_area()
-        if area:
-            right, bottom = area[2], area[3]
-        else:
-            right, bottom = self.root.winfo_screenwidth(), self.root.winfo_screenheight() - px(48)
-        y = bottom - px(12)
+        left, top, right, bottom = area or (0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight() - px(48))
+        down, on_left = self.corner.startswith("t"), self.corner.endswith("l")
+        y = top + px(12) if down else bottom - px(12)
         for win in reversed(self.toasts[-4:]):
             w, h = win._size
-            y -= h
-            win.geometry(f"{w}x{h}+{right - w - px(12)}+{y}")
-            y -= px(8)
+            if not down:
+                y -= h
+            win.geometry(f"{w}x{h}+{left + px(12) if on_left else right - w - px(12)}+{y}")
+            y += h + px(8) if down else -px(8)
         for win in self.toasts[:-4]:
             self._close(win)
 

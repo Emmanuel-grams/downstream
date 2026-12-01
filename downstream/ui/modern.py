@@ -109,14 +109,14 @@ def tile_image(master, size: int, radius: float, gradient: fx.Gradient) -> tk.Ph
     return fx.photo(master, size, size, rows)
 
 
-def logo_image(master, size: int, part: str = "all", alpha: float = 1.0) -> tk.PhotoImage:
-    """The logo (or its "shaft" or "planes", for the startup animation), on nothing."""
-    return fx.photo(master, size, size, logo.rgba_rows(size, part, alpha=alpha))
+def logo_image(master, size: int, part: str = "all", alpha: float = 1.0, stops=None) -> tk.PhotoImage:
+    """The logo (or its "shaft" or "planes", for the startup animation), on nothing. stops: its colours (Theme.logo_stops)."""
+    return fx.photo(master, size, size, logo.rgba_rows(size, part, alpha=alpha, stops=stops))
 
 
 def quiet_logo(master, theme: Theme, size: int) -> tk.PhotoImage:
     """The logo, faded into the surface: shown over an empty list or details pane, so it isn't just text."""
-    return logo_image(master, size, alpha=0.46 if theme.dark else 0.38)
+    return logo_image(master, size, alpha=0.46 if theme.dark else 0.38, stops=theme.logo_stops)
 
 
 def corner_masks(master, radius: int, color: str) -> list[tk.PhotoImage]:
@@ -542,6 +542,7 @@ class HeaderButton:
 
     def __init__(self, header: AuroraHeader, key: str, glyph: str, text: str, command: Callable, tip: str,
                  primary: bool = False):
+        text = text if header.captions else ""
         self.header, self.key, self.text, self.command, self.tip = header, key, text, command, tip
         self.primary = primary  # the toolbar's main button: filled in the accent colour
         self.why: str | Callable[[], str] | None = None  # why it's disabled, said when it's clicked anyway
@@ -573,7 +574,7 @@ class HeaderButton:
             self.header.paint(self)
 
     def set_glyph(self, glyph: str, text: str | None = None) -> None:
-        wanted = (self.header.theme.glyph(glyph), self.wanted[1] if text is None else text)
+        wanted = (self.header.theme.glyph(glyph), self.wanted[1] if text is None or not self.header.captions else text)
         if wanted != self.wanted:  # (called on every refresh: change only on a change)
             self.wanted = wanted
             self.header.swap(self)
@@ -588,7 +589,10 @@ class AuroraHeader(tk.Canvas):
     DRIFT = (22.54, 48.3)
     FLOW = (41.86, 193.2)
 
-    def __init__(self, master, theme: Theme, clock: fx.Clock, reveal: Reveal | None = None):
+    def __init__(self, master, theme: Theme, clock: fx.Clock, reveal: Reveal | None = None, captions: bool = True):
+        self.captions = captions
+        if not captions:
+            self.HEIGHT = 50
         super().__init__(master, height=theme.px(self.HEIGHT), highlightthickness=0, bd=0, bg=theme.c["bg"])
         self.theme, self.clock, self.reveal = theme, clock, reveal
         self.items: list[HeaderButton | None] = []  # None marks a separator
@@ -671,7 +675,7 @@ class AuroraHeader(tk.Canvas):
                 continue
             w = max(f["small"].measure(item.text), f["icon"].measure("")) + px(24)
             item.box = (x, top, x + w, top + bh)
-            item.spots = (x + w / 2, top + bh * 0.40, top + bh * 0.77)
+            item.spots = (x + w / 2, top + bh * (0.40 if self.captions else 0.5), top + bh * 0.77)
             self.coords(item.pill, x, top)
             item.light.place((x, top, x + w, top + bh), px(9))
             self._ensure_pills(w, bh, item.primary)
@@ -2446,7 +2450,7 @@ class Splash:
                                    rnd.randrange(3), rnd.uniform(0, math.tau)))
         # the logo: its folded planes, and the shaft that drops in behind them
         ts = px(84)
-        self._shaft, self._planes = logo_image(cv, ts, "shaft"), logo_image(cv, ts, "planes")
+        self._shaft, self._planes = (logo_image(cv, ts, part, stops=theme.logo_stops) for part in ("shaft", "planes"))
         self.shaft = cv.create_image(cx, cy, image=self._shaft, state="hidden")
         self.planes = cv.create_image(cx, cy, image=self._planes, state="hidden")
         # the name

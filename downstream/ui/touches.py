@@ -160,6 +160,108 @@ class RowGlow:
             self._out(iid)
 
 
+class RowDrag:
+    """Rows dragged up or down the list, to put them in another order. A line shows where they'd go; Esc lets them be."""
+
+    def __init__(self, tree, theme: Theme, why_not, dropped):
+        """why_not(): why they can't be put in another order just now ("" if they can). dropped(rows, the one they go before,
+        or None)."""
+        self.tree, self.theme, self.why_not, self.dropped = tree, theme, why_not, dropped
+        self.rows: tuple = ()
+        self.before: str | None = None
+        self.dragging = self._refused = False
+        self._at: tuple[int, int] | None = None
+        self._alone: str | None = None  # the row that's selected on its own if it turns out to be a click
+        self._line = None
+        self._scroll = None
+        tree.bind("<ButtonPress-1>", self._press, add="+")
+        tree.bind("<B1-Motion>", self._move, add="+")
+        tree.bind("<ButtonRelease-1>", self._release, add="+")
+        tree.bind("<Escape>", lambda e: self.stop(), add="+")
+        tree.bind("<Destroy>", lambda e: self.stop(), add="+")
+
+    def _press(self, e):
+        self.stop()
+        row = self.tree.identify_row(e.y)
+        if not row or self.tree.identify_region(e.x, e.y) not in ("tree", "cell") or e.state & 0x5:  # (Ctrl or Shift select)
+            return None
+        self._at = (e.x, e.y)
+        if row in self.tree.selection() and len(self.tree.selection()) > 1:
+            self._alone = row  # (what's selected stays, to be dragged together)
+            self.tree.focus(row)
+            self.tree.focus_set()
+            return "break"
+        return None
+
+    def _move(self, e):
+        if self._at is None or self._refused:
+            return None
+        if not self.dragging:
+            if abs(e.y - self._at[1]) < self.theme.px(6):
+                return None
+            self.rows = self.tree.selection()
+            if not self.rows or self.why_not(True):
+                self._refused = True
+                return None
+            self.dragging = True
+            self._line = tk.Frame(self.tree, height=max(2, self.theme.px(2)), bg=self.theme.c.get("link", self.theme.c["accent"]))
+            self.tree.configure(cursor="sb_v_double_arrow")
+        self._show(e.y)
+        self._edge(e.y)
+        return "break"
+
+    def _show(self, y: int) -> None:
+        """Where they'd go for the pointer there."""
+        shown = [(row, box) for row in self.tree.get_children() if (box := self.tree.bbox(row))]
+        if not shown:
+            return
+        for row, (x, top, w, h) in shown:
+            if y < top + h / 2:
+                self.before, at = row, top
+                break
+        else:
+            row, (x, top, w, h) = shown[-1]
+            self.before, at = self.tree.next(row) or None, top + h
+        self._line.place(x=0, y=at - 1, relwidth=1)
+        self._line.lift()
+
+    def _edge(self, y: int) -> None:
+        """Held near an edge, the list scrolls."""
+        first = next((box for row in self.tree.get_children() if (box := self.tree.bbox(row))), None)
+        near, height = self.theme.px(22), self.tree.winfo_height()
+        by = -1 if first and y < first[1] + near and self.tree.yview()[0] > 0 else 1 if y > height - near and self.tree.yview()[1] < 1 else 0
+        if self._scroll is not None:
+            self.tree.after_cancel(self._scroll)
+            self._scroll = None
+        if by:
+            self.tree.yview_scroll(by, "units")
+            self._show(y)
+            self._scroll = self.tree.after(90, lambda: self.dragging and self._edge(y))
+
+    def _release(self, e):
+        rows, before, dragged, alone = self.rows, self.before, self.dragging, self._alone
+        self.stop()
+        if dragged:
+            self.dropped(rows, before)
+            return "break"
+        if alone and self.tree.exists(alone):
+            self.tree.selection_set(alone)
+        return None
+
+    def stop(self) -> None:
+        self._at, self._alone, self.rows, self.before = None, None, (), None
+        self.dragging = self._refused = False
+        try:
+            if self._scroll is not None:
+                self.tree.after_cancel(self._scroll)
+            if self._line is not None:
+                self._line.destroy()
+                self.tree.configure(cursor="")
+        except tk.TclError:
+            pass
+        self._line = self._scroll = None
+
+
 class SpeedGraph(tk.Canvas):
     """The last minute's speed, in the status bar: a line with its area filled. Nothing is shown (and no room taken) while
     there's none."""
