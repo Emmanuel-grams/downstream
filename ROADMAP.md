@@ -23,6 +23,8 @@ sites. Rough sizes from the planning list.
 
 ## Design
 
+`design/film/` makes the README's film (`docs/film.webp`) from the app's own windows; `shoot.py` says how.
+
 `design/icons/` holds the nine icon samples of November 2026 (`samples.html`, and each as an SVG) and the script
 that draws them. The one chosen is number 4, Fold: `downstream/ui/logo.py` draws it in the app and
 `tools/make_icons.py` in the icon files. The legacy look keeps the original logo in its window icon and About page.

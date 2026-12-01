@@ -1,6 +1,10 @@
 # Built files: the .exe goes out as a GitHub release, not in the repository
 dist/
 dist-new/
+design/film/frames/
+design/film/snaps/
+design/film/*.webp
+design/film/home_*/
 build/
 .build-venv/
 .python/

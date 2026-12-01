@@ -4,6 +4,15 @@ A download manager for Windows 10/11. It splits each file across several paralle
 pauses and resumes (even after restarting the PC), and runs a queue with a scheduler. It can take over
 your browser's downloads (see [Downloads from your browser](#downloads-from-your-browser)).
 
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/film-still.webp">
+    <img src="docs/film.webp" width="880" alt="A half-minute film of Downstream: pasting a link, which is checked before it starts; a file arriving over eight connections, and the next one starting; choosing a stream's quality; hiding your address; and its modern and legacy looks, dark and light.">
+  </picture>
+  <br>
+  <sub>Downstream's own windows, with sample downloads.</sub>
+</p>
+
 It comes as a single portable program file, `Downstream.exe`, or with an installer, `Downstream-Setup.exe`. Neither needs
 Python. Get the newest from the [releases page](https://github.com/Emmanuel-grams/downstream/releases/latest), or build
 them into `dist\` yourself. Or you can run it from source with Python, which uses only the standard library.
