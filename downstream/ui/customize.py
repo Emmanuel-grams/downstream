@@ -10,7 +10,7 @@ import tkinter as tk
 from tkinter import colorchooser, filedialog, ttk
 from typing import TYPE_CHECKING
 
-from .. import APP_NAME, backup, categories, clock, winapi
+from .. import APP_NAME, backup, categories, clock, dates, install, winapi
 from ..config import site_of
 from . import accents
 from . import keys as keymap
@@ -29,10 +29,11 @@ CORNERS = {"br": "Bottom right", "bl": "Bottom left", "tr": "Top right", "tl": "
 STATUS_ITEMS = {"graph": "Speed graph", "limit": "Speed limit", "queue": "Queue", "version": "Version"}
 SPEED_UNITS = {"bytes": "Bytes (MB/s)", "bits": "Bits (Mb/s)"}
 SIZE_UNITS = {"1024": "By 1024, as Windows shows them", "1000": "By 1000"}
+RETRIES = {0: "No", 15: "After 15 minutes", 30: "After half an hour", 60: "After an hour", 180: "After 3 hours", 720: "After 12 hours"}
 FOLDER_BY = {"none": "Nothing more", "site": "Site", "month": "Month"}
 
 
-def _pick(labels: dict[str, str], text: str, usual: str) -> str:
+def _pick(labels: dict, text: str, usual):
     return next((k for k, label in labels.items() if label == text), usual)
 
 
@@ -72,7 +73,7 @@ class StartAtDialog(Dialog):
         self._twelve = clock.twelve_hour(app.settings.clock)
         self._today = winapi.local_now().date()
         days = [self._today + datetime.timedelta(days=n) for n in range(self.DAYS)]
-        self._days = {("Today" if n == 0 else "Tomorrow" if n == 1 else f"{d:%A}, {d:%B} {d.day}"): d for n, d in enumerate(days)}
+        self._days = {("Today" if n == 0 else "Tomorrow" if n == 1 else dates.on_weekday(d)): d for n, d in enumerate(days)}
         at = datetime.datetime.fromtimestamp(current) if current > time.time() else None
         if at is None:  # (the next whole hour, at least half an hour away)
             at = winapi.local_now().replace(tzinfo=None) + datetime.timedelta(minutes=90)
@@ -256,6 +257,7 @@ class CategoriesDialog(Dialog):
         self.own = {c["name"]: dict(c) for c in own}
         _head(self, "Categories", "Downloads are sorted into these by their file type.")
         self.list = ttk.Treeview(b, columns=("name", "types", "folder"), show="headings", height=9, selectmode="browse")
+        self.list.said = True
         for col, title, width in (("name", "Name", 130), ("types", "File types", 250), ("folder", "Folder", 130)):
             self.list.heading(col, text=title, anchor="w")
             self.list.column(col, width=px(width))
@@ -382,6 +384,88 @@ class NotificationsDialog(Dialog):
         self.destroy()
 
 
+# ---------------------------------------------------------------------------------------- making way
+
+class MeanwhileDialog(Dialog):
+    """When the downloads wait, or go slower. Changes the values given (Settings' names -> variables)."""
+
+    def __init__(self, master, theme, values: dict[str, tk.Variable]):
+        from .dialogs import SPEED_PRESETS
+
+        super().__init__(master, theme, "Waiting and slowing down")
+        self.values, px, b = values, theme.px, self.body
+        self.mine = {name: type(v)(value=v.get()) for name, v in values.items()}
+        _head(self, "Waiting and slowing down", "A download you resume yourself goes all the same.", 3)
+        ttk.Label(b, text="The queues wait", style="Bold.TLabel").grid(row=2, column=0, columnspan=3, sticky="w", pady=(0, px(4)))
+        ttk.Checkbutton(b, text="While the internet connection is metered", variable=self.mine["pause_metered"]).grid(
+            row=3, column=0, columnspan=3, sticky="w", pady=px(2))
+        low = ttk.Frame(b)
+        low.grid(row=4, column=0, columnspan=3, sticky="w", pady=px(2))
+        ttk.Checkbutton(low, text="On battery, once it's down to", variable=self.mine["pause_battery"]).pack(side="left")
+        ttk.Spinbox(low, from_=5, to=95, increment=5, textvariable=self.mine["battery_level"], width=5).pack(side="left", padx=px(8))
+        ttk.Label(low, text="percent").pack(side="left")
+        slow = ttk.Frame(b)
+        slow.grid(row=5, column=0, columnspan=3, sticky="w", pady=(px(14), px(4)))
+        ttk.Label(slow, text="Everything goes no faster than", style="Bold.TLabel").pack(side="left")
+        ttk.Combobox(slow, textvariable=self.mine["yield_speed"], values=SPEED_PRESETS[1:], width=11).pack(side="left", padx=(px(8), 0))
+        ttk.Checkbutton(b, text="While a game, a film or a presentation is full screen", variable=self.mine["yield_screen"]).grid(
+            row=6, column=0, columnspan=3, sticky="w", pady=px(2))
+        ttk.Checkbutton(b, text="While other programs on this PC download", variable=self.mine["yield_others"]).grid(
+            row=7, column=0, columnspan=3, sticky="w", pady=px(2))
+        _foot(self, 8, "OK", self._ok, 3)
+
+    def _ok(self):
+        from .dialogs import parse_speed
+
+        try:
+            if not parse_speed(self.mine["yield_speed"].get()):
+                raise ValueError
+        except ValueError:
+            show_message(self, self.theme, "Waiting and slowing down", "Enter a speed such as 500 KB/s or 2 MB/s.", "warning")
+            return
+        for name, v in self.values.items():
+            v.set(self.mine[name].get())
+        self.result = True
+        self.destroy()
+
+
+# ---------------------------------------------------------------------------------------- a bookmark
+
+# It sends the page it's clicked on to Downstream, which asks before it downloads (see install.parse_link).
+BOOKMARK = "javascript:void(location.href='downstream://add?url='+encodeURIComponent(location.href))"
+
+
+class BookmarkDialog(Dialog):
+    def __init__(self, master, app: "App"):
+        super().__init__(master, app.theme, "A bookmark")
+        self.app, px, b = app, app.theme.px, self.body
+        _head(self, "A bookmark", "One click in any browser sends the page you're on, or the file it shows, to Downstream's Add "
+                                  "window. It needs no extension, and sees nothing until you click it.")
+        b.columnconfigure(1, weight=1)
+        for n, text in enumerate(("Copy its address with the button below.",
+                                  "In your browser, add a bookmark to the bookmarks bar: right-click the bar, then Add page.",
+                                  "Give it a name such as “Send to Downstream”, and paste the address over the one that's there."), 1):
+            ttk.Label(b, text=f"{n}.", style="Muted.TLabel").grid(row=1 + n, column=0, sticky="nw", padx=(0, px(8)), pady=px(3))
+            ttk.Label(b, text=text, justify="left", wraplength=px(410)).grid(row=1 + n, column=1, sticky="w", pady=px(3))
+        usable = install.is_installed_copy()
+        ttk.Label(b, style="Small.TLabel", justify="left", wraplength=px(440), text=(
+            "The browser asks before it opens Downstream, the first time at least." if usable else
+            "Only the installed copy of Downstream opens such links: get it with Help > Get the installer.")).grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(px(8), 0))
+        buttons = ttk.Frame(b)
+        buttons.grid(row=6, column=0, columnspan=2, sticky="e", pady=(px(16), 0))
+        make_button(buttons, text="Close", command=self.cancel).pack(side="left")
+        self.copy = make_button(buttons, text="Copy its address", style="Accent.TButton", command=self._copy)
+        self.copy.pack(side="left", padx=(px(8), 0))
+        order_buttons(app.theme, buttons)
+
+    def _copy(self):
+        self.clipboard_clear()
+        self.clipboard_append(BOOKMARK)
+        self.app._last_clip = BOOKMARK
+        self.copy.configure(text="Copied")
+
+
 # ---------------------------------------------------------------------------------------- choosing from a list
 
 class TickDialog(Dialog):
@@ -426,6 +510,7 @@ class KeysDialog(Dialog):
         self._asking = ""
         _head(self, "Keyboard shortcuts", "Choose one and press Change, then the new keys.")
         self.list = ttk.Treeview(b, columns=("what", "keys"), show="headings", height=10, selectmode="browse")
+        self.list.said = True
         self.list.heading("what", text="What it does", anchor="w")
         self.list.heading("keys", text="Keys", anchor="w")
         self.list.column("what", width=px(330))
@@ -476,6 +561,9 @@ class KeysDialog(Dialog):
             return "break"
         if not keymap.valid(keys):
             self.note.configure(text=f"{keys} can't be used. Use Ctrl or Alt with a key, or F1 to F12.")
+            return "break"
+        if not keymap.allowed(self._asking, keys):
+            self.note.configure(text="For any program, use two of Ctrl, Alt and Shift with a key: Ctrl+Alt+D, say.")
             return "break"
         self._set(keys, self._asking)
         return "break"
@@ -556,7 +644,7 @@ class RestoreDialog(Dialog):
         self.app, self.data, px, b = app, data, app.theme.px, self.body
         self.tasks = backup.tasks_from(data, app.manager)
         made = datetime.datetime.fromtimestamp(data["made"]) if data["made"] else None
-        when = f"Made on {made:%B} {made.day}, {made.year}, by Downstream {str(data.get('version', ''))[:20]}." if made else ""
+        when = f"Made on {dates.long(made)}, by Downstream {str(data.get('version', ''))[:20]}." if made else ""
         _head(self, "Restore a backup", when)
         self.settings_var, self.tasks_var = tk.BooleanVar(value=True), tk.BooleanVar(value=bool(self.tasks))
         ttk.Checkbutton(b, text="The settings, in place of the ones now", variable=self.settings_var).grid(row=2, column=0, sticky="w", pady=px(2))
@@ -719,6 +807,7 @@ def save(d, s) -> None:
         setattr(s, name, d.notify[name].get())
     s.quiet_fullscreen = bool(d.notify["quiet_fullscreen"].get())
     for name in ("toolbar_text", "show_sidebar", "sidebar_categories", "sidebar_counts", "show_statusbar", "title_progress",
-                 "minimize_to_tray", "delete_to_bin", "pause_metered", "pause_battery", "accent_icon"):
+                 "minimize_to_tray", "drop_window", "delete_to_bin", "pause_metered", "pause_battery", "accent_icon", "test_archives",
+                 "find_checksums", "yield_screen", "yield_others"):
         if name in d.v:
             setattr(s, name, bool(d.v[name].get()))

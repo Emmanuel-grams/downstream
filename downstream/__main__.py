@@ -10,7 +10,7 @@ import sys
 import threading
 from pathlib import Path
 
-from . import APP_NAME, VERSION, install, updates, winapi
+from . import APP_NAME, VERSION, commands, install, updates, winapi
 from .config import Settings, data_dir
 from .engine import DownloadManager, sftp
 from .integration.pairing import load_or_create_key
@@ -40,7 +40,26 @@ def _command(args) -> dict | None:
         path = getattr(args, name)
         if path:
             return {"command": name, "path": os.path.abspath(path)}
+    for name in ("start_queue", "stop_queue"):
+        if getattr(args, name) is not None:
+            return {"command": name, "path": getattr(args, name)[:100]}
     return None
+
+
+class _Parser(argparse.ArgumentParser):
+    """Downstream has no console of its own: what it would print is shown in a message."""
+
+    def _print_message(self, message, file=None):
+        if message and (file or sys.stderr) is None:
+            winapi.message_box(message, APP_NAME)
+        else:
+            super()._print_message(message, file)
+
+    def error(self, message):
+        if sys.stderr is None:
+            winapi.message_box(message[:1].upper() + message[1:], APP_NAME)
+            sys.exit(2)
+        super().error(message)
 
 
 def _setup(quiet: bool, at: str = "") -> int:
@@ -102,12 +121,19 @@ def main(argv: list[str] | None = None) -> int:
         return sftp.answer(argv)
     if argv[:1] == ["--pipe"] and len(argv) == 3 and os.environ.get(sftp.PIPE_ENV):  # or to go through a proxy
         return sftp.pipe(argv[1], argv[2])
-    parser = argparse.ArgumentParser(prog="downstream", description=f"{APP_NAME} download manager")
+    if argv[:1] == ["--unpack"] and len(argv) >= 4:  # to read an archive, where that can't take Downstream with it
+        from .engine import libarchive
+
+        winapi.protect_dll_loading()
+        return libarchive.main(argv[1:])
+    parser = _Parser(prog="Downstream", description=f"{APP_NAME} download manager")
     parser.add_argument("urls", nargs="*", help="links to add")
     parser.add_argument("--minimized", action="store_true", help="start minimized")
     parser.add_argument("--add", action="store_true", help="open the Add window")
     parser.add_argument("--pause-all", action="store_true", help="pause every download")
     parser.add_argument("--resume-all", action="store_true", help="resume every download")
+    parser.add_argument("--start-queue", nargs="?", const="", metavar="NAME", help="start a queue (the main one, without a name)")
+    parser.add_argument("--stop-queue", nargs="?", const="", metavar="NAME", help="stop a queue")
     parser.add_argument("--hash", metavar="FILE", help="check a file's MD5 and SHA-256")
     parser.add_argument("--links", metavar="FILE", help="add the links in a file")
     parser.add_argument("--install", action="store_true", help="install for this Windows account")
@@ -125,7 +151,11 @@ def main(argv: list[str] | None = None) -> int:
         url = install.parse_link(argv[1]) if len(argv) == 2 else ""
         argv = [url] if url else ["--show"]
     parser.add_argument("--show", action="store_true", help=argparse.SUPPRESS)
+    commands.add_arguments(parser)
     args = parser.parse_args(argv)
+    options, wrong = commands.given(args)
+    if wrong:
+        parser.error(wrong)
 
     winapi.protect_dll_loading()
     if args.self_check:
@@ -164,13 +194,13 @@ def main(argv: list[str] | None = None) -> int:
         if command:
             call_running_instance(settings.server_port, "/command", command, key=key)
         elif args.urls:
-            call_running_instance(settings.server_port, "/add",
-                                  {"items": [{"url": u} for u in args.urls], "batch": len(args.urls) > 1}, key=key)
+            call_running_instance(settings.server_port, "/add", {"items": [{"url": u} for u in args.urls], "batch": len(args.urls) > 1,
+                                                                 **({"options": options} if options else {})}, key=key)
         else:
             call_running_instance(settings.server_port, "/show", {}, key=key)
         return 0
 
-    if command and command["command"] == "pause_all":
+    if command and command["command"] in ("pause_all", "stop_queue"):
         return 0  # (nothing is running)
     manager = DownloadManager(settings, home / "downloads.json")
     manager.load()
@@ -182,7 +212,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         run(settings, settings_path, manager, start_minimized=args.minimized, initial_urls=args.urls, key=key,
-            updated_from=args.updated_from if args.after_update else "", command=command, waiting=waiting)
+            updated_from=args.updated_from if args.after_update else "", command=command, waiting=waiting,
+            options=options)
     except Exception:
         logging.getLogger(__name__).exception("Fatal error")
         manager.close()

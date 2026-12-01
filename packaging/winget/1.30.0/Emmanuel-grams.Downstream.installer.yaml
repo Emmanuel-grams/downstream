@@ -1,0 +1,34 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: Emmanuel-grams.Downstream
+PackageVersion: 1.30.0
+InstallerLocale: en-US
+MinimumOSVersion: 10.0.0.0
+Scope: user
+UpgradeBehavior: install
+Protocols:
+- downstream
+- sftp
+ReleaseDate: 2026-12-01
+Installers:
+- Architecture: x64
+  InstallerType: exe
+  InstallerUrl: https://github.com/Emmanuel-grams/downstream/releases/download/v1.30.0/Downstream-Setup.exe
+  InstallerSha256: 8BC247ABB3B8DFC29D7A89C16A2B28A4B3481FD76F9392D03A6FA34046DC9C71
+  InstallModes:
+  - interactive
+  - silent
+  InstallerSwitches:
+    Silent: --install --quiet
+    SilentWithProgress: --install --quiet
+    InstallLocation: --at "<INSTALLPATH>"
+  ExpectedReturnCodes:
+  - InstallerReturnCode: 3
+    ReturnResponse: downgrade
+  - InstallerReturnCode: 4
+    ReturnResponse: packageInUseByApplication
+  AppsAndFeaturesEntries:
+  - DisplayName: Downstream
+    ProductCode: Downstream
+ManifestType: installer
+ManifestVersion: 1.6.0

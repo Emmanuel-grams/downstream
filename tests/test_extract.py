@@ -56,7 +56,7 @@ class ExtractTests(EngineTestCase):
         self.assertEqual(extract.archive_kind("a.ZIP"), "zip")
         self.assertEqual(extract.archive_kind("a.tar.gz"), "tar")
         self.assertEqual(extract.archive_kind("a.tgz"), "tar")
-        self.assertIsNone(extract.archive_kind("a.7z"), "7z needs 7-Zip: not yet")
+        self.assertIsNone(extract.archive_kind("a.iso"))
         self.assertEqual(extract._folder_name("photos.tar.xz"), "photos")
 
     def test_a_zip_set_to_be_extracted(self):

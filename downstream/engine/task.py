@@ -44,7 +44,7 @@ from ..util import (
     with_extension,
 )
 from ..winapi import hide_file, make_sparse, protect_secret, set_file_size, unprotect_secret
-from . import extract, hls, http, route, sftp, streams
+from . import extract, hls, http, route, sftp, streams, sums
 from .errors import DownloadError, FatalDownloadError, NeedsRestart, StopRequested
 from .ratelimit import RateLimiter
 from .tuner import MOST, UNKNOWN_SPEED, Tuner
@@ -242,7 +242,7 @@ IDENTIFYING = ("user-agent", "accept-language", "referer", "origin", "cookie", "
 
 # A stream's file, which is named by what its pieces are: what counts as that kind already, and what's replaced.
 SAME_KIND = ({".ts", ".m2ts", ".mts"}, {".mp4", ".m4v", ".mov"}, {".m4a"}, {".aac"}, {".mp3"}, {".ac3"})
-STREAM_ENDINGS = {".m3u8", ".m3u", ".ts", ".mp4", ".mkv", ".webm", ".avi", ".m4v", ".mov", ".aac", ".mp3", ".m4a", ".ac3"}
+STREAM_ENDINGS = {".m3u8", ".m3u", ".mpd", ".ts", ".mp4", ".mkv", ".webm", ".avi", ".m4v", ".mov", ".aac", ".mp3", ".m4a", ".ac3"}
 
 PREVIEWABLE = ("Video", "Music")  # (only these: nothing to run, and no document to open, before it's marked)
 
@@ -254,7 +254,7 @@ WHEN_DONE = {
     "folder": "Show it in its folder",
     "move": "Move it to a folder",
     "run": "Open it with a program",
-    "extract": "Extract it (zip or tar)",
+    "extract": "Extract it",
 }
 
 
@@ -265,11 +265,12 @@ class DownloadTask:
         "size", "resumable", "etag", "last_modified", "content_type", "created",
         "completed_at", "name_locked", "folder_auto", "file_complete", "active_seconds",
         "when_done", "when_done_target", "queue", "sequential", "problem", "login_saved", "quality", "stream",
-        "start_at",
+        "start_at", "archive_ok", "priority", "sound", "subtitles",
+        "tags", "note",
     )
     # (these too, unless it's saved for other PCs to read: see to_dict)
     NAMES = ("folder", "filename", "category", "auth_user", "auth_key", "checksum_value", "checksum_actual", "etag",
-             "last_modified", "content_type", "when_done_target")
+             "last_modified", "content_type", "when_done_target", "tags", "note")
     # Saved encrypted for this Windows user: addresses often carry one-time access codes, cookies
     # and headers carry sign-ins, and errors and the log can quote addresses.
     SECRET = ("url", "referer", "final_url", "cookies", "headers", "browser_cookies", "error", "mirrors")
@@ -304,16 +305,27 @@ class DownloadTask:
         self.when_done = "none"
         self.when_done_target = ""
         self.extracted_to = ""  # (runtime) where its archive was extracted
+        self.archive_ok: bool | None = None  # an archive that was tested: whether it's whole
         self.queue = ""  # the queue it waits in: "" for the main one, else a queue's id (Settings.queues)
         # Downloaded from the start onwards (in small pieces, taken in order) so it can be previewed.
         self.sequential = False
         self.start_at = 0.0  # when it starts by itself (time.time()), 0 if it doesn't
+        self.priority = 0  # 1 before the others and with more of the speed, -1 after them and with less
+        self.tags: list[str] = []
+        self.note = ""
+        self.failed_at = 0.0  # (runtime) when it failed, and how often it was tried again later since
+        self.later_tries = 0
+        self.yield_rate = 0  # (runtime) bytes a second, while ones with a higher priority run (0: no less than usual)
+        self.checksum_from = ""  # (runtime) where its checksum was found, if it wasn't given
         self.wanted = False  # (runtime) it starts as soon as there's room, whether or not its queue is running
         # A stream of pieces (see streams.py): which of its qualities (by bits a second, 0 for the best), and how far it is.
         self.quality = 0
         self.stream: dict | None = None
         self.stream_done: set[int] = set()  # (runtime) the pieces that are there
         self.joining = False  # (runtime) they all are, and one file is made of them
+        self.sound = ""  # which of its sounds (hls.Track.key; "" for the usual one)
+        self.subtitles = ""  # which of its subtitles (their keys, a line each; "all"; "" for none)
+        self._text_files: list[tuple[str, str]] = []  # (runtime) (language, where) of those that were saved
         self._sound_file = ""  # (runtime) its sound, where that stays a file of its own
         self.preview_link = ""  # (runtime) the link a player opened it through, while it downloaded
         # Other addresses for the same file (mirrors): new connections are spread over them and the main one.
@@ -502,7 +514,10 @@ class DownloadTask:
 
     def set_speed_limit(self, bps: int) -> None:
         self.speed_limit = max(0, int(bps))
-        self.limiter.set_rate(self.speed_limit)
+        self.apply_rate()
+
+    def apply_rate(self) -> None:
+        self.limiter.set_rate(min((r for r in (self.speed_limit, self.yield_rate) if r), default=0))
 
     def log(self, message: str) -> None:
         self.log_lines.append((time.time(), message))
@@ -567,7 +582,8 @@ class DownloadTask:
         self.retry_at = None
         self.speed = 0.0
         self._samples.clear()
-        self.limiter.set_rate(self.speed_limit)
+        self.yield_rate = 0
+        self.apply_rate()
         self.status = Status.CONNECTING
         self._thread = threading.Thread(target=self._run, daemon=True, name=f"ds-{self.id[:6]}")
         self._thread.start()
@@ -601,6 +617,7 @@ class DownloadTask:
             self.completed_at = None
             self.checksum_ok = None
             self.checksum_actual = ""
+            self.archive_ok = None
             self.error = self.problem = ""
             self.active_seconds = 0.0
             self.stream, self.stream_done = None, set()
@@ -761,7 +778,7 @@ class DownloadTask:
         if not (self.stream or hls.may_be_one(kind, result.url, self.url)):
             return False
         start = result.stream.peek(4096)
-        if hls.looks_like_one(kind, start):
+        if streams.is_one(kind, start):
             return True
         if self.stream or (kind in PAGE_TYPES and start.lstrip(b"\xef\xbb\xbf \t\r\n")[:1] == b"<"):
             raise FatalDownloadError("The site sent something else instead of the stream's playlist", problem="page")
@@ -772,7 +789,7 @@ class DownloadTask:
         self.content_type, self.etag, self.last_modified = result.content_type, "", ""
         hls.allowed(self.url)
         if self.stream is None:
-            listed = self.filename.lower().endswith((".m3u8", ".m3u"))
+            listed = self.filename.lower().endswith(hls.LISTS)
             if listed or not self.name_locked:
                 self.name_locked = False
                 self._adopt_server_name(streams.name_for(result.url, self.filename if listed else result.filename) + ".mp4")
@@ -786,6 +803,7 @@ class DownloadTask:
         self.manager.mark_dirty()
         try:
             job.run()
+            job.subtitles()
             self.joining = True
             job.join()
         finally:
@@ -1296,7 +1314,19 @@ class DownloadTask:
         self.filename = new_name
         self.category = category_for(new_name)
 
+    def _find_checksum(self) -> None:
+        """Use the one its site publishes beside it, if there is one."""
+        if self.checksum_value.strip() or not self.settings.find_checksums or self.stream or self._transport is None or \
+                (self.size or 0) < sums.SMALLEST:
+            return
+        opts = dataclasses.replace(self._transport, timeout=min(8.0, self._transport.timeout))
+        value, where = self.manager.sums.find(self.url, {self.filename}, self._headers, opts, self._creds)
+        if value:
+            self.checksum_type, self.checksum_value, self.checksum_from = "sha256", value, where
+            self.log(f"The site publishes its SHA-256: {where}")
+
     def _verify_and_complete(self) -> None:
+        self._find_checksum()
         if self.checksum_type and self.checksum_value.strip():
             self.status = Status.VERIFYING
             self.log(f"Verifying {self.checksum_type.upper()} checksum")
@@ -1305,7 +1335,8 @@ class DownloadTask:
             self.checksum_actual = actual
             self.checksum_ok = actual == expected
             if not self.checksum_ok:
-                self._fail(f"Checksum mismatch: expected {expected[:12]}..., got {actual[:12]}...")
+                whose = "the one the site publishes" if self.checksum_from else "the one expected"
+                self._fail(f"Checksum mismatch: {whose} is {expected[:12]}..., the file's is {actual[:12]}...")
                 return
             self.log("Checksum verified")
         self.status = Status.COMPLETED
@@ -1336,6 +1367,16 @@ class DownloadTask:
             data["status"] = self.status.value
             data["segments"] = [s.to_list() for s in self.segments]
         return data
+
+    def sane(self) -> None:
+        """What was read makes sense."""
+        for name in ("sound", "subtitles", "note"):
+            if not isinstance(getattr(self, name), str):
+                setattr(self, name, "")
+        self.note = self.note[:10_000]
+        self.tags = [t[:30] for t in self.tags if isinstance(t, str) and t.strip() and "," not in t][:12] \
+            if isinstance(self.tags, list) else []
+        self.priority = self.priority if self.priority in (-1, 0, 1) and not isinstance(self.priority, bool) else 0
 
     @classmethod
     def from_dict(cls, data: dict) -> "DownloadTask":
@@ -1386,6 +1427,7 @@ class DownloadTask:
         task.segments = [Segment(int(a), None if b is None else int(b), int(p)) for a, b, p in data.get("segments", [])]
         task.downloaded = sum(s.pos - s.start for s in task.segments)
         task.stream = streams.restored(task.stream)
+        task.sane()
         if not isinstance(task.start_at, (int, float)) or isinstance(task.start_at, bool) or not 0 <= task.start_at < 1e11:
             task.start_at = 0.0
         if not isinstance(task.quality, int):
@@ -1431,6 +1473,14 @@ class DownloadTask:
         if extract.archive_kind(self.filename) is None:
             return False
         return self.when_done == "extract" or (self.settings.auto_extract and self.when_done not in ("open", "run"))
+
+    def test_archive(self) -> bool:
+        """Read a finished archive through. False, with a line in the log, if it's damaged."""
+        self.log("Testing the archive")
+        problem = extract.test(self.path, self._stop)
+        self.archive_ok = not problem
+        self.log(f"The archive is damaged: {problem}" if problem else "The archive is whole")
+        return self.archive_ok
 
     def extract_when_done(self) -> bool:
         """Extract the finished archive into a folder beside it. False, with a line in the log, if it can't be."""

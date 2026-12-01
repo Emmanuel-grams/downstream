@@ -22,8 +22,9 @@ def open_root(settings: Settings, app_id: str) -> tuple[tk.Tk, Theme]:
     root = tk.Tk(className=APP_NAME)
     root.withdraw()
     root._ds_alone = True
-    theme = Theme(root, settings.theme, settings.look)
-    theme.switch(settings.theme, settings.look, access.from_settings(settings, theme.dpi_scale))
+    shown = winapi.shown_theme(settings.theme)
+    theme = Theme(root, shown, settings.look)
+    theme.switch(shown, settings.look, access.from_settings(settings, theme.dpi_scale))
     if theme.modern:
         from .modern import logo_image
 

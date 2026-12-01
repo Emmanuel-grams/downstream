@@ -1045,21 +1045,31 @@ class WindowTests(unittest.TestCase):
         self.env = mock.patch.dict(os.environ, {"DOWNSTREAM_HOME": str(self.home)})
         self.env.start()
         self.app = None
+        # A window's remains must be cleared up by this thread: Tcl ends the program if another one does it, as Python's garbage
+        # collection in the middle of a download thread's work would.
+        gc.disable()
 
     def tearDown(self):
-        if self.app is not None:
-            try:
-                self.app.quit()
-            except tk.TclError:
-                pass
+        self.quit()
         gc.collect()
+        gc.enable()
         self.env.stop()
         self.dir.cleanup()
+
+    def quit(self):
+        app, self.app = self.app, None
+        if app is not None:
+            try:
+                app.quit()
+            except tk.TclError:
+                pass
 
     def make(self, **settings):
         from downstream.engine import DownloadManager
         from downstream.ui.main_window import App
 
+        self.quit()
+        gc.collect()
         values = {"server_port": _free_port(), "download_dir": str(self.home / "dl"), "tray_icon": False,
                   "confirm_exit": False, "clipboard_monitor": False, "proxy_mode": "none",
                   "startup_animation": False, **settings}
@@ -1627,10 +1637,12 @@ class WindowTests(unittest.TestCase):
     def test_choosing_a_language(self):
         from downstream import i18n
 
+        self.addCleanup(i18n.set_language, "en")
         app = self.make()
-        d = self.open_settings(app, "general")
-        self.assertIsNone(d.language_var, "no choice while English is all there is")
-        d.destroy()
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(i18n, "LOCALES", Path(folder)):
+            d = self.open_settings(app, "general")
+            self.assertIsNone(d.language_var, "no choice while English is all there is")
+            d.destroy()
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(i18n, "LOCALES", Path(folder)):
             (Path(folder) / "de.json").write_text(json.dumps({"name": "Deutsch", "strings": {}}), encoding="utf-8")
             d = self.open_settings(app, "general")
@@ -1755,17 +1767,17 @@ class WindowTests(unittest.TestCase):
                 app = self.make(look=look)
                 d = self.open_settings(app, "general")
                 labels = [d.notebook.tab(t, "text") for t in d.notebook.tabs()]
-                self.assertEqual(labels, ["General", "Downloads", "Appearance", "Window", "Accessibility", "Connection", "Limits",
+                self.assertEqual(labels, ["General", "Downloads", "Automatic", "Appearance", "Window", "Accessibility", "Connection", "Limits",
                                           "Privacy", "Sites and logins", "Browser", "Scheduler", "Advanced", "Updates", "About"])
                 self.assertEqual(list(d.nav.items), [label.lower().replace("sites and ", "") for label in labels],
                                  "listed down the side")
                 self.assertEqual(str(d.notebook.cget("style")), "Bare.TNotebook")
-                d.notebook.select(5)
+                d.notebook.select(6)
                 self.pump(0.5)
                 self.assertEqual((d.nav.current, d.page_title.cget("text")), ("connection", "Connection"))
                 d.nav.on_select("about")
                 self.pump(0.5)
-                self.assertEqual((d.notebook.index("current"), d.nav.current), (13, "about"))
+                self.assertEqual((d.notebook.index("current"), d.nav.current), (14, "about"))
                 # every page is all there: nothing cut off by the window's size
                 room = d.notebook.winfo_height(), d.notebook.winfo_width()
                 for i, label in enumerate(labels):

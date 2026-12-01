@@ -165,6 +165,9 @@ switch between them.
   `sha256sum` format, or split into groups), and a hash already on the clipboard is filled in for
   you. SHA-1 and SHA-512 work too. A match is noted on the download ("Completed · checksum OK").
   **Tools > Check any file's MD5 / SHA-256** does the same for any file on the PC.
+- **Checksums by themselves:** many sites put a file's SHA-256 beside it (`file.iso.sha256`, or a `SHA256SUMS` in its folder).
+  For files of 1 MB and more over https, Downstream looks for it, and checks the file with it (Settings > Downloads). It comes
+  from the same site as the file, so it catches damage, not a site that's been taken over.
 - A hash can also be given when adding a download (or later in Properties); the file is then
   checked as soon as it finishes. MD5 and SHA-1 catch damaged files but not deliberate tampering;
   use SHA-256 when a site offers it.
@@ -178,6 +181,15 @@ switch between them.
   subdomains, then uses it unless it has its own, and the Add download window fills it in. It's
   encrypted for your Windows account, and sent only to the download's own site, and only encrypted (https,
   ftps) unless you allow that login to be sent otherwise.
+- **Signing in:** besides the usual kind, sites that use Digest, and work sites that use Windows sign-in (NTLM or Negotiate:
+  type the user as `DOMAIN\user`). Cookies can also come from a `cookies.txt` file (**Cookies from a file…**, under Show advanced
+  options): only the ones for the download's own site are taken.
+- **Priority** (a download's right-click menu): high ones start before the others and leave those only what they don't use, low
+  ones come last.
+- **Trying failed ones again** by themselves (Settings > Automatic): after 15 minutes to 12 hours, where the site was busy or
+  out of reach. Off unless you choose it.
+- **Slowing down meanwhile** (Settings > Limits): no faster than a speed you choose while something is full screen, or while other
+  programs on this PC download.
 - SOCKS5 proxies, such as Tor or an SSH tunnel: enter `socks5h://127.0.0.1:9050` as a custom proxy
   (with `user:password@` if it needs them). With `socks5h://` the proxy looks up each site's name,
   so nothing about the sites leaves through your own DNS; with `socks5://` Downstream looks names up
@@ -197,7 +209,7 @@ switch between them.
     and **Check identity…** shows its fingerprint to compare and agree to.
   - It goes through Tor, a SOCKS5 proxy or your VPN's connection like other downloads. Your own SSH settings
     (`~/.ssh/config`) aren't used.
-- **Streams** (`.m3u8`, the playlists many sites' players use): paste the playlist's address. The Add window shows how long it
+- **Streams** (`.m3u8` and `.mpd`, the playlists many sites' players use): paste the playlist's address. The Add window shows how long it
   is and lets you choose the quality, with about how large each is; otherwise the best is taken. The pieces are downloaded
   several at once and joined as they come, so it pauses, resumes and previews like any video.
   - The result is an ordinary file: `.mp4` for newer streams (with the sound put in, where that's a separate playlist),
@@ -206,7 +218,9 @@ switch between them.
   - Protected streams are refused before anything is downloaded, whatever the protection, and so are live ones that haven't
     ended. Downstream doesn't decrypt anything. Sites that don't allow downloading their videos (YouTube, Twitch, Netflix
     and the like) are refused too.
-  - **Only the playlist** in the Quality list saves the `.m3u8` itself.
+  - Where a stream has several **sounds** (languages, say) or **subtitles**, the Add window lets you choose. Subtitles are saved
+    beside it as `.srt` files, which every player reads.
+  - **Only the playlist itself** in the Quality list saves the `.m3u8` or `.mpd`.
 - **Refresh address:** if a link expires, paste a new one into Properties. Progress is kept when
   it points to the same file.
 - **Mirrors:** a download can have other addresses for the same file (in its Properties, one per
@@ -238,6 +252,18 @@ switch between them.
 - **Backups** (File > Back up): the settings and the download list in one file. One kind is for this Windows account only:
   everything, logins too, encrypted so that nobody else can read it. The other is for another PC: plain text, without logins,
   cookies, folders or the proxy. Restoring adds what isn't in the list, the unfinished ones paused.
+- **Feeds** (Tools > Feeds): podcasts and other RSS and Atom feeds. What comes out from then on goes to a queue you choose, or you're
+  only told of it. Each has its own folder, how often it's looked at, and words its titles must have (or not). What's in it already
+  can be picked from the list. Feeds' addresses are saved encrypted: they often carry a key of yours.
+- **A folder for links** (Settings > Automatic): the links in `.url`, text and Metalink files put in a folder you choose go to the
+  queue, and the files to its `Added` folder. Off unless you turn it on.
+- **Tags and notes:** words of your own on a download (right-click > Tags, or Properties > Notes), which the sidebar lists, and a note.
+  The search finds both, and both can be columns of the list.
+- **Changing several at once:** select some and press Alt+Enter: queue, priority, connections, speed limit, folder, what happens when
+  they're done, tags. What you don't choose stays as it is in each.
+- **History** (Tools > History, Ctrl+Shift+H): what finished, also once it's left the list. Search it, download something again, or
+  export it for a spreadsheet. It's kept on this PC, encrypted for your Windows account, and can be cleared or turned off in its window;
+  nothing is kept while requests are private.
 - A queue with a limit on how many downloads run at once, reordering (Ctrl+Up/Down), "Download
   now" and "Add to queue".
 - The queue is stopped when Downstream opens: downloads that were running wait in it, with a note saying so, until you
@@ -298,17 +324,26 @@ switch between them.
   folder, move it to a folder (never over another file; if it can't be moved, it stays put and a
   notification says why), open it with a program you choose, or extract it. Set it under Show
   advanced options when adding a download, or later in its Properties.
-- **Extracting archives:** zip and tar files (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`) can be
+- **Extracting archives:** zip, 7z, rar and tar files (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`) can be
   extracted when they finish: one download at a time (When done > Extract it), or every one
   (Settings > Downloads, optionally deleting the archive after). Each goes into a new folder beside it,
   named after it. Entries that would land outside that folder, and links pointing out of it, are left
   out; the space needed is checked first; and the extracted files carry the archive's
-  downloaded-from-the-internet mark, as with Windows Explorer. 7z and rar files, and zips with a
-  password, need 7-Zip, which isn't part of Downstream yet.
+  downloaded-from-the-internet mark, as with Windows Explorer. 7z and rar are read with the library that's part of Windows 11
+  (and later Windows 10), in a process of its own. Ones with a password, and rar files in several parts, stay as they are.
+- **Testing archives** (Settings > Downloads): finished archives can be read through, and you're told of damaged ones. (Files that
+  are in a rar without being compressed can't be checked this way.)
 - Clipboard watching: copy a link to a `.zip`, `.iso`, `.mp4` and so on, and Downstream offers to
   download it. The file types are editable in Settings.
 - Notifications with Open and Show in folder, and an optional sound.
 - Keeps the PC awake while downloads run.
+- **A drop window** (View > Drop window): small, above the others and wherever you drag it. Drop links on it, see how far the downloads
+  are, click it to open Downstream. It hides while something is full screen.
+- **Keys for any program** (Help > Keyboard shortcuts): add the link you copied from wherever you are. None unless you choose some.
+- **A bookmark** that sends the page you're on to Downstream, in any browser (Settings > Browser; with the installed copy).
+- **From the command line:** `Downstream.exe <links> --start queue --folder D:\Isos --queue Overnight --start-at 23:30 --priority high
+  --limit 2MB --tag work` adds them without the Add window (`--help` lists everything), and `--start-queue` and `--stop-queue` do that.
+  A web page's link can't give any of these.
 - A tray icon: closing the window keeps Downstream running in the notification area (see above).
 - Desktop and Start menu shortcuts, from Settings > General or the File menu.
 - **Updates:** Settings > Updates (or Help > Check for updates…) looks for a new release on GitHub.
@@ -316,12 +351,10 @@ switch between them.
   restarts. Downstream also looks once a day by itself and says
   when there's something new (once per version); untick "Check for updates once a day" to stop that.
   Run from the source code, it shows what's new and you update with `git pull`.
-- **Other languages (groundwork):** the main window's text, its menus and the tray menu can come from a
-  translation table, but no translation ships yet. Once a table is in `downstream/locales`, Settings >
-  General offers it, or follows Windows' own language. For translators, `python -m tools.strings` lists
-  every text and checks a table; `DOWNSTREAM_LANGUAGE=pseudo` shows the interface in a made-up language,
-  to spot text that isn't translatable yet. What's left is in `ROADMAP.md`.
-- Two looks, each in dark or light, chosen under **View > Theme** or in Settings > Appearance:
+- **Other languages:** English and Spanish, as Windows is or as chosen in Settings > Appearance. The Spanish was made without a
+  native speaker's check: corrections are welcome. A language is one file in `downstream/locales`; `python -m tools.strings` lists
+  every text and checks a table, and `DOWNSTREAM_LANGUAGE=pseudo` shows the windows in a made-up language. (The log stays English.)
+- Two looks, each in dark or light (or as Windows is), chosen under **View > Theme** or in Settings > Appearance:
   - **Modern** (the default):
     - Light in a violet-blue-cyan gradient drifts slowly behind the toolbar, along a bright line
       that flows faster while something is downloading.
@@ -417,7 +450,8 @@ browsers' stores, as installing it meant turning on Developer mode in each brows
 `ROADMAP.md`, and its source in `browser_extension\`.
 
 **Without an extension:**
-- **Copy it.** With clipboard watching on (Settings > Downloads), copying a link to a `.zip`, `.iso`,
+- **A bookmark** (Settings > Browser > Or use a bookmark…): one click sends the page you're on, or the file it shows.
+- **Copy it.** With clipboard watching on (Settings > Automatic), copying a link to a `.zip`, `.iso`,
   `.mp4` and so on makes Downstream offer to download it. Right-click a link and choose **Copy link
   address**.
 - **Paste it:** Ctrl+V in the list, or **Add URL** (Ctrl+N).
@@ -448,8 +482,13 @@ once.
 - **Notifications** can stay for 10 or 20 seconds or until you close them (Esc in the main window), and be
   **read aloud** with Windows' own voice.
 
-Downstream's windows are drawn with Tk, which tells screen readers little about what's in them, so Narrator
-and NVDA can't read the download list. Reading notifications aloud is there partly for that.
+- **Screen readers:** while Narrator, NVDA or JAWS runs, Downstream tells Windows what each control is, what it's called and what state
+  it's in, and where the keyboard is: lists row by row, menus item by item, notifications. The sidebar's filters are in View > Only,
+  and everything can be reached with the keyboard.
+- **Read aloud what the keyboard is on,** with Windows' own voice, without a screen reader.
+
+What's told to Windows is checked through its accessibility interface, which screen readers use; it hasn't been tried by someone who
+relies on one. Reading a text field letter by letter isn't supported.
 
 ## Keyboard
 
@@ -462,6 +501,7 @@ and NVDA can't read the download list. Reading notifications aloud is there part
 | Delete / Shift+Delete | Remove from the list / remove and delete the files |
 | Enter / Alt+Enter | Open the file / Properties |
 | Ctrl+H | Check the file's MD5 and SHA-256 |
+| Ctrl+Shift+H | History |
 | Ctrl+Up / Ctrl+Down | Move in the queue |
 | Ctrl+F, Ctrl+A, Ctrl+C | Search, select all, copy the address |
 | Esc | Close the notifications |
@@ -606,10 +646,13 @@ Unfinished downloads sit next to their final name as `name.ext.dspart`.
 ## Tests
 
 ```powershell
-python -m unittest discover -s tests -t .
+python -m tools.testing
 ```
 
-There are 656 tests. Most run against a local test server that imitates difficult servers: no
+It runs them all, and the ones that fail once more on their own (a few time animations, which a busy PC can't keep up with). GitHub
+runs the same for every push (`.github/workflows/tests.yml`).
+
+There are 799 tests. Most run against a local test server that imitates difficult servers: no
 range support (or a wrong idea of it), no length, dropped connections, a cap on connections, throttling,
 connections that go silent, redirects, `Content-Disposition`, files with no name, and files that change
 between pause and resume. The security tests check:
@@ -692,8 +735,15 @@ python -m tools.release sign
 ```
 
 ```powershell
+python -m tools.packages
+```
+
+```powershell
 python -m tools.release publish --notes-file notes.md
 ```
+
+`packages` writes `packaging\`: winget's manifests and Scoop's, for these files. Nothing is sent anywhere; proposing them to
+winget is a pull request to `microsoft/winget-pkgs`, and Scoop can install straight from the file here.
 
 `sign` writes `dist\Downstream-update.json` and `dist\Downstream-Setup-update.json` (each file's version, size,
 SHA-256 and signature); `publish` creates the GitHub release `v<VERSION>` with them, the portable .exe and Setup, using
@@ -701,8 +751,8 @@ the GitHub CLI (`gh`).
 
 ## Limits
 
-- HTTP, HTTPS, FTP, FTPS and SFTP only: no BitTorrent. Streams need the address of their `.m3u8` (Downstream doesn't look
-  for it in web pages), and their subtitles aren't saved. A stream that changes its format midway can't be joined. FTP
+- HTTP, HTTPS, FTP, FTPS and SFTP only: no BitTorrent. Streams need the address of their `.m3u8` or `.mpd` (Downstream
+  doesn't look for it in web pages). A stream that changes its format midway can't be joined. FTP
   doesn't go through a custom proxy (a download that would is stopped, with a message, rather than
   sent around it).
 - No browser extension of its own for now; extensions made for aria2 can be used instead (see

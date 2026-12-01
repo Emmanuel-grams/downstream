@@ -20,7 +20,7 @@ import urllib.request
 from dataclasses import dataclass, field
 
 from ..util import guess_filename
-from . import ftp, route, sftp
+from . import ftp, route, sftp, signin
 from .errors import DownloadError, FatalDownloadError, RangeNotSatisfiable
 from .socks import SocksError
 
@@ -161,6 +161,7 @@ class Credentials:
     headers: dict = field(default_factory=dict)  # Authorization and custom headers, sent only to `origin`
     jar: http.cookiejar.CookieJar | None = None  # cookies, each sent only where the browser would send it
     key_file: str = ""  # an SSH key, for SFTP
+    login: tuple[str, str] | None = None  # the user and the password, for a site that asks another way (see signin.py)
 
     @classmethod
     def build(cls, url: str, cookies: str = "", browser_cookies: list | None = None, user: str = "",
@@ -169,7 +170,8 @@ class Credentials:
         if user:
             private["Authorization"] = "Basic " + base64.b64encode(f"{user}:{password}".encode("utf-8")).decode()
         private.update(headers or {})
-        return cls(origin_of(url), private, make_cookie_jar(url, cookies, browser_cookies), key_file)
+        return cls(origin_of(url), private, make_cookie_jar(url, cookies, browser_cookies), key_file,
+                   (user, password) if user else None)
 
 
 class _SafeRedirects(urllib.request.HTTPRedirectHandler):
@@ -197,6 +199,7 @@ class _SafeRedirects(urllib.request.HTTPRedirectHandler):
         if self.creds is not None and origin_of(new.full_url) == self.creds.origin:
             for k, v in self.creds.headers.items():
                 new.add_header(k, v)
+            new._ds_login = self.creds.login
         ref = referrer_for(self.referrer, new.full_url)
         if ref:
             new.add_header("Referer", ref)
@@ -382,7 +385,9 @@ def _open_pooled(conn_class, req, place: tuple, link: route.Link, **conn_args):
     tunnel_headers = {}
     if req._tunnel_host and "Proxy-Authorization" in headers:
         tunnel_headers["Proxy-Authorization"] = headers.pop("Proxy-Authorization")  # for the proxy only
-    key = (place, host, req._tunnel_host, tuple(sorted(tunnel_headers.items())), req.timeout, link.key)
+    login = getattr(req, "_ds_login", None)
+    # (a connection that's signed in is only for that login)
+    key = (place, host, req._tunnel_host, tuple(sorted(tunnel_headers.items())), req.timeout, link.key, login)
     # (through a proxy, what's connected to is the proxy: where it goes from there can't be seen)
     direct = link.guard is not None and link.socks_proxy is None and not (req._tunnel_host or req.has_proxy())
     conn = POOL.take(key)
@@ -409,6 +414,9 @@ def _open_pooled(conn_class, req, place: tuple, link: route.Link, **conn_args):
             resp = conn.getresponse()
             if reused and conn.sock is not None:
                 conn.sock.settimeout(req.timeout)
+            if resp.status == 401 and login is not None and not req.data:
+                answered = signin.again(conn, resp, login, req.get_method(), req.selector, headers, host)
+                resp = answered if answered is not None else resp
         except (OSError, http.client.HTTPException, urllib.error.URLError):
             conn.close()
             if reused:  # the server had closed the kept connection: a GET is safe to send again, afresh
@@ -609,6 +617,8 @@ def open_stream(
         h["Range"] = f"bytes={start}-" + (str(end) if end is not None and end >= 0 else "")
     try:
         req = urllib.request.Request(url, headers=h, method="GET")
+        if creds is not None and origin_of(url) == creds.origin:
+            req._ds_login = creds.login
     except ValueError as e:
         raise FatalDownloadError(f"Invalid address: {e}") from e
     try:

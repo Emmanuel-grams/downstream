@@ -23,7 +23,8 @@ from ..config import Settings, atomic_write_json, site_of
 from ..util import PART_SUFFIX, guess_filename, sanitize_filename, unique_name
 from ..winapi import protect_secret, unprotect_secret
 from .. import power
-from . import http, streams
+from . import extract, http, streams, sums
+from ..history import History
 from .http import TransportOptions
 from .ratelimit import RateLimiter
 from .task import ACTIVE_STATUSES, WHEN_DONE, DownloadTask, Status
@@ -100,6 +101,11 @@ UNDO_SECONDS = 600  # how long what's removed can be put back
 UNDO_STEPS = 20
 LATE = 900  # seconds a download may be late to start at its time
 HOLD_EVERY = 10.0  # seconds between looks at the battery and the connection
+YIELD_EVERY = 2.0  # seconds between looks at what other programs do
+OTHERS = 300_000  # bytes a second that count as other programs downloading
+QUIET = 20.0  # seconds without that, before the downloads speed up again
+LATER_TRIES = 48  # times a failed download is tried again by itself
+WORTH_RETRYING = {"busy", "reset", "cut", "server", "network"}  # problems that may be gone later
 
 
 @dataclass(eq=False)
@@ -147,6 +153,13 @@ class DownloadManager:
         self._counted: dict[str, int] = {}  # task id -> its bytes already counted in usage
         self.speed_rule: dict | None = None  # the time-of-day speed rule in force, if any
         self.capped = False  # the data cap is reached: the queue waits for the next day or month
+        self.sums = sums.Finder()
+        self.history = History(Path(state_path).parent / "history")
+        self.yielding = ""  # why the downloads go slower meanwhile: "screen" or "others"
+        self._flow_seen: tuple[float, int, int] | None = None  # (when, bytes by every program, bytes of ours)
+        self._others: list[float] = []  # what other programs have received lately, in bytes a second
+        self._quiet_since = 0.0
+        self._yield_checked = 0.0
         self.hold = ""  # why the queues wait meanwhile: "metered" or "battery"
         self._hold_checked = 0.0
         self.removed: list[Removal] = []  # what was removed lately, which can be put back
@@ -328,6 +341,8 @@ class DownloadManager:
         sequential: bool = False,
         mirrors: list[str] | None = None,
         quality: int = 0,
+        sound: str = "",
+        subtitles: str = "",
         rules: bool = True,
     ) -> DownloadTask:
         """rules: what's left as usual goes by the rule for its site, if there is one."""
@@ -371,6 +386,7 @@ class DownloadManager:
         task.sequential = bool(sequential)
         task.folder_auto = task.folder_auto and not (rule and rule["folder"])
         task.quality = int(quality)  # (of a stream: see streams.py)
+        task.sound, task.subtitles = sound, subtitles
         task.mirrors = [m.strip() for m in (mirrors or []) if m.strip() and m.strip() != url]
         task.manager = self
         return task
@@ -748,11 +764,19 @@ class DownloadManager:
             self.usage.add(winapi.local_now().date(), files=1)
             if task.when_done == "move" and not task.move_when_done():
                 self.emit("move_failed", task)
+            whole = not self.settings.test_archives or extract.archive_kind(task.filename) is None or task.test_archive()
+            if self.settings.keep_history and not self.settings.private_requests:
+                self.history.add(task)
             self.emit("completed", task)
-            if task.wants_extract():
+            if not whole:
+                self.emit("damaged", task)
+            elif task.wants_extract():
                 self.emit("extracted" if task.extract_when_done() else "extract_failed", task)
+            task.later_tries = 0
         elif task.status == Status.FAILED:
-            self.emit("failed", task)
+            task.failed_at = time.time()
+            if not self.retries_at(task) or not task.later_tries:  # (said once, not at every try)
+                self.emit("failed", task)
         if task.resume_after_stop and task.status != Status.COMPLETED:
             task.resume_after_stop = False
             task.status = Status.QUEUED
@@ -792,11 +816,14 @@ class DownloadManager:
 
         clock = winapi.local_now()
         self._count_usage(tasks, clock.date())
+        self._check_yield(running)
         self._apply_speed_rules(clock)
+        self._share(running)
         self._check_cap(clock.date(), running)
         self._check_schedule(clock)
         self._check_hold(running)
         self._check_start_times(tasks)
+        self._check_retry_later(tasks)
         self.forget_removed(UNDO_SECONDS)
 
         # Explicit user starts (Resume / Download now) go immediately, even past the data cap; the queue
@@ -809,7 +836,7 @@ class DownloadManager:
             slots = self.settings.max_concurrent - len(running)  # over all the queues
             per_queue = Counter(self.queue_of(t) for t in running)
             per_site = Counter(self._limited_site(t) for t in running)
-            for t in tasks:
+            for t in sorted(tasks, key=lambda t: -t.priority):
                 if slots <= 0:
                     break
                 if t.status != Status.QUEUED or t.is_running or t.start_at:
@@ -843,6 +870,78 @@ class DownloadManager:
         """The site whose rule says how many of its downloads may run at once ("" if none does)."""
         rule = self.settings.rule_for(t.url) if self.settings.site_rules else None
         return rule["site"] if rule and rule["at_once"] else ""
+
+    def _check_yield(self, running: list[DownloadTask]) -> None:
+        """Make way for what else goes on on this PC, if it's set to."""
+        s, now = self.settings, time.monotonic()
+        if not (s.yield_screen or s.yield_others) or not running:
+            self.yielding, self._flow_seen = "", None
+            self._others.clear()
+            return
+        if now - self._yield_checked < YIELD_EVERY:
+            return
+        self._yield_checked = now
+        if s.yield_others:
+            self._look_at_others(now)
+        screen = s.yield_screen and winapi.busy_screen()
+        others = s.yield_others and len(self._others) >= 3 and sorted(self._others)[len(self._others) // 2] > OTHERS
+        if screen or others:
+            self._quiet_since = now
+            self.yielding = "screen" if screen else "others"
+        elif self.yielding and now - self._quiet_since > (0 if self.yielding == "screen" else QUIET):
+            self.yielding = ""
+
+    def _look_at_others(self, now: float) -> None:
+        """What the other programs receive: what all of them do, less what these downloads do."""
+        everything, ours = power.received(), sum(t.received for t in list(self.tasks))
+        before, self._flow_seen = self._flow_seen, None if everything is None else (now, everything, ours)
+        if before is None or everything is None or now <= before[0]:
+            return
+        seconds = now - before[0]
+        mine = max(0, ours - before[2])
+        rest = (everything - before[1]) % 2 ** 32 - mine * 1.08  # (headers and acknowledgements come on top of ours)
+        self._others.append(max(0.0, (rest - mine * 0.08) / seconds))
+        del self._others[:-5]
+
+    def _share(self, running: list[DownloadTask]) -> None:
+        """Ones with a lower priority leave the speed to the others (what those don't use, they may)."""
+        active = [t for t in running if t.status == Status.DOWNLOADING]
+        top = max((t.priority for t in active), default=0)
+        lower = [t for t in active if t.priority < top]
+        fastest = max(self.network.speed, self.total_speed_seen)
+        for t in running:
+            rate = 0
+            if t in lower:
+                used = sum(x.speed for x in active if x.priority > t.priority)
+                rate = int(max(64 * 1024, fastest * 0.1 * (1 if top - t.priority > 1 else 2), fastest - used * 1.15) /
+                           max(1, sum(x.priority == t.priority for x in active)))
+            if rate != t.yield_rate:
+                t.yield_rate = rate
+                t.apply_rate()
+
+    def set_priority(self, tasks: list[DownloadTask], priority: int) -> None:
+        for t in tasks:
+            t.priority = max(-1, min(1, priority))
+        self.mark_dirty()
+        self.wake()
+
+    def retries_at(self, t: DownloadTask) -> float:
+        """When a failed download is tried again by itself (0: it isn't)."""
+        minutes = self.settings.retry_later
+        if not minutes or t.status != Status.FAILED or not t.failed_at or t.problem not in WORTH_RETRYING or t.later_tries >= LATER_TRIES:
+            return 0.0
+        return t.failed_at + minutes * 60
+
+    def _check_retry_later(self, tasks: list[DownloadTask]) -> None:
+        now = time.time()
+        for t in tasks:
+            at = self.retries_at(t)
+            if at and at <= now and not t.is_running:
+                t.later_tries += 1
+                t.log(f"Trying again by itself ({t.later_tries} of {LATER_TRIES} times)")
+                t.error = t.problem = ""
+                t.status, t.wanted = Status.QUEUED, True
+                self.mark_dirty()
 
     def _check_start_times(self, tasks: list[DownloadTask]) -> None:
         now = time.time()
@@ -910,6 +1009,8 @@ class DownloadManager:
         rule = self.settings.speed_rule_at(clock)
         self.speed_rule = rule
         limit = rule["limit"] if rule else self.settings.global_speed_limit
+        if self.yielding:
+            limit = min(limit or self.settings.yield_speed, self.settings.yield_speed)
         if limit != self.global_limiter.rate:
             self.global_limiter.set_rate(limit)
 

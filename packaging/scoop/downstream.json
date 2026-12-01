@@ -1,0 +1,30 @@
+{
+    "version": "1.30.0",
+    "description": "A download manager with parallel connections, pause and resume, queues with schedules, and signed updates",
+    "homepage": "https://github.com/Emmanuel-grams/downstream",
+    "license": {
+        "identifier": "Freeware"
+    },
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/Emmanuel-grams/downstream/releases/download/v1.30.0/Downstream.exe",
+            "hash": "cbb7b5b58192d62a3d4bfdc5848fec25a571a74a1d7834ec0c8d40af9f83b475"
+        }
+    },
+    "bin": "Downstream.exe",
+    "shortcuts": [
+        [
+            "Downstream.exe",
+            "Downstream"
+        ]
+    ],
+    "notes": "Downstream's own update check works in this copy too; `scoop update downstream` does the same.",
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/Emmanuel-grams/downstream/releases/download/v$version/Downstream.exe"
+            }
+        }
+    }
+}

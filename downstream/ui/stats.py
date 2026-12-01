@@ -16,7 +16,7 @@ import urllib.parse
 from tkinter import ttk
 from typing import TYPE_CHECKING
 
-from .. import winapi
+from .. import dates, winapi
 from ..engine.task import Status
 from ..util import human_size, human_speed
 from .widgets import Dialog, make_button
@@ -67,7 +67,7 @@ class StatsDialog(Dialog):
         first = usage.first_day()
         periods = [("Today", today, today), ("Last 7 days", today - _dt.timedelta(days=6), today),
                    ("This month", today.replace(day=1), today)]
-        periods.append((f"Since {first:%B} {first.day}, {first.year}" if first else "Since the start", first or today,
+        periods.append((f"Since {dates.long(first)}" if first else "Since the start", first or today,
                         today))
         self.tiles: dict[str, tuple[ttk.Label, ttk.Label]] = {}
         for i, (label, start, end) in enumerate(periods):
@@ -99,7 +99,7 @@ class StatsDialog(Dialog):
             self.table.heading(col, text=title, anchor="w")
             self.table.column(col, width=px(width))
         for day, nbytes, files in reversed(self.days):
-            self.table.insert("", "end", values=(f"{day:%a}, {day:%b} {day.day}", human_size(nbytes), files))
+            self.table.insert("", "end", values=(dates.on_day(day), human_size(nbytes), files))
         self._bars: list[tuple[int, int, list[int]]] = []  # (x0, x1, item ids) for each day
         self._hover: int | None = None
         self._draw()
@@ -154,7 +154,7 @@ class StatsDialog(Dialog):
                 items = self._column(x0, x1, round(base - h), round(base), radius, c["accent"])
             self._bars.append((round(left + i * slot), round(left + (i + 1) * slot), items))
             if i == DAYS - 1 or (DAYS - 1 - i) % 7 == 0:  # the day under every 7th bar, back from today
-                cv.create_text((x0 + x1) / 2, base + px(12), text="Today" if i == DAYS - 1 else f"{day:%b} {day.day}",
+                cv.create_text((x0 + x1) / 2, base + px(12), text="Today" if i == DAYS - 1 else dates.short(day),
                                fill=c["muted"], font=f["small"])
             if i == tallest:  # the one figure on the chart: the biggest day
                 cv.create_text((x0 + x1) / 2, round(base - h) - px(9), text=human_size(nbytes), fill=c["text"],
@@ -194,7 +194,7 @@ class StatsDialog(Dialog):
         for item in self._bars[index][2]:
             cv.itemconfigure(item, fill=c["accent_hover"])
         day, nbytes, files = self.days[index]
-        cv.itemconfigure(text, text=f"{day:%a}, {day:%b} {day.day}\n{human_size(nbytes)} · {_downloads(files)}",
+        cv.itemconfigure(text, text=f"{dates.on_day(day)}\n{human_size(nbytes)} · {_downloads(files)}",
                          state="normal")
         x0, x1, _ = self._bars[index]
         tx0, ty0, tx1, ty1 = cv.bbox(text)

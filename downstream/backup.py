@@ -24,11 +24,11 @@ MAX_BYTES = 64 * 1024 ** 2
 
 # What another PC isn't given: secrets, what's about this PC, and what decides how safe it is.
 PRIVATE = {"site_logins", "aria2_salt", "aria2_enabled", "proxy", "proxy_mode", "hide_with", "vpn_adapter", "download_dir",
-           "geometry", "launch_at_startup", "server_port", "update_checked", "update_seen", "tray_hint_shown", "guard_local",
+           "geometry", "drop_at", "launch_at_startup", "server_port", "update_checked", "update_seen", "tray_hint_shown", "guard_local",
            "https_first", "mark_source", "encrypt_names", "private_requests", "browser_integration", "on_queue_complete",
-           "sound_done", "sound_failed", "icon_file", "user_agent", "settings_version"}
+           "sound_done", "sound_failed", "keep_history", "feeds", "watch_folder", "watch_dir", "icon_file", "user_agent", "settings_version"}
 TASK_KEYS = ("url", "filename", "category", "queue", "connections", "speed_limit", "checksum_type", "checksum_value",
-             "sequential", "mirrors", "quality", "referer", "size", "created", "completed_at")
+             "sequential", "mirrors", "quality", "referer", "size", "created", "completed_at", "priority", "tags", "note")
 
 
 class BackupError(Exception):
@@ -162,7 +162,7 @@ def _portable_task(item: dict, manager) -> DownloadTask | None:
     parts = [sanitize_filename(p) for p in inside.replace("\\", "/").split("/") if p not in ("", ".", "..")]
     t = DownloadTask(url, os.path.join(manager.settings.download_dir, *parts), sanitize_filename(str(item["filename"])))
     plain = {"category": str, "queue": str, "connections": int, "speed_limit": int, "checksum_type": str, "checksum_value": str,
-             "sequential": bool, "quality": int, "referer": str, "created": (int, float), "completed_at": (int, float)}
+             "sequential": bool, "quality": int, "referer": str, "priority": int, "note": str, "created": (int, float), "completed_at": (int, float)}
     for key, kind in plain.items():
         value = item.get(key)
         if isinstance(value, kind) and (kind is bool or not isinstance(value, bool)):
@@ -171,6 +171,9 @@ def _portable_task(item: dict, manager) -> DownloadTask | None:
         t.mirrors = [m for m in item["mirrors"] if isinstance(m, str)][:50]
     if isinstance(item.get("size"), int) and not isinstance(item["size"], bool) and item["size"] >= 0:
         t.size = item["size"]
+    if isinstance(item.get("tags"), list):
+        t.tags = [x for x in item["tags"] if isinstance(x, str)]
+    t.sane()
     t.set_speed_limit(t.speed_limit)
     t.name_locked = True
     if item.get("done") is True:

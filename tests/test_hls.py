@@ -780,7 +780,7 @@ class AddWindowTests(_WindowTests):
                     self.assertEqual(d.name_var.get(), "film.ts")
                     self.assertEqual(list(d.quality_box.cget("values")),
                                      ["1080p · 5.0 Mb/s · about 357.6 MB", "360p · 800 kb/s · about 57.2 MB",
-                                      "Only the playlist (.m3u8)"])
+                                      "Only the playlist itself"])
                     self.assertEqual((d.quality_var.get()[:5], d._quality()), ("1080p", 0))
                     self.assertTrue(d.quality_box.winfo_ismapped())
                     d.quality_box.current(1)
@@ -796,7 +796,7 @@ class AddWindowTests(_WindowTests):
             server.httpd.blobs["/blob/trip/index.m3u8"] = fm.playlist(["a.ts"], 90)
             app, d = self.open("modern", server.url("/blob/trip/index.m3u8"), filename="index.m3u8")
             self.assertEqual((d.info_label.cget("text"), d.name_var.get()), ("A stream · 1m 30s", "trip.ts"))
-            self.assertEqual(list(d.quality_box.cget("values")), ["As it is", "Only the playlist (.m3u8)"])
+            self.assertEqual(list(d.quality_box.cget("values")), ["As it is", "Only the playlist itself"])
             d.url_var.set(server.url("/file/2000/x.zip"))
             deadline = time.monotonic() + 10
             while "resumable" not in d.info_label.cget("text") and time.monotonic() < deadline:

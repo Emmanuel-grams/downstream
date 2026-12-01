@@ -35,7 +35,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from .. import APP_NAME, VERSION, winapi
+from .. import APP_NAME, VERSION, commands, winapi
 from . import aria2
 from .pairing import KEY_HEADER, NONCE_RE, key_matches, proof
 
@@ -185,7 +185,9 @@ class _Handler(BaseHTTPRequestHandler):
             if not clean:
                 self._reply(400, {"error": "no valid URLs"})
                 return
-            self.server.owner.handle("add", {"items": clean, "batch": bool(payload.get("batch")), "client": client})
+            what = {"items": clean, "batch": bool(payload.get("batch")), "client": client}
+            options = commands.clean(payload.get("options")) if client == "local" else None  # (another start's command line)
+            self.server.owner.handle("add", {**what, "options": options} if options else what)
             self._reply(200, {"ok": True, "count": len(clean)})
         elif self.path == "/show":
             self.server.owner.handle("show", {})
@@ -202,7 +204,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 # What another start of Downstream may ask the one that's running (with the key).
-COMMANDS = ("add", "pause_all", "resume_all", "quit", "hash", "links")
+COMMANDS = ("add", "pause_all", "resume_all", "quit", "hash", "links", "start_queue", "stop_queue")
 
 
 def _clean_cookies(value) -> list[dict]:

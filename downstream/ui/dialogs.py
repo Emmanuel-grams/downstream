@@ -17,7 +17,7 @@ from pathlib import Path
 from tkinter import filedialog, ttk
 from typing import TYPE_CHECKING
 
-from .. import APP_NAME, VERSION, browsers, clock, grabber, i18n, install, privacy, shortcuts, updates, winapi
+from .. import APP_NAME, VERSION, browsers, clock, dates, grabber, i18n, install, privacy, shortcuts, updates, winapi
 from .. import categories
 from ..categories import category_for
 from ..config import PRIVATE_USER_AGENT, Settings, data_dir, is_encrypted, site_of
@@ -29,6 +29,7 @@ from ..hashes import NAMES as HASH_NAMES
 from ..hashes import Cancelled, compute_hashes, parse_hash
 from ..integration import BROWSER_EXTENSION, aria2
 from ..util import (
+    cookies_in,
     existing_ancestor,
     expand_pattern,
     format_header_lines,
@@ -43,7 +44,7 @@ from ..util import (
     sanitize_filename,
 )
 from ..winapi import protect_secret, unprotect_secret
-from . import access, customize, fx
+from . import access, customize, feeds, fx, library
 from .settings_search import SettingsSearch
 from .widgets import Dialog, SideNav, ask_yes_no, make_button, make_notebook, order_buttons, show_message
 
@@ -81,7 +82,7 @@ def release_date(iso: str) -> str:
         when = datetime.datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone()
     except (ValueError, AttributeError, OSError):
         return ""
-    return f"{when:%B} {when.day}, {when.year}"
+    return dates.long(when)
 
 
 def int_value(var: tk.Variable, lo: int, hi: int, default: int) -> int:
@@ -337,8 +338,18 @@ class AddDialog(Dialog):
         self.info_label.pack(side="left", padx=(px(6), 0))
 
         self.quality_label = ttk.Label(b, text="Quality")  # (only for a stream, once its playlist has been read)
-        self.quality_box = ttk.Combobox(b, textvariable=self.quality_var, state="readonly")
+        self.stream_row = ttk.Frame(b)
+        self.quality_box = ttk.Combobox(self.stream_row, textvariable=self.quality_var, state="readonly")
+        self.quality_box.pack(fill="x")
         self._qualities: list[int] = []
+        more = self.tracks_row = ttk.Frame(self.stream_row)  # (and only where there's a choice)
+        self.sound_var, self.text_var = tk.StringVar(), tk.StringVar()
+        self._sounds: dict[str, str] = {}
+        self._texts: dict[str, str] = {}
+        self.sound_label = ttk.Label(more, text="Sound")
+        self.sound_box = ttk.Combobox(more, textvariable=self.sound_var, state="readonly", width=18)
+        self.text_label = ttk.Label(more, text="Subtitles")
+        self.text_box = ttk.Combobox(more, textvariable=self.text_var, state="readonly", width=18)
 
         ttk.Label(b, text="Save as").grid(row=5, column=0, sticky="w", padx=(0, px(12)))
         ttk.Entry(b, textvariable=self.name_var).grid(row=5, column=1, columnspan=2, sticky="we", pady=px(4))
@@ -365,7 +376,7 @@ class AddDialog(Dialog):
         self.adv = ttk.Frame(b)
         self.adv.columnconfigure(1, weight=1)
         self.adv.columnconfigure(3, weight=1)
-        edge = theme.fonts["base"].measure("When done") + px(18)  # the same left edge for both halves of the form
+        edge = theme.fonts["base"].measure(i18n.auto("When done")) + px(18)  # the same left edge for both halves of the form
         b.columnconfigure(0, minsize=edge)
         self.adv.columnconfigure(0, minsize=edge)
         r = 0
@@ -388,6 +399,7 @@ class AddDialog(Dialog):
         self.remember_box.pack(side="left")
         self.login_note = ttk.Label(login_row, text="", style="Small.TLabel")
         self.login_note.pack(side="left", padx=(px(10), 0))
+        make_button(login_row, text="Cookies from a file…", style="Link.TButton", command=self._cookies_file).pack(side="right")
         r += 1
         ttk.Label(self.adv, text="Headers").grid(row=r, column=0, sticky="nw", padx=(0, px(12)), pady=px(3))
         self.headers_text = _ScrolledText(self.adv, theme, height=2, width=50, mono=True)
@@ -484,6 +496,28 @@ class AddDialog(Dialog):
         if self._cookie_list and self.cookies_var.get().strip() == self._cookie_text.strip():
             return self._cookie_list
         return None
+
+    def _cookies_file(self):
+        """The cookies for this address's site, from a cookies.txt a browser add-on saved."""
+        host = site_of(self.url_var.get())
+        if not host:
+            show_message(self, self.theme, "Cookies from a file", "Enter the address first.", "warning")
+            return
+        path = filedialog.askopenfilename(parent=self, title="Choose a cookies.txt", filetypes=[("Cookie files", "*.txt"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
+                found = cookies_in(f.read(4 * 1024 ** 2), host, time.time())
+        except OSError as e:
+            show_message(self, self.theme, "Cookies from a file", f"It can't be read: {e.strerror or e}", "error")
+            return
+        if not found:
+            show_message(self, self.theme, "Cookies from a file", f"There are no cookies for {host} in that file.", "warning")
+            return
+        self._cookie_list = found
+        self._cookie_text = "; ".join(f"{c['name']}={c['value']}" for c in found)
+        self.cookies_var.set(self._cookie_text)
 
     def _browse(self):
         if _browse_folder(self, self.folder_var):
@@ -601,7 +635,7 @@ class AddDialog(Dialog):
                 r = http.probe(url, headers, opts, keep_stream=True, creds=creds)
                 try:
                     if r.url.lower().startswith("http") and hls.may_be_one(r.content_type, r.url, url) and \
-                            hls.looks_like_one(r.content_type, r.stream.peek(4096)):
+                            streams.is_one(r.content_type, r.stream.peek(4096)):
                         out = ("stream", (r, streams.look(r, headers, opts, creds)))
                     else:
                         out = ("ok", r)
@@ -676,22 +710,42 @@ class AddDialog(Dialog):
         if found is None:
             if self._qualities:
                 self._qualities = []
+                self._sounds, self._texts = {}, {}
                 self.quality_label.grid_remove()
-                self.quality_box.grid_remove()
+                self.stream_row.grid_remove()
             return
         px = self.theme.px
         choices: dict[str, int] = {}
         for v in found.variants or [hls.Variant("")]:
             size = v.bandwidth * found.seconds / 8
             label = " · ".join(x for x in ("Sound only" if v.sound_only else "", v.label,
-                                           f"about {human_size(size)}" if size else "") if x)
+                                           i18n.tr("about {size}", size=human_size(size)) if size else "") if x)
             choices.setdefault(label or "As it is", v.bandwidth)
-        choices["Only the playlist (.m3u8)"] = streams.PLAYLIST_ITSELF
+        choices["Only the playlist itself"] = streams.PLAYLIST_ITSELF
         self._qualities = list(choices.values())
         self.quality_box.configure(values=list(choices), height=min(14, len(choices)))
         self.quality_var.set(next(iter(choices)))
-        self.quality_label.grid(row=4, column=0, sticky="w", padx=(0, px(12)))
-        self.quality_box.grid(row=4, column=1, columnspan=2, sticky="we", pady=px(4))
+        self.quality_label.grid(row=4, column=0, sticky="nw", padx=(0, px(12)), pady=(px(10), 0))
+        self.stream_row.grid(row=4, column=1, columnspan=2, sticky="we", pady=px(4))
+        best = found.variants[0] if found.variants else hls.Variant("")
+        usual = best.sound("")
+        self._sounds = {t.label: t.key for t in best.sounds} if len(best.sounds) > 1 else {}
+        self._texts = {"None": "", **({"All of them": "all"} if len(best.texts) > 1 else {}), **{t.label: t.key for t in best.texts}} \
+            if best.texts else {}
+        for widget in (self.sound_label, self.sound_box, self.text_label, self.text_box, self.tracks_row):
+            widget.pack_forget()
+        if self._sounds:
+            self.sound_box.configure(values=list(self._sounds))
+            self.sound_var.set(usual.label)
+            self.sound_label.pack(side="left", padx=(0, px(8)))
+            self.sound_box.pack(side="left", padx=(0, px(18)))
+        if self._texts:
+            self.text_box.configure(values=list(self._texts))
+            self.text_var.set("None")
+            self.text_label.pack(side="left", padx=(0, px(8)))
+            self.text_box.pack(side="left")
+        if self._sounds or self._texts:
+            self.tracks_row.pack(fill="x", pady=(px(8), 0))
 
     def _quality(self) -> int:
         """(0 for the best, which is the first)"""
@@ -752,6 +806,8 @@ class AddDialog(Dialog):
             queue=self.queue_choice.value(),
             sequential=self.sequential_var.get(),
             quality=self._quality(),
+            sound=self._sounds.get(self.sound_var.get(), ""),
+            subtitles=self._texts.get(self.text_var.get(), ""),
             rules=False,
         )
         if not explicit_folder and os.path.normcase(task.folder) != os.path.normcase(folder):
@@ -1199,8 +1255,10 @@ HIDE_NOTES = {
     "vpn": "Downloads wait while it's down. Use a VPN that covers name lookups (DNS) too.",
 }
 
+THEME_LABELS = {"dark": "Dark", "light": "Light", "system": "Same as Windows"}
+
 # The icons of the Settings pages.
-PAGE_GLYPHS = {"general": "settings", "downloads": "download", "appearance": "paint", "window": "window", "accessibility": "person",
+PAGE_GLYPHS = {"general": "settings", "downloads": "download", "automatic": "bolt", "appearance": "paint", "window": "window", "accessibility": "person",
                "connection": "globe",
                "limits": "speed", "privacy": "shield", "logins": "lock", "browser": "link", "scheduler": "calendar", "advanced": "apps",
                "updates": "refresh", "about": "info"}
@@ -1227,7 +1285,7 @@ class SettingsDialog(Dialog):
         self.notify = {"toast_corner": tk.StringVar(value=s.toast_corner), "quiet_fullscreen": tk.BooleanVar(value=s.quiet_fullscreen),
                        "sound_done": tk.StringVar(value=s.sound_done), "sound_failed": tk.StringVar(value=s.sound_failed)}
         tabs = {}
-        pages = [("general", "General"), ("downloads", "Downloads"), ("appearance", "Appearance"),
+        pages = [("general", "General"), ("downloads", "Downloads"), ("automatic", "Automatic"), ("appearance", "Appearance"),
                  ("window", "Window"), ("accessibility", "Accessibility"), ("connection", "Connection"), ("limits", "Limits"),
                  ("privacy", "Privacy"), ("logins", "Sites and logins"), ("browser", "Browser"), ("scheduler", "Scheduler"), ("advanced", "Advanced"),
                  ("updates", "Updates"), ("about", "About")]
@@ -1256,6 +1314,7 @@ class SettingsDialog(Dialog):
                                        height=4,
                                        selectmode="browse")
         self.rules_list.configure(height=3)
+        self.rules_list.said = True
         for col, title, width in (("days", "Days", 140), ("hours", "Hours", 160), ("limit", "Speed", 100)):
             self.rules_list.heading(col, text=title, anchor="w")
             self.rules_list.column(col, width=px(width))
@@ -1283,14 +1342,15 @@ class SettingsDialog(Dialog):
                        "resume yourself still goes. Count it the way your provider does: this counts only what "
                        "Downstream downloads.").grid(row=6, column=0, columnspan=2, sticky="w", pady=(px(6), 0))
         ttk.Separator(lm).grid(row=7, column=0, columnspan=2, sticky="we", pady=px(12))
-        ttk.Label(lm, text="Wait meanwhile", style="Bold.TLabel").grid(row=8, column=0, columnspan=2, sticky="w")
-        ttk.Checkbutton(lm, text="While the internet connection is metered", variable=var("pause_metered")).grid(
-            row=9, column=0, columnspan=2, sticky="w", pady=(px(4), 0))
-        low = ttk.Frame(lm)
-        low.grid(row=10, column=0, columnspan=2, sticky="w")
-        ttk.Checkbutton(low, text="On battery, once it's down to", variable=var("pause_battery")).pack(side="left")
-        ttk.Spinbox(low, from_=5, to=95, increment=5, textvariable=var("battery_level"), width=5).pack(side="left", padx=px(8))
-        ttk.Label(low, text="percent").pack(side="left")
+        ttk.Label(lm, text="Making way", style="Bold.TLabel").grid(row=8, column=0, columnspan=2, sticky="w")
+        row = ttk.Frame(lm)
+        row.grid(row=9, column=0, columnspan=2, sticky="we", pady=(px(6), 0))
+        self.meanwhile = {name: var(name) for name in ("pause_metered", "pause_battery", "battery_level", "yield_screen", "yield_others")}
+        self.meanwhile["yield_speed"] = tk.StringVar(value=speed_label(s.yield_speed))
+        make_button(row, text="Waiting and slowing down…", command=lambda: customize.MeanwhileDialog(
+            self, self.theme, self.meanwhile).show()).pack(side="left")
+        ttk.Label(row, text="For metered internet, the battery, games, other programs.", style="Small.TLabel").pack(
+            side="left", padx=(px(12), 0))
 
         # ---- Logins
         lg = tabs["logins"]
@@ -1302,6 +1362,7 @@ class SettingsDialog(Dialog):
                        "time.").grid(row=1, column=0, columnspan=2, sticky="w", pady=(px(2), px(6)))
         self._site_rules = [dict(x) for x in s.site_rules]
         self.sites_list = ttk.Treeview(lg, columns=("site", "what"), show="headings", height=3, selectmode="browse")
+        self.sites_list.said = True
         for col, title, width in (("site", "Site", 150), ("what", "What's different", 250)):
             self.sites_list.heading(col, text=title, anchor="w")
             self.sites_list.column(col, width=px(width))
@@ -1455,7 +1516,8 @@ class SettingsDialog(Dialog):
             from . import fx
             from .modern import ModernSidebar
 
-            nav = ModernSidebar(left, theme, fx.clock_for(self), [("", items)], choose, width=px(200), reveal=self.reveal)
+            nav = ModernSidebar(left, theme, fx.clock_for(self), [("", items)], choose, width=px(200), reveal=self.reveal,
+                                item_height=31)
             size = (570, 486)
         else:
             nav = SideNav(left, theme, items, choose, width=px(176))
@@ -1524,8 +1586,12 @@ class SettingsDialog(Dialog):
         master.trace_add("write", sync)
         sync()
 
+    def _open_feeds(self):
+        feeds.FeedsDialog(self.app, self)
+        self.feeds_note.configure(text=feeds.last_look(self.app.settings))
+
     def _fill_pages(self, tabs: dict, var) -> None:
-        """General, Downloads, Appearance, Connection and Advanced."""
+        """General, Downloads, Automatic, Appearance, Connection and Advanced."""
         app, s, px = self.app, self.app.manager.settings, self.theme.px
         label_pad = {"sticky": "w", "padx": (0, px(16)), "pady": px(4)}
 
@@ -1577,7 +1643,7 @@ class SettingsDialog(Dialog):
         ttk.Label(d, text="If the file exists").grid(row=r + 1, column=0, **label_pad)
         self.exists_var = tk.StringVar(value="Rename the new file" if s.on_exists == "rename" else "Overwrite it")
         ttk.Combobox(d, textvariable=self.exists_var, values=["Rename the new file", "Overwrite it"],
-                     state="readonly", width=22).grid(row=r + 1, column=1, sticky="w", pady=px(4))
+                     state="readonly", width=26).grid(row=r + 1, column=1, sticky="w", pady=px(4))
         self._check(d, r + 2, "Sort them into category folders (Video, Music, …)", var("category_subfolders"))
         make_button(d, text="Categories…", command=self._change_categories).grid(row=r + 2, column=2, padx=(px(8), 0), sticky="e")
         ttk.Label(d, text="Inside those, by").grid(row=r + 3, column=0, **label_pad)
@@ -1586,28 +1652,70 @@ class SettingsDialog(Dialog):
                      width=22).grid(row=r + 3, column=1, sticky="w", pady=px(4))
         self._check(d, r + 4, "Give files the date the server reports", var("preserve_timestamp"))
         self._check(d, r + 5, "Deleted files go to the Recycle Bin", var("delete_to_bin"))
-        r = self._group(d, r + 6, "Archives")
+        self._check(d, r + 6, "Check files with the checksum their site publishes, if it does", var("find_checksums"))
+        r = self._group(d, r + 7, "Archives")
         extract = var("auto_extract")
-        self._check(d, r, "Extract zip and tar archives when they finish", extract)
-        self._follow(extract, self._check(d, r + 1, "Then delete the archive", var("extract_delete"), indent=True))
-        r = self._group(d, r + 2, "Links you copy")
+        self._check(d, r, "Test them for damage when they finish", var("test_archives"))
+        self._check(d, r + 1, "Extract zip, tar, 7z and rar archives when they finish", extract)
+        self._follow(extract, self._check(d, r + 2, "Then delete the archive", var("extract_delete"), indent=True))
+
+        # ---- Automatic: what comes by itself, and what's done again by itself
+        a = tabs["automatic"]
+        a.columnconfigure(1, weight=1)
+        r = self._group(a, 0, "Links")
         watch = var("clipboard_monitor")
-        self._check(d, r, "Offer to download links I copy", watch)
-        types = ttk.Label(d, text="File types")
+        self._check(a, r, "Offer to download links I copy", watch)
+        types = ttk.Label(a, text="File types")
         types.grid(row=r + 1, column=0, sticky="w", padx=(px(24), px(16)), pady=px(4))
-        entry = ttk.Entry(d, textvariable=var("clipboard_exts"))
+        entry = ttk.Entry(a, textvariable=var("clipboard_exts"))
         entry.grid(row=r + 1, column=1, columnspan=2, sticky="we", pady=px(4))
         self._follow(watch, types, entry)
+        self._check(a, r + 2, "Show a small window to drop links on, above the others", var("drop_window"))
+        r = self._group(a, r + 3, "A folder for links")
+        watched = var("watch_folder")
+        self._check(a, r, "Add the links in files put in this folder to the queue", watched)
+        where = ttk.Label(a, text="Folder")
+        where.grid(row=r + 1, column=0, sticky="w", padx=(px(24), px(16)), pady=px(4))
+        watch_dir = var("watch_dir")
+        entry = ttk.Entry(a, textvariable=watch_dir)
+        entry.grid(row=r + 1, column=1, sticky="we", pady=px(4))
+        browse = make_button(a, text="Browse…", command=lambda: _browse_folder(self, watch_dir))
+        browse.grid(row=r + 1, column=2, padx=(px(8), 0))
+        self._follow(watched, where, entry, browse)
+        ttk.Label(a, text="Internet shortcuts (.url), text files and Metalink files. They move to its Added folder.",
+                  style="Small.TLabel").grid(row=r + 2, column=0, columnspan=3, sticky="w", padx=(px(24), 0))
+        r = self._group(a, r + 3, "Feeds")
+        row = ttk.Frame(a)
+        row.grid(row=r, column=0, columnspan=3, sticky="we")
+        make_button(row, text="Feeds…", command=self._open_feeds).pack(side="left")
+        self.feeds_note = ttk.Label(row, text=feeds.last_look(s), style="Small.TLabel")
+        self.feeds_note.pack(side="left", padx=(px(12), 0))
+        r = self._group(a, r + 1, "When a download fails")
+        ttk.Label(a, text="Try it again").grid(row=r, column=0, **label_pad)
+        self.own["retry_later"] = (tk.StringVar(value=customize.RETRIES[s.retry_later]), customize.RETRIES)
+        ttk.Combobox(a, textvariable=self.own["retry_later"][0], values=list(customize.RETRIES.values()), state="readonly",
+                     width=24).grid(row=r, column=1, columnspan=2, sticky="w", pady=px(3))
+        ttk.Label(a, text="If the site was busy or out of reach. (Not if the file is gone, say.)", style="Small.TLabel").grid(
+            row=r + 1, column=0, columnspan=3, sticky="w")
 
         # ---- Appearance
         p = tabs["appearance"]
         r = self._group(p, 0, "Look and theme")
         self.look_var = tk.StringVar(value=LOOK_LABELS[s.look])
-        self.theme_var = tk.StringVar(value=s.theme.capitalize())
+        self.theme_var = tk.StringVar(value=THEME_LABELS[s.theme])
         for label, variable, values in (("Look", self.look_var, list(LOOK_LABELS.values())),
-                                        ("Theme", self.theme_var, ["Dark", "Light"])):
+                                        ("Theme", self.theme_var, list(THEME_LABELS.values()))):
             ttk.Label(p, text=label).grid(row=r, column=0, **label_pad)
             ttk.Combobox(p, textvariable=variable, values=values, state="readonly", width=26).grid(
+                row=r, column=1, sticky="w", pady=px(4))
+            r += 1
+        self.languages = [("auto", "Same as Windows")] + i18n.available()
+        self.language_var = None
+        if len(self.languages) > 2:  # (once there's a language besides English to choose: see i18n)
+            names = dict(self.languages)
+            self.language_var = tk.StringVar(value=names.get(s.language, names["auto"]))
+            ttk.Label(p, text="Language").grid(row=r, column=0, **label_pad)
+            ttk.Combobox(p, textvariable=self.language_var, values=[n for _, n in self.languages], state="readonly", width=26).grid(
                 row=r, column=1, sticky="w", pady=px(4))
             r += 1
         r = customize.fill_colours(self, p, r, var)
@@ -1630,16 +1738,6 @@ class SettingsDialog(Dialog):
         for variable in (self.look_var, self.motion_var):
             variable.trace_add("write", sync_motion)
         sync_motion()
-        self.languages = [("auto", "Same as Windows")] + i18n.available()
-        self.language_var = None
-        if len(self.languages) > 2:  # (once there's a language besides English to choose: see i18n)
-            r = self._group(p, r + 3, "Language")
-            names = dict(self.languages)
-            self.language_var = tk.StringVar(value=names.get(s.language, names["auto"]))
-            ttk.Combobox(p, textvariable=self.language_var, values=[n for _, n in self.languages], state="readonly",
-                         width=26).grid(row=r, column=0, columnspan=2, sticky="w", pady=px(4))
-            ttk.Label(p, text="Takes effect when Downstream starts again.", style="Small.TLabel").grid(
-                row=r + 1, column=0, columnspan=3, sticky="w")
 
         # ---- Connection
         c = tabs["connection"]
@@ -1792,9 +1890,12 @@ class SettingsDialog(Dialog):
         choice(r, "Reduce movement", self.motion_var, list(MOTION_LABELS.values()), "No fades or moving colours")
         r = self._group(a, r + 1, "Keyboard")
         self._check(a, r, "Show a thick outline around what the keyboard is on", var("strong_focus"))
-        make_button(a, text="Keyboard shortcuts…", style="Link.TButton", command=app.show_shortcuts).grid(
-            row=r + 1, column=0, columnspan=3, sticky="w", pady=px(2))
-        r = self._group(a, r + 2, "Notifications")
+        self._check(a, r + 1, "Read aloud what the keyboard is on", var("read_focus"))
+        line = ttk.Frame(a)
+        line.grid(row=r + 2, column=0, columnspan=3, sticky="we", pady=px(2))
+        make_button(line, text="Keyboard shortcuts…", style="Link.TButton", command=app.show_shortcuts).pack(side="left")
+        ttk.Label(line, text="Narrator, NVDA and JAWS are noticed by themselves.", style="Small.TLabel").pack(side="right")
+        r = self._group(a, r + 3, "Notifications")
         self.hold_var = tk.StringVar(value=HOLD_LABELS.get(s.notify_seconds, f"{s.notify_seconds} seconds"))
         choice(r, "Keep them on screen", self.hold_var, list(HOLD_LABELS.values()),
                "Esc in the main window closes them")
@@ -2023,20 +2124,25 @@ class SettingsDialog(Dialog):
                      "notify_names", "browser_integration", "browser_show_dialog", "sched_enabled", "tray_icon",
                      "close_to_tray", "animations", "startup_animation", "cap_enabled", "auto_extract",
                      "extract_delete", "check_updates", "aria2_enabled", "safe_colors", "underline_links",
-                     "strong_focus", "speak"):
+                     "strong_focus", "speak", "read_focus", "watch_folder"):
             if name in v:
                 setattr(s, name, bool(v[name].get()))
         customize.save(self, s)
         s.battery_level = int_value(v["battery_level"], 5, 95, s.battery_level)
+        try:
+            s.yield_speed = parse_speed(self.meanwhile["yield_speed"].get()) or s.yield_speed
+        except ValueError:
+            pass
         s.download_dir = v["download_dir"].get().strip() or s.download_dir
         s.clipboard_exts = v["clipboard_exts"].get().strip()
+        s.watch_dir = v["watch_dir"].get().strip()
         s.on_exists = "rename" if self.exists_var.get().startswith("Rename") else "overwrite"
         self._save_accessibility(s)
         s.hide_with, s.vpn_adapter = self._hiding()
         if s.hide_with == "vpn" and not s.vpn_adapter:
             show_message(self, self.theme, "Privacy", "Choose which network connection is your VPN's.", "warning")
             return
-        s.theme = self.theme_var.get().lower()
+        s.theme = next(k for k, label in THEME_LABELS.items() if label == self.theme_var.get())
         s.look = next((k for k, label in LOOK_LABELS.items() if label == self.look_var.get()), s.look)
         if self.language_var is not None:
             s.language = next((code for code, name in self.languages if name == self.language_var.get()), s.language)
@@ -2142,7 +2248,7 @@ class SettingsDialog(Dialog):
         windows = f"Windows {platform.release()}, build {platform.version()}" if winapi.IS_WINDOWS else platform.platform()
         return [
             ("Version", VERSION),
-            ("Look", f"{'Modern' if theme.modern else 'Legacy'}, {theme.name}"),
+            ("Look", f"{i18n.auto('Modern' if theme.modern else 'Legacy')}, {i18n.auto(theme.name.capitalize()).lower()}"),
             ("Running from", running),
             ("Python", f"{platform.python_version()}, Tk {self.tk.call('info', 'patchlevel')}"),
             ("System", windows),
@@ -2232,6 +2338,8 @@ class SettingsDialog(Dialog):
         self.try_button.pack(side="left")
         self.try_button.why = "Tick “Accept downloads from the extension” first."
         self._copy_button(row, "Copy test link", self.app.aria2.start_test).pack(side="left", padx=(px(8), 0))
+        make_button(row, text="Or use a bookmark…", style="Link.TButton",
+                    command=lambda: customize.BookmarkDialog(self, self.app).show()).pack(side="right")
         self.catcher_status = ttk.Label(f, style="Muted.TLabel", justify="left", wraplength=wide)
         self.catcher_status.grid(row=11, column=0, columnspan=5, sticky="w", pady=(px(6), 0))
 
@@ -2705,14 +2813,15 @@ def days_text(days: list[int]) -> str:
     if days == [5, 6]:
         return "Weekends"
     parts, i = [], 0
+    names = [i18n.auto(name) for name in _DAY_NAMES]
     while i < len(days):
         j = i
         while j + 1 < len(days) and days[j + 1] == days[j] + 1:
             j += 1
         if j - i >= 2:
-            parts.append(f"{_DAY_NAMES[days[i]]}–{_DAY_NAMES[days[j]]}")
+            parts.append(f"{names[days[i]]}–{names[days[j]]}")
         else:
-            parts += [_DAY_NAMES[d] for d in days[i:j + 1]]
+            parts += [names[d] for d in days[i:j + 1]]
         i = j + 1
     return ", ".join(parts) or "No days"
 
@@ -2880,6 +2989,7 @@ class QueuesDialog(Dialog):
             self.list.heading(col, text=title, anchor="w")
             self.list.column(col, width=px(width))
         self.list.grid(row=2, column=0, sticky="nsew")
+        self.list.said = True
         self.list.bind("<<TreeviewSelect>>", lambda e: self._sync())
         self.list.bind("<Double-1>", lambda e: self._edit())
         side = ttk.Frame(b)
@@ -3127,6 +3237,21 @@ class PropertiesDialog(Dialog):
             self.headers_text.text.configure(state="disabled")
             self.mirrors_text.text.configure(state="disabled")
 
+        # ---- Notes
+        n = ttk.Frame(nb, padding=px(16))
+        n.columnconfigure(1, weight=1)
+        n.rowconfigure(2, weight=1)
+        nb.add(n, text="Notes")
+        ttk.Label(n, text="Tags").grid(row=0, column=0, sticky="nw", padx=(0, px(12)), pady=px(6))
+        self.tags = library.TagField(n, app, task.tags)
+        self.tags.grid(row=0, column=1, sticky="we", pady=px(3))
+        ttk.Label(n, text="Words of your own, separated by commas. The sidebar lists them.", style="Small.TLabel").grid(
+            row=1, column=1, sticky="w", pady=(0, px(8)))
+        ttk.Label(n, text="Note").grid(row=2, column=0, sticky="nw", padx=(0, px(12)), pady=px(6))
+        self.note_text = _ScrolledText(n, theme, height=10, width=50)
+        self.note_text.set(task.note)
+        self.note_text.grid(row=2, column=1, sticky="nsew", pady=px(3))
+
         # ---- Checksum
         k = ttk.Frame(nb, padding=px(16))
         k.columnconfigure(1, weight=1)
@@ -3254,6 +3379,7 @@ class PropertiesDialog(Dialog):
         if self.queue_choice.shown:
             manager.move_to_queue([t], self.queue_choice.value())
         manager.set_sequential([t], self.sequential_var.get())
+        t.tags, t.note = self.tags.value(), self.note_text.get().strip()
         t.checksum_type = kind
         t.checksum_value = self.sum_var.get().strip().lower() if kind else ""
         if not t.is_running:

@@ -1,5 +1,5 @@
 """Downstream - a multi-connection download manager for Windows, built on the Python standard library."""
 
 APP_NAME = "Downstream"
-VERSION = "1.29.0"
+VERSION = "1.30.0"
 APP_ID = "Downstream.DownloadManager"

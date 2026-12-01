@@ -11,12 +11,14 @@ sites. Rough sizes from the planning list.
   more, or a separate download, which ends the one-file design. Your call on how it's shipped.
   (Since 1.28 unprotected `.m3u8` streams are downloaded as they are, given their playlist's address: `engine/hls.py`,
   `engine/streams.py` and `engine/mp4.py`.)
-- **7z and rar extraction:** 7-Zip (its command-line `7z.exe`, or the 7z.dll). Zip and tar already work.
 - **Tk 9 and Python 3.14:** 1.25 is built with Python 3.13, the last with Tk 8.6 (security fixes until October 2029).
   Tk 9 draws and scales differently, so both looks need going over.
-- **Screen readers:** Tk tells Windows' UI Automation nothing about its widgets, so Narrator and NVDA can't read the
-  windows (notifications can be read aloud since 1.24.0). Doing it properly means a UI Automation provider for the
-  list, the buttons and the fields, by hand, or another toolkit.
+- **Screen readers, further:** since 1.30 the controls are annotated (`ui/reader.py`), which is checked through UI Automation but not
+  by someone who uses a screen reader. Reading fields letter by letter, and lists as tables, would need a provider of our own.
+- **A licence:** there's no LICENSE file, so nobody may copy or change the code without asking. winget and Scoop ask for one's name
+  (`tools/packages.py`, LICENSE_NAME).
+- **winget:** `packaging/winget` is ready to propose to microsoft/winget-pkgs.
+- **BitTorrent** and **remote control** (from a phone or another PC) were left out on purpose.
 - **File-host pages** (the "wait 30 seconds, then download" sites): needs trying on real sites, one by one.
 
 ## Design
@@ -27,9 +29,9 @@ sites. Rough sizes from the planning list.
 that draws them. The one chosen is number 4, Fold: `downstream/ui/logo.py` draws it in the app and
 `tools/make_icons.py` in the icon files. The legacy look keeps the original logo in its window icon and About page.
 
-## Other languages (groundwork in)
+## Other languages
 
-Since 1.19.0 the interface's text can come from translation tables, but no translation ships yet.
+Since 1.30 every window can be in another language, and Spanish ships.
 
 ### Where it is now
 
@@ -40,26 +42,19 @@ Since 1.19.0 the interface's text can come from translation tables, but no trans
 - Tables are `downstream/locales/<code>.json`. `python -m tools.strings` writes `_template.json` with every
   text, and reports for each table what's missing, what's no longer used, and any `{value}`
   that doesn't match the English. The tests run the same check.
-- Settings > General gets a Language choice (Same as Windows, or a language) once there's a table besides
-  English; it takes effect when Downstream starts again. The build carries every table.
+- Settings > Appearance has a Language choice (Same as Windows, or a language). The build carries every table.
+- `ui/wording.py` looks up the windows' texts that are in plain English in the code, on their way to the screen (`i18n.auto`).
+  The code keeps the English, and so do the variables behind lists to choose from. Texts that are put together
+  (`f"{n} downloads added"`) are in the tables as `"{0} downloads added"`.
 - `DOWNSTREAM_LANGUAGE=pseudo` shows the interface in a made-up language: accented, a third longer and in
   brackets. Anything still in plain English hasn't been put through `tr()` yet, and a cramped layout shows.
-- **Put through so far:** the main window: menu bar and every menu, toolbar (both looks), sidebar,
-  column headings, statuses, status bar, details pane, the empty list, keyboard shortcuts, and the tray
-  menu and tooltip. Category names show translated but stay English on disk, as folder names.
+- Category names show translated but stay English on disk, as folder names. The log stays English.
 
 ### Still to do
 
-1. **The dialogs** (`ui/dialogs.py`, about 450 texts; `ui/stats.py`, `ui/widgets.py`), and the
-   notifications and messages in `ui/main_window.py`.
-2. **Dialogs that read their own labels back** (If the file exists, Proxy, the speed presets'
-   "Unlimited", Look, Theme): they need to map by position or key instead, before their labels change.
-3. **Engine messages shown to you** (errors in the Status column, the download log): they're English
-   text made in the engine; give them a code and values, and translate where they're shown.
-4. **Units and dates:** "MB/s", "2m 3s" and dates follow English; Windows' own formats could be used.
-5. **A first translation,** by someone fluent, checked with the pseudo-language for layouts that overflow
-   (German runs about a third longer than English).
-6. Legacy look: translated text shows in both looks. Say if the legacy look should stay English.
+1. **A native speaker's check of the Spanish.**
+2. **Plurals in the plain texts** are the English one with an "s": Spanish gets by with that, other languages need `ntr()`.
+3. **Units:** "MB/s" and "2m 3s" follow English.
 
 ## Browser extension (work in progress)
 

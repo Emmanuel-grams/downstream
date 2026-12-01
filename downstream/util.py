@@ -97,8 +97,9 @@ def day_and_time(ts: float, now: float, twelve: bool) -> tuple[str, str]:
     days = (datetime.date(n.tm_year, n.tm_mon, n.tm_mday) - datetime.date(t.tm_year, t.tm_mon, t.tm_mday)).days
     if days in (0, 1):
         return ("yesterday" if days else "today"), hour
-    date = f"{time.strftime('%b', t)} {t.tm_mday}"
-    return (date if t.tm_year == n.tm_year else f"{date}, {t.tm_year}"), ""
+    from . import dates
+
+    return dates.short(datetime.date(t.tm_year, t.tm_mon, t.tm_mday), t.tm_year != n.tm_year), ""
 
 
 # --------------------------------------------------------------------------- file names
@@ -311,6 +312,29 @@ def unique_name(folder: str | os.PathLike, name: str, taken: set[str] | None = N
         candidate = f"{root} ({i}){ext}"
         i += 1
     return candidate
+
+
+def cookies_in(text: str, host: str, now: float) -> list[dict]:
+    """The cookies for a host in a cookies.txt (Netscape's format, as browser add-ons save them), each with its scope."""
+    out, host = [], host.lower()
+    for line in text.splitlines():
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif not line.strip() or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) != 7:
+            continue
+        domain, wide, path, secure, expires, name, value = (p.strip() for p in parts)
+        bare = domain.lstrip(".").lower()
+        host_only = wide.upper() != "TRUE" and not domain.startswith(".")
+        if not bare or not name or (host != bare if host_only else not (host == bare or host.endswith("." + bare))):
+            continue
+        if re.fullmatch(r"\d{1,12}", expires) and 0 < int(expires) < now:
+            continue
+        out.append({"domain": bare, "hostOnly": host_only, "path": path or "/", "secure": secure.upper() == "TRUE", "name": name,
+                    "value": value})
+    return out[:300]
 
 
 def existing_ancestor(path: str | os.PathLike) -> Path:

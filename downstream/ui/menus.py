@@ -16,7 +16,10 @@ import tkinter as tk
 from typing import TYPE_CHECKING, Any, Callable
 
 from .. import winapi
+from ..i18n import tr
 from . import fx
+
+said: Callable | None = None  # told of the item that's lit (see reader.py)
 
 if TYPE_CHECKING:
     from .theme import Theme
@@ -526,6 +529,12 @@ class _Session:
     def _set_active(self, level: _Level, index: int) -> None:
         if index == level.active:
             return
+        if 0 <= index < len(level.menu.entries) and said is not None:
+            e = level.menu.entries[index]
+            if e["type"] != "separator":
+                state = "" if e["type"] not in ("check", "radio") else tr("on") if _marked(e) else tr("off")
+                said(level.win, str(e.get("label", "")).replace("&", ""), str(e.get("accelerator", "") or ""),
+                     str(e.get("state", "normal")) != "disabled", tr("opens a menu") if e["type"] == "cascade" else state)
         if level.canvas is not None:
             level.active = index
             self._glide(level, index)

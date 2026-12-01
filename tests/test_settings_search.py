@@ -131,7 +131,7 @@ class InTheWindowTests(_WindowTests):
                 self.assertEqual(d.focus_lastfor().winfo_class(), "TEntry", "the field, not the buttons beside it")
                 # a check box, found by a related word and chosen from the list
                 found = self.look_for(d, "unpack")
-                s.tree.selection_set(str(found.index("Extract zip and tar archives when they finish")))
+                s.tree.selection_set(str(found.index("Extract zip, tar, 7z and rar archives when they finish")))
                 s._open_selected()
                 self.pump(0.1)
                 self.assertEqual(d.nav.current, "downloads")

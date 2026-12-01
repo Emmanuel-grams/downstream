@@ -369,6 +369,21 @@ def animations_on() -> bool:
     return True
 
 
+def shown_theme(name: str) -> str:
+    """"dark" or "light", for Settings.theme: "system" is what Windows' own apps are in."""
+    if name != "system":
+        return name
+    if not IS_WINDOWS:
+        return "dark"
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+            return "light" if winreg.QueryValueEx(key, "AppsUseLightTheme")[0] else "dark"
+    except OSError:
+        return "light"  # (Windows before that setting)
+
+
 def monitor_work_area(x: int, y: int) -> tuple[int, int, int, int] | None:
     """Work area (left, top, right, bottom) of the monitor showing screen point (x, y), or the nearest one."""
     if not IS_WINDOWS:

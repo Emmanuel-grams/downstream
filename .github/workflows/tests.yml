@@ -1,0 +1,36 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.13", "3.10"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      # Only the standard library: there's nothing to install.
+      - name: The texts and their translations
+        run: python -X utf8 -m tools.strings --check
+      - name: The tests
+        # A few of the window tests time animations, and can fail on a machine that's busy: those that fail are run once more.
+        run: python -X utf8 -X faulthandler -W ignore -m tools.testing

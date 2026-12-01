@@ -17,13 +17,14 @@ import webbrowser
 from pathlib import Path
 from tkinter import filedialog, ttk
 
-from .. import APP_NAME, VERSION, clock, i18n, install, jumplist, metalink, shortcuts, speech, taskbar, updates, winapi
+from .. import APP_NAME, VERSION, clock, commands, dates, i18n, incoming, install, jumplist, metalink, shortcuts, speech, taskbar, updates, winapi
 from ..browsers import ContactLog
 from ..i18n import N_, ntr, tr
 from .. import categories, util
 from ..config import Settings, data_dir
 from ..engine import DownloadManager, Status
 from ..engine.task import ACTIVE_STATUSES, PREVIEWABLE, DownloadTask
+from ..hotkey import Hotkey
 from ..integration import BROWSER_EXTENSION, aria2
 from ..integration.pairing import load_or_create_key, prepare_extension
 from ..integration.server import IntegrationServer
@@ -48,9 +49,13 @@ from .dialogs import (
     show_about,
     speed_label,
 )
-from . import access, fx
+from . import access, feeds, fx, library, wording
+from .dropwindow import DropWindow
+from .feeds import FeedsDialog
 from .images import app_icon, pie_image
+from . import menus, reader
 from .menus import PopupMenu
+from .reader import Reader
 from .modern import (
     ACT_AFTER_MS,
     AuroraHeader,
@@ -114,12 +119,16 @@ COLUMNS = [
     ("category", N_("Category"), 96, "w", False),
     ("queue", N_("Queue"), 104, "w", False),
     ("folder", N_("Folder"), 180, "w", False),
+    ("priority", N_("Priority"), 76, "w", False),
+    ("tags", N_("Tags"), 130, "w", False),
+    ("note", N_("Note"), 180, "w", False),
 ]
+PRIORITIES = {1: N_("High"), 0: N_("Normal"), -1: N_("Low")}
 USUAL_COLUMNS = ["size", "progress", "speed", "eta", "status", "added"]
-SPARE_COLUMNS = ("folder", "queue", "category", "site", "finished", "added", "eta", "size")  # what makes way first
+SPARE_COLUMNS = ("note", "tags", "folder", "priority", "queue", "category", "site", "finished", "added", "eta", "size")  # what makes way first
 # The modern look's widths, for its larger type.
 MODERN_WIDTHS = {"size": 92, "progress": 68, "speed": 100, "eta": 92, "status": 230, "added": 148, "finished": 148, "site": 150,
-                 "category": 112, "queue": 120, "folder": 200}
+                 "category": 112, "queue": 120, "folder": 200, "priority": 88, "tags": 140, "note": 200}
 # The toolbar's buttons, in groups, and the ones that are usually there.
 TOOLBAR = (("add", "batch", "grab"), ("resume", "pause", "remove", "undo"), ("queue", "pause_all", "resume_all", "retry"),
            ("schedule", "stats", "folder", "settings"))
@@ -133,7 +142,7 @@ SORT_LABELS = {
     None: N_("Queue order"), "name": N_("Name"), "size": N_("Size"), "progress": N_("Progress"),
     "speed": N_("Speed"), "eta": N_("Time left"), "status": N_("Status"), "added": N_("Date added"),
     "finished": N_("Date finished"), "site": N_("Site"), "category": N_("Category"), "queue": N_("Queue"),
-    "folder": N_("Folder"),
+    "folder": N_("Folder"), "priority": N_("Priority"), "tags": N_("Tags"), "note": N_("Note"),
 }
 
 _STATUS_ORDER = {Status.DOWNLOADING: 0, Status.CONNECTING: 1, Status.VERIFYING: 2, Status.QUEUED: 3,
@@ -154,7 +163,7 @@ class App:
         categories.configure(settings.categories)
         util.set_units(settings.size_units, settings.speed_units)
         self.keys = keymap.current(settings.keys)
-        self.theme = Theme(root, settings.theme, settings.look, accent=settings.accent, density=settings.density,
+        self.theme = Theme(root, winapi.shown_theme(settings.theme), settings.look, accent=settings.accent, density=settings.density,
                            accent_icon=settings.accent_icon)
         self._icon_path = settings.icon_file if os.path.isfile(settings.icon_file) else ""
         shortcuts.custom_icon = self._icon_path
@@ -170,6 +179,9 @@ class App:
         self.ui_queue: queue.Queue = queue.Queue()
         self.toasts = ToastManager(root, self.theme)
         self.speaker = speech.Speaker()
+        self.reader = Reader(root, self.speaker.say)
+        self.toasts.told = self.reader.notification
+        menus.said = self.reader.menu
         self._set_up_toasts()
         self.filter_key = settings.last_view if settings.start_view == "last" else settings.start_view
         self.sort_key: str | None = None
@@ -206,6 +218,9 @@ class App:
         self.tray: TrayIcon | None = None
         self._apply_tray()
         self._bound: list[str] = []
+        self.incoming = incoming.Incoming(manager, settings_path.parent)
+        self.drop_window: DropWindow | None = None
+        self.hotkey: Hotkey | None = None
         self.drop: DropTarget | None = None
         self._drop_note: tk.Frame | None = None
         self._build()
@@ -238,10 +253,12 @@ class App:
         self._poll()
         root.after(400, self._take_drops)
         root.after(2000, self._sync_icon)
+        root.after(1200, self._apply_extras)
         if updated_from:
             root.after(1500, lambda: self.toasts.show(
                 f"{APP_NAME} was updated", f"You now have version {VERSION} (it was {updated_from}).", "success",
                 duration=9000))
+        self.incoming.start()
         if updates.check_due(settings):
             root.after(20_000, self._check_for_update)  # once the start's own work has settled
 
@@ -354,25 +371,7 @@ class App:
         body.grid(row=3, column=0, sticky="nsew")
         body.columnconfigure(2, weight=1)
         body.rowconfigure(0, weight=1)
-        if theme.modern:
-            cats = [(f"cat:{cat}", CATEGORY_GLYPHS.get(cat, "page"), tr(cat)) for cat in categories.names()]
-            sections = [(tr("Downloads"), [(key, glyph, tr(text)) for key, glyph, text in FILTERS])]
-            if self.settings.sidebar_categories:
-                sections.append((tr("Categories"), cats))
-            if self.settings.queues:  # (only once there's more than the main queue)
-                sections.append((tr("Queues"), [(f"queue:{qid}", "queue", name) for qid, name in self._queue_list()]))
-            side = ModernSidebar(body, theme, self.clock, sections, self.set_filter, width=px(206), reveal=self.reveal)
-            side.grid(row=0, column=0, sticky="ns")
-            self.side_items = side.items
-            if self.filter_key in self.side_items:
-                side.select(self.filter_key)
-        else:
-            side = self._tk(tk.Frame(body, width=px(206)), "surface")
-            side.grid(row=0, column=0, sticky="ns")
-            side.pack_propagate(False)
-            self._build_sidebar(side)
-        if not self.settings.show_sidebar:
-            side.grid_remove()
+        self._build_side(body)
         self.paned = ttk.Panedwindow(body, orient="vertical")
         self.paned.grid(row=0, column=2, sticky="nsew")
         if theme.modern:
@@ -434,6 +433,49 @@ class App:
         self.speed_graph = graph
         graph.bind("<Button-1>", lambda e: self.stats_dialog())
         Tooltip(graph, lambda: tr("The last minute, up to {speed}", speed=human_speed(self.speed_graph.top)), theme)
+
+    def _build_side(self, body):
+        """The sidebar."""
+        theme, px = self.theme, self.theme.px
+        self._tags_shown = self._side_tags()
+        if theme.modern:
+            cats = [(f"cat:{cat}", CATEGORY_GLYPHS.get(cat, "page"), tr(cat)) for cat in categories.names()]
+            sections = [(tr("Downloads"), [(key, glyph, tr(text)) for key, glyph, text in FILTERS])]
+            if self.settings.sidebar_categories:
+                sections.append((tr("Categories"), cats))
+            if self.settings.queues:  # (only once there's more than the main queue)
+                sections.append((tr("Queues"), [(f"queue:{qid}", "queue", name) for qid, name in self._queue_list()]))
+            if self._tags_shown:
+                sections.append((tr("Tags"), [(f"tag:{tag}", "tag", tag) for tag in self._tags_shown]))
+            side = ModernSidebar(body, theme, self.clock, sections, self.set_filter, width=px(206), reveal=self.reveal)
+            side.grid(row=0, column=0, sticky="ns")
+            self.side_items = side.items
+            if self.filter_key in self.side_items:
+                side.select(self.filter_key)
+        else:
+            side = self._tk(tk.Frame(body, width=px(206)), "surface")
+            side.grid(row=0, column=0, sticky="ns")
+            side.pack_propagate(False)
+            self._build_sidebar(side)
+        self._side = side
+        if not self.settings.show_sidebar:
+            side.grid_remove()
+
+    def _side_tags(self) -> list[str]:
+        """The sidebar's: the most used ones, in alphabetical order."""
+        with self.manager.lock:
+            tasks = list(self.manager.tasks)
+        return sorted(library.all_tags(tasks)[:library.MOST_TAGS], key=str.casefold)
+
+    def _check_tags(self):
+        """The sidebar again, when there's a tag more or less."""
+        if self._side_tags() == self._tags_shown:
+            return
+        body = self._side.master
+        self._side.destroy()
+        self._tk_widgets = [w for w in self._tk_widgets if w[0].winfo_exists()]
+        self._build_side(body)
+        self.set_filter(self.filter_key)
 
     # Everything the toolbar can have: key, icon, caption, action, tooltip.
     def _toolbar_all(self) -> dict[str, tuple]:
@@ -508,6 +550,7 @@ class App:
                                      font=theme.fonts["base"], borderwidth=0, bg=bg, fg=theme.c["text"],
                                      insertbackground=theme.c["text"], selectbackground=theme.c["select"],
                                      selectforeground=theme.c["text"])
+        self.search_entry.said_as = N_("Search downloads")
         self.search_entry.pack(side="left", ipady=px(5), fill="x", expand=True)
         self.search_hint = tk.Label(parent, text=tr("Search downloads"), font=theme.fonts["base"], bg=bg,
                                     fg=theme.c["muted"])
@@ -552,6 +595,7 @@ class App:
         for key, opt in (("surface2", "bg"), ("text", "fg"), ("text", "insertbackground"),
                          ("select", "selectbackground"), ("text", "selectforeground")):
             self._tk(self.search_entry, key, opt)
+        self.search_entry.said_as = N_("Search downloads")
         self.search_entry.pack(side="left", ipady=px(5), padx=(0, px(8)))
         self.search_hint = self._tk(tk.Label(search, text=tr("Search downloads"), font=theme.fonts["base"]), "surface2")
         self._tk(self.search_hint, "muted", "fg")
@@ -605,6 +649,12 @@ class App:
                 item = SidebarItem(side, self.theme, f"queue:{qid}", "queue", name, self.set_filter)
                 item.pack(fill="x")
                 self.side_items[f"queue:{qid}"] = item
+        if self._tags_shown:
+            section(tr("Tags"))
+            for tag in self._tags_shown:
+                item = SidebarItem(side, self.theme, f"tag:{tag}", "tag", tag, self.set_filter)
+                item.pack(fill="x")
+                self.side_items[f"tag:{tag}"] = item
         if self.filter_key in self.side_items:
             self.side_items[self.filter_key].set_selected(True)
 
@@ -619,6 +669,7 @@ class App:
         cols = [c[0] for c in COLUMNS]
         self.tree = ttk.Treeview(frame, columns=cols, displaycolumns=self._columns(), show="tree headings",
                                  selectmode="extended", height=4)
+        self.tree.said_as = N_("Downloads")
         prefix, zoom = self._width_prefix, self.theme.access.zoom
         widths = {k: round(v * zoom) for k, v in (self.settings.column_widths or {}).items()
                   if isinstance(v, (int, float))}
@@ -877,12 +928,32 @@ class App:
         m.add_command(label=tr("Select all"), accelerator=self.keys["select_all"], command=self.select_all)
         m.add_command(label=tr("Check MD5 / SHA-256…"), accelerator=self.keys["hash"], command=self.hashes_selected,
                       state="normal" if len(tasks) == 1 and tasks[0].status == Status.COMPLETED else "disabled")
-        m.add_command(label=tr("Properties"), accelerator=self.keys["properties"], command=self.properties_selected,
-                      state="normal" if len(tasks) == 1 else "disabled")
+        m.add_command(label=tr("Change them…") if len(tasks) > 1 else tr("Properties"), accelerator=self.keys["properties"],
+                      command=self.properties_selected, state=has)
+
+    def _filter_menu(self, master) -> PopupMenu:
+        """What the sidebar has, for the keyboard."""
+        menu = self.theme.make_menu(master)
+        self._filter_var = tk.StringVar(value=self.filter_key)
+        groups = [[(key, tr(text)) for key, _, text in FILTERS], [(f"cat:{c}", tr(c)) for c in categories.names()]]
+        if self.settings.queues:
+            groups.append([(f"queue:{qid}", name) for qid, name in self._queue_list()])
+        if self._tags_shown:
+            groups.append([(f"tag:{tag}", tag) for tag in self._tags_shown])
+        for n, group in enumerate(groups):
+            if n:
+                menu.add_separator()
+            for key, label in group:
+                menu.add_radiobutton(label=label, value=key, variable=self._filter_var, command=lambda k=key: self.set_filter(k))
+        return menu
 
     def _menu_view(self, m: PopupMenu):
+        m.add_cascade(label=tr("Only"), menu=self._filter_menu(m))
         self._details_var = tk.BooleanVar(value=self.settings.show_details)
         m.add_checkbutton(label=tr("Details pane"), variable=self._details_var, command=self.toggle_details)
+        self._drop_var = tk.BooleanVar(value=self.settings.drop_window)
+        m.add_checkbutton(label=tr("Drop window"), variable=self._drop_var,
+                          command=lambda: self.set_drop_window(self._drop_var.get()))
         s = self.settings
         self._side_var, self._sbar_var = tk.BooleanVar(value=s.show_sidebar), tk.BooleanVar(value=s.show_statusbar)
         m.add_checkbutton(label=tr("Sidebar"), variable=self._side_var,
@@ -905,7 +976,7 @@ class App:
                               command=lambda: self.set_look("legacy"))
         theme.add_separator()
         self._theme_var = tk.StringVar(value=self.settings.theme)
-        for name, label in (("dark", N_("Dark")), ("light", N_("Light"))):
+        for name, label in (("dark", N_("Dark")), ("light", N_("Light")), ("system", N_("Same as Windows"))):
             theme.add_radiobutton(label=tr(label), value=name, variable=self._theme_var,
                                   command=lambda n=name: self.set_theme(n))
         theme.add_separator()
@@ -932,7 +1003,9 @@ class App:
             m.add_command(label=tr("Browsers…"), command=lambda: self.settings_dialog("browser"))
         m.add_command(label=tr("Check any file's MD5 / SHA-256…"), command=self.check_file_hashes)
         m.add_command(label=tr("Statistics…"), command=self.stats_dialog)
+        m.add_command(label=tr("History…"), accelerator=self.keys["history"], command=self.history_dialog)
         m.add_command(label=tr("Queues…"), command=self.queues_dialog)
+        m.add_command(label=tr("Feeds…"), command=self.feeds_dialog)
         m.add_separator()
         m.add_command(label=tr("Settings…"), accelerator=self.keys["settings"], command=self.settings_dialog)
 
@@ -988,6 +1061,45 @@ class App:
         menu.add_separator()
         menu.add_command(label=tr("Queues…"), command=self.queues_dialog)
         return menu
+
+    def _priority_menu(self, master) -> PopupMenu:
+        menu = self.theme.make_menu(master)
+        tasks = self.selected_tasks()
+        self._priority_var = tk.StringVar(value=str(tasks[0].priority) if len({t.priority for t in tasks}) == 1 else "")
+        for value, label in PRIORITIES.items():
+            menu.add_radiobutton(label=tr(label), value=str(value), variable=self._priority_var,
+                                 command=lambda v=value: (self.manager.set_priority(self.selected_tasks(), v), self.refresh()))
+        return menu
+
+    def _tags_menu(self, master) -> PopupMenu:
+        menu = self.theme.make_menu(master)
+        tasks = self.selected_tasks()
+        self._tag_vars = {}
+        for tag in library.all_tags(list(self.manager.tasks))[:library.MOST_TAGS]:
+            self._tag_vars[tag] = var = tk.BooleanVar(value=all(tag in t.tags for t in tasks))
+            menu.add_checkbutton(label=tag, variable=var, command=lambda tag=tag, var=var: self.tag_selected(tag, var.get()))
+        if self._tag_vars:
+            menu.add_separator()
+        menu.add_command(label=tr("New tag…"), command=self.new_tag)
+        return menu
+
+    def tag_selected(self, tag: str, on: bool):
+        for t in self.selected_tasks():
+            t.tags = library.tags_in(", ".join([*t.tags, tag])) if on else [x for x in t.tags if x != tag]
+        self.manager.mark_dirty()
+        self._row_cache.clear()
+        self.refresh()
+
+    def new_tag(self):
+        tasks = self.selected_tasks()
+        tags = library.TagDialog(self, tasks).show() if tasks else None
+        if tags is None:
+            return
+        for t in tasks:
+            t.tags = tags if len(tasks) == 1 else library.tags_in(", ".join([*t.tags, *tags]))
+        self.manager.mark_dirty()
+        self._row_cache.clear()
+        self.refresh()
 
     def _move_to_queue_menu(self, master) -> PopupMenu:
         menu = self.theme.make_menu(master)
@@ -1085,6 +1197,8 @@ class App:
             move.add_command(label=tr("Down"), accelerator=self.keys["down"], command=lambda: self.move_selected("down"))
             move.add_command(label=tr("To the bottom"), command=lambda: self.move_selected("bottom"))
             m.add_cascade(label=tr("Move in queue"), menu=move)
+            m.add_cascade(label=tr("Priority"), menu=self._priority_menu(m))
+            m.add_cascade(label=tr("Tags"), menu=self._tags_menu(m))
             if self.settings.queues:
                 m.add_cascade(label=tr("Move to queue"), menu=self._move_to_queue_menu(m))
             m.add_separator()
@@ -1092,8 +1206,8 @@ class App:
             m.add_command(label=tr("Remove and delete files"), accelerator=self.keys["delete"],
                           command=lambda: self.remove_selected(delete_files=True))
             m.add_separator()
-            m.add_command(label=tr("Properties"), accelerator=self.keys["properties"], command=self.properties_selected,
-                          state=st(one))
+            m.add_command(label=tr("Properties") if one else tr("Change them…"), accelerator=self.keys["properties"],
+                          command=self.properties_selected)
         m.popup(event.x_root, event.y_root)
 
     # ================================================================== keyboard
@@ -1118,7 +1232,7 @@ class App:
             "remove": lambda: show("remove", self.remove_selected), "retry": lambda: show("retry", self.retry_failed),
             "delete": lambda: show("remove", lambda: self.remove_selected(delete_files=True)),
             "undo": lambda: show("undo", self.undo_remove), "select_all": self.select_all, "copy": self.copy_url,
-            "hash": self.hashes_selected, "paste": self.add_from_clipboard,
+            "hash": self.hashes_selected, "history": self.history_dialog, "paste": self.add_from_clipboard,
             "up": lambda: self.move_selected("up"), "down": lambda: self.move_selected("down"),
         }
         for sequence in self._bound:
@@ -1213,6 +1327,8 @@ class App:
             return t.category == key[4:]
         if key.startswith("queue:"):
             return self.manager.queue_of(t) == key[6:]
+        if key.startswith("tag:"):
+            return key[4:] in t.tags
         return True
 
     def visible_tasks(self) -> list[DownloadTask]:
@@ -1220,7 +1336,8 @@ class App:
             tasks = list(self.manager.tasks)
         q = self.search_var.get().strip().lower()
         out = [t for t in tasks if self._matches(t, self.filter_key)
-               and (not q or q in t.filename.lower() or q in t.url.lower())]
+               and (not q or q in t.filename.lower() or q in t.url.lower() or q in t.note.lower()
+                    or any(q in tag.lower() for tag in t.tags))]
         key = self.sort_key
         if key:
             keyfn = {
@@ -1236,6 +1353,9 @@ class App:
                 "category": lambda t: (t.category, t.filename.lower()),
                 "queue": lambda t: (self.manager.queue_name(self.manager.queue_of(t)).lower(), t.filename.lower()),
                 "folder": lambda t: (t.folder.lower(), t.filename.lower()),
+                "priority": lambda t: (-t.priority, t.filename.lower()),
+                "tags": lambda t: (not t.tags, ", ".join(t.tags).casefold(), t.filename.lower()),
+                "note": lambda t: (not t.note, t.note.casefold(), t.filename.lower()),
             }[key]
             out.sort(key=keyfn, reverse=self.sort_reverse)
         return out
@@ -1275,9 +1395,14 @@ class App:
                 return tr("Paused · will restart (no resume)")
             return tr("Paused")
         if s == Status.COMPLETED:
+            if t.archive_ok is False:
+                return tr("Completed · the archive is damaged")
             return tr("Completed · checksum OK") if t.checksum_ok else tr("Completed")
         if s == Status.FAILED:
-            return tr("Failed · {error}", error=t.error) if t.error else tr("Failed")
+            at = self.manager.retries_at(t)
+            if at and t.error:
+                return tr("Failed · {error} · tries again {when}", error=i18n.auto(t.error), when=self._when(at))
+            return tr("Failed · {error}", error=i18n.auto(t.error)) if t.error else tr("Failed")
         return s.value
 
     def advice(self, t: DownloadTask) -> str:
@@ -1364,6 +1489,7 @@ class App:
         name = self._fitted(t.filename, self._fit_name)
         status = STATUS_GAP + self._fitted(self.status_text(t), self._fit_status)
         category, queue_name = t.category, self.manager.queue_name(self.manager.queue_of(t))
+        priority = PRIORITIES[t.priority]
         values = (
             size,
             self._progress_text(t),
@@ -1376,6 +1502,9 @@ class App:
             tr(category),
             tr(queue_name),
             t.folder,
+            tr(priority) if t.priority else "",
+            ", ".join(t.tags),
+            " ".join(t.note.split())[:200],
         )
         state = self._dot_key(t)
         fraction = 1.0 if state in ("failed", "completed") else (t.progress or 0)
@@ -1476,6 +1605,7 @@ class App:
             self.empty_box.place(relx=0.5, rely=0.52, anchor="center")
 
     def _update_sidebar(self):
+        self._check_tags()
         with self.manager.lock:
             tasks = list(self.manager.tasks)
         for key, item in self.side_items.items():
@@ -1522,6 +1652,10 @@ class App:
         limit = rule["limit"] if rule else self.settings.global_speed_limit
         text = (tr("Limit: {limit} (by time of day)", limit=speed_label(limit)) if rule else
                 tr("Limit: {limit}", limit=speed_label(limit)))
+        if self.manager.yielding:
+            limit = speed_label(min(limit or self.settings.yield_speed, self.settings.yield_speed))
+            text = tr("Limit: {limit} (something is full screen)", limit=limit) if self.manager.yielding == "screen" else \
+                tr("Limit: {limit} (other programs download)", limit=limit)
         if self.settings.cap_enabled:
             used, cap, period, _ = self.manager.cap_status()
             text += "   ·   " + (tr("{used} of {cap} today", used=human_size(used), cap=human_size(cap))
@@ -1756,6 +1890,12 @@ class App:
     def queues_dialog(self):
         return QueuesDialog(self)
 
+    def history_dialog(self):
+        return library.HistoryDialog(self)
+
+    def feeds_dialog(self):
+        return FeedsDialog(self)
+
     def queues_changed(self, rebuild: bool = True):
         """After queues were added, renamed or removed: save, and rebuild the sidebar's list of them."""
         self._save_settings()
@@ -1969,6 +2109,12 @@ class App:
                 self._show_drop_note(False)
             else:
                 self._dropped(kind, what[0])
+        small = self.drop_window
+        for kind, *what in small.drop.take() if small is not None and small.drop is not None else ():
+            if kind in ("enter", "leave"):
+                small.over(kind == "enter" and what[0])
+            else:
+                self._dropped(kind, what[0])
         self.root.after(100, self._take_drops)
 
     def _show_drop_note(self, on: bool):
@@ -2090,6 +2236,12 @@ class App:
         tasks = self.selected_tasks()
         if len(tasks) == 1:
             PropertiesDialog(self, tasks[0])
+            self._row_cache.clear()
+            self.refresh()
+        elif tasks and library.SeveralDialog(self, tasks).show():
+            self._row_cache.clear()
+            self.refresh()
+            self.confirm(tr("{n} downloads changed", n=len(tasks)))
 
     def hashes_selected(self):
         """MD5 and SHA-256 of the selected finished download, with a box to paste the published hash into."""
@@ -2226,7 +2378,16 @@ class App:
         s = self.settings
         layout = (s.accent, s.accent_icon, s.density, *map(tuple, (s.columns, s.toolbar, s.status_items)), s.toolbar_text, s.show_sidebar,
                   s.sidebar_categories, s.sidebar_counts, s.show_statusbar, tuple(categories.names()), tuple(sorted(self.keys.items())))
-        return s.theme, s.look, access.moving(s), access.from_settings(s, self.theme.dpi_scale), layout
+        return winapi.shown_theme(s.theme), s.look, access.moving(s), access.from_settings(s, self.theme.dpi_scale), layout
+
+    def set_language(self):
+        """Have the window in the language the settings say."""
+        before = i18n.current()
+        if i18n.set_language(os.environ.get("DOWNSTREAM_LANGUAGE") or self.settings.language) != before:
+            wording.install()
+            self._fits.clear()
+            self._rebuild()
+            self._set_jump_list()
 
     def set_layout(self, **changes):
         """Change how the window is laid out (from its menus)."""
@@ -2242,8 +2403,9 @@ class App:
         self.toasts.seconds, self.toasts.still = s.notify_seconds, access.still(s)
         self.toasts.speak = self.say if s.speak else None
         self.toasts.corner, self.toasts.quiet = s.toast_corner, s.quiet_fullscreen
-        if not s.speak:
+        if not s.speak and not s.read_focus:
             self.speaker.stop()
+        self.reader.configure(s.screen_reader == "on" or (s.screen_reader == "auto" and reader.running()), s.read_focus)
 
     def say(self, title: str, message: str):
         self.speaker.say(speech.spoken(title, message))
@@ -2266,6 +2428,7 @@ class App:
         self._fits.clear()
         style_window(self.root, self.theme)
         self._sync_icon()
+        self._apply_extras()
 
     def _sync_icon(self):
         """The icon in the notification area, and the shortcuts', in the same colours as the window's. (A file is made for
@@ -2458,7 +2621,7 @@ class App:
         current = self.manager.settings
         old_look = self._appearance()
         old_port, old_startup = current.server_port, current.launch_at_startup
-        old_way = self.manager.way_out()
+        old_way, old_language = self.manager.way_out(), current.language
         for f in dataclasses.fields(Settings):
             if f.name not in ("geometry", "column_widths", "show_details", "icon_file"):
                 setattr(current, f.name, getattr(new, f.name))
@@ -2470,6 +2633,8 @@ class App:
         self._bind_tree_keys()
         self._row_cache.clear()
         self._apply_appearance(old_look)
+        if current.language != old_language:
+            self.set_language()
         if self.manager.way_out() != old_way:
             kept = self.manager.reroute()
             if kept:
@@ -2482,6 +2647,8 @@ class App:
             if not self.server.start():
                 show_message(self.root, self.theme, "Browser integration", self.server.error, "warning")
         self._apply_tray()
+        self._apply_extras()
+        self.incoming.wake()
         if current.launch_at_startup != old_startup:
             try:
                 winapi.set_launch_at_startup(current.launch_at_startup)
@@ -2492,6 +2659,39 @@ class App:
         self._save_settings()
         self.manager.wake()
         self.refresh()
+
+    # ---- the drop window, and the keys for any program
+
+    def _apply_extras(self):
+        """Have them as the settings say."""
+        if self._quitting:
+            return
+        wanted = self.settings.drop_window
+        if self.drop_window is not None and (not wanted or not self.drop_window.winfo_exists() or
+                                             self.drop_window.drawn != self._drop_look()):
+            self.drop_window.close()
+            self.drop_window = None
+        if wanted and self.drop_window is None:
+            self.drop_window = DropWindow(self)
+            self.drop_window.drawn = self._drop_look()
+        keys = self.keys.get("anywhere", "")
+        if (self.hotkey.keys if self.hotkey is not None else "") != keys:
+            if self.hotkey is not None:
+                self.hotkey.stop()
+                self.hotkey = None
+            if keys:
+                self.hotkey = Hotkey(keys, lambda: self.ui_queue.put(("hotkey", {})))
+                if not self.hotkey.begin():
+                    self.toasts.show("Those keys are taken", f"Another program has {keys}. Choose others in Settings > Window > "
+                                     "Keyboard shortcuts.", "warning", duration=9000)
+
+    def _drop_look(self) -> tuple:
+        return self.theme.name, self.theme.look, self.theme.accent, self.theme.scale
+
+    def set_drop_window(self, on: bool):
+        self.settings.drop_window = on
+        self._save_settings()
+        self._apply_extras()
 
     # ================================================================== notification area
 
@@ -2675,6 +2875,13 @@ class App:
             if self._clip_tick % 3 == 0:
                 self._check_clipboard()
                 self._update_tray()
+                if self.drop_window is not None and self.drop_window.winfo_exists():
+                    self.drop_window.show_progress()
+                self.reader.look_again()
+                if self.settings.screen_reader == "auto" and self._clip_tick % 12 == 0 and reader.running() != self.reader.on:
+                    self.reader.configure(not self.reader.on, self.settings.read_focus)
+                if self.settings.theme == "system" and winapi.shown_theme("system") != self.theme.name:
+                    self._apply_appearance((self.theme.name, *self._appearance()[1:]))
             want = self.settings.prevent_sleep and self.manager.any_running()
             if want != self._awake:
                 winapi.keep_system_awake(want)
@@ -2737,6 +2944,10 @@ class App:
                 self.toasts.show("Extracted", f"{os.path.basename(where)}\n{task.log_lines[-1][1]}"
                                  if s.notify_names else self.named(task), "success",
                                  actions=[("Open folder", lambda p=where: winapi.open_path(p))])
+            elif kind == "damaged":
+                self.toasts.show("The archive is damaged", f"{self.named(task)}\nDownloading it again may help, unless it's "
+                                 "damaged on the site too.", "warning",
+                                 actions=[("Download again", lambda t=task: self.manager.redownload(t))], duration=12000)
             elif kind == "extract_failed":
                 last = task.log_lines[-1][1] if task.log_lines else ""
                 self.toasts.show("Couldn't extract it", f"{self.named(task)}\n{last}", "warning", duration=9000)
@@ -2768,11 +2979,21 @@ class App:
                 self._queue_finished()
             elif kind == "cap_reached":
                 _, cap, period, until = self.manager.cap_status()
-                when = "tomorrow" if period == "day" else f"{until:%B} {until.day}"
+                when = "tomorrow" if period == "day" else dates.long(until, False)
                 self.toasts.show("Data cap reached",
                                  f"{human_size(cap)} {'today' if period == 'day' else 'this month'}. The queue waits "
                                  f"until {when}; resume a download yourself to get it anyway.", "warning",
                                  duration=12000)
+            elif kind == "feed":
+                feeds.said(self, task)
+            elif kind == "watched":
+                name, tasks = task
+                n = len(tasks)
+                if n:
+                    self.toasts.show("Added from your folder", f"{self.named(tasks[0])}" if n == 1 else
+                                     f"{n} downloads" + (f" from {name}" if s.notify_names else ""), "info")
+                else:
+                    self.toasts.show("No links found", name if s.notify_names else "A file", "warning")
             elif kind == "cap_lifted":
                 self.toasts.show("Data cap", "A new day: the queue goes on." if self.settings.cap_period == "day"
                                  else "A new month: the queue goes on.", "info")
@@ -2847,6 +3068,11 @@ class App:
                 self._show_icon(payload["path"])
             elif kind == "command":
                 self._command(payload["command"], payload.get("path", ""))
+            elif kind == "hotkey":
+                self.bring_to_front()
+                self.add_from_clipboard()
+            elif kind == "add" and payload.get("options"):
+                self._add_as_told([i["url"] for i in payload["items"]], payload["options"])
             elif kind == "add":
                 items = payload["items"]
                 batch = payload.get("batch") or len(items) > 1
@@ -2871,10 +3097,34 @@ class App:
                                     cookies=item.get("cookies", ""), filename=item.get("filename", ""),
                                     cookie_list=item.get("cookie_list"), headers=item.get("headers"))
 
+    def _add_as_told(self, urls: list[str], options: dict):
+        """Links from the command line, with what it said about them."""
+        good = [u for u in urls if downloadable(u)]
+        tasks, said = commands.add(self.manager, good, options)
+        self.refresh()
+        n = len(tasks)
+        if n:
+            self.toasts.show("Download added" if n == 1 else f"{n} downloads added", (self.named(tasks[0]) if n == 1 else "") +
+                             (f"\n{said}" if said else ""), "warning" if said else "info")
+        if n < len(urls):
+            self.toasts.show("Not added", f"{len(urls) - n} of the links can't be downloaded.", "warning")
+
+    def _queue_command(self, name: str, start: bool):
+        found = next((qid for qid, label in self._queue_list() if label.casefold() == name.casefold()), None) if name else ""
+        if found is None:
+            self.toasts.show("No such queue", f"There's no queue called “{name}”.", "warning")
+        elif start:
+            self.manager.start_queue(found)
+        else:
+            self.manager.stop_queue(found)
+        self.refresh()
+
     def _command(self, command: str, path: str):
         """What another start of Downstream was asked to do: from the taskbar's list, Explorer's menu, or the
         uninstaller (see __main__)."""
-        if command == "hash":
+        if command in ("start_queue", "stop_queue"):
+            self._queue_command(path, command == "start_queue")
+        elif command == "hash":
             if os.path.isfile(path):
                 self.bring_to_front()
                 HashDialog.open(self, path)
@@ -3033,6 +3283,10 @@ class App:
         s.last_view = self.filter_key
         if self.drop is not None:
             self.drop.close()
+        if self.drop_window is not None:
+            self.drop_window.close()
+        if self.hotkey is not None:
+            self.hotkey.stop()
         self._save_settings()
         self.server.stop()
         if self.contacts is not None:
@@ -3042,6 +3296,7 @@ class App:
             self.tray = None
         self.speaker.stop()
         self.taskbar.close()
+        self.incoming.stop()
         self.manager.close()
         winapi.keep_system_awake(False)
         self._take_down()
@@ -3067,13 +3322,14 @@ class App:
 
 def run(settings: Settings, settings_path: Path, manager: DownloadManager, start_minimized: bool = False,
         initial_urls: list[str] | None = None, key: str = "", updated_from: str = "",
-        command: dict | None = None, waiting: int = 0) -> None:
+        command: dict | None = None, waiting: int = 0, options: dict | None = None) -> None:
     winapi.enable_dpi_awareness()
     winapi.stay_quick()
     winapi.set_app_user_model_id("Downstream.DownloadManager")
     # (DOWNSTREAM_LANGUAGE=pseudo tries the interface in a made-up language: see i18n)
     language = i18n.set_language(os.environ.get("DOWNSTREAM_LANGUAGE") or settings.language)
     if language != i18n.ENGLISH:
+        wording.install()
         log.info("Interface language: %s", language)
     root = tk.Tk(className=APP_NAME)
     root.withdraw()
@@ -3081,7 +3337,7 @@ def run(settings: Settings, settings_path: Path, manager: DownloadManager, start
               updated_from=updated_from)
     if initial_urls:
         app._api_request("add", {"items": [{"url": u} for u in initial_urls], "batch": len(initial_urls) > 1,
-                                 "client": "local"})
+                                 "client": "local", "options": options})
     if command:
         app._api_request("command", command)
     root.after(3000, app._set_jump_list)

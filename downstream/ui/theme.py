@@ -170,7 +170,7 @@ GLYPHS = {
     "document": "", "package": "", "apps": "", "picture": "", "page": "",
     "all": "", "queue": "", "speed": "", "menu": "", "clear": "",
     "undo": "\ue7a7", "chart": "\ue9d2", "window": "\ue737", "keyboard": "\ue765",
-    "lock": "\ue72e", "shield": "\uea18", "paint": "\ue790", "person": "\ue776",
+    "lock": "\ue72e", "shield": "\uea18", "paint": "\ue790", "person": "\ue776", "bolt": "\ue945", "tag": "\ue8ec", "history": "\ue81c", "feed": "\ue701",
     "paused": "", "done": "", "failed": "", "active": "", "copy": "",
 }
 
@@ -181,7 +181,7 @@ FALLBACK_GLYPHS = {
     "info": "i", "download": "↓", "video": "▶", "music": "♪", "document": "▤", "package": "▦",
     "apps": "▣", "picture": "▨", "page": "▯", "all": "≡", "queue": "☰", "speed": "»", "menu": "☰",
     "undo": "↶", "chart": "▤", "window": "▢", "keyboard": "⌨",
-    "lock": "⚿", "shield": "⛉", "paint": "◑", "person": "☺", "clear": "✕", "paused": "॥", "done": "✓", "failed": "✕", "active": "↓", "copy": "⎘", "chevron": "›",
+    "lock": "⚿", "shield": "⛉", "paint": "◑", "person": "☺", "bolt": "ϟ", "tag": "#", "history": "◷", "feed": "≋", "clear": "✕", "paused": "॥", "done": "✓", "failed": "✕", "active": "↓", "copy": "⎘", "chevron": "›",
 }
 
 CATEGORY_GLYPHS = {

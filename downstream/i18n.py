@@ -11,6 +11,9 @@ the code stays readable and a text nobody has translated yet simply shows in Eng
 Text written down before a language is chosen, such as a table at the top of a module, is marked with N_(),
 which changes nothing but lets tools/strings.py find it. It's translated where it's shown, with tr(text).
 
+The windows say most of theirs in plain English instead (text="Pause all"): ui/wording.py looks those up on their way to the
+screen, with auto(). Ones that are put together, f"{n} downloads added", are in the tables as "{0} downloads added".
+
 A language is a JSON file in downstream/locales named by its code (de.json, pt-BR.json):
 
     {"name": "Deutsch", "plural": "one_other",
@@ -61,6 +64,9 @@ LOCALES = Path(getattr(sys, "_MEIPASS", "")) / "downstream" / "locales" if getat
 
 _code = ENGLISH
 _strings: dict[str, str | list[str]] = {}
+_patterns: list[tuple[str, re.Pattern, str]] = []  # the texts with {values}: a piece they must have, what they look like, the translation
+_known: dict[str, str] = {}  # (what auto() found lately)
+_back: dict[str, str] = {}  # and the English of it
 _rule: Callable[[int], int] = PLURALS["one_other"]
 
 
@@ -98,6 +104,81 @@ def ntr(one: str, other: str, n: int, /, **values) -> str:
     return _fill(out, values, english)
 
 
+def translating() -> bool:
+    return _code != ENGLISH
+
+
+def auto(text: str, _depth: int = 0) -> str:
+    """A text that's shown, in the chosen language: the whole of it, or else each of its lines, or sentences. What isn't in the
+    table stays as it is."""
+    if _code == ENGLISH or not text or not any(c.isalpha() for c in text):
+        return text
+    if _code == PSEUDO:
+        return text if text.startswith("[") and "~" in text else _pseudo(text)
+    if text in _back:  # (it was translated already)
+        return text
+    found = _known.get(text)
+    if found is None:
+        found = _look_up(text, _depth)
+        if len(_known) > 4000:
+            _known.clear()
+            _back.clear()
+        _known[text] = found
+        if found != text:
+            _back[found] = text
+    return found
+
+
+def source(text: str) -> str:
+    """The English of a text auto() gave."""
+    return _back.get(text, text)
+
+
+def _look_up(text: str, depth: int) -> str:
+    found = _strings.get(text)
+    if isinstance(found, str):
+        return found
+    if depth > 3 or len(text) > 2000:
+        return text
+    if "\n" in text:
+        return "\n".join(auto(line, depth + 1) for line in text.split("\n"))
+    for needle, pattern, translation in _patterns:
+        if needle in text:
+            m = pattern.fullmatch(text)
+            if m:
+                try:
+                    return translation.format(*(auto(g, depth + 1) if g else "" for g in m.groups()),
+                                              **{k: auto(v, depth + 1) for k, v in m.groupdict().items() if v})
+                except (IndexError, KeyError, ValueError):
+                    continue
+    for between in (r"(\s+·\s+)", r"(?<=[.!?:;])(\s+)"):
+        parts = re.split(between, text)
+        if len(parts) > 2:
+            return "".join(p if n % 2 or not p.strip() else auto(p, depth + 1) for n, p in enumerate(parts))
+    return text
+
+
+def _compile(strings: dict) -> list[tuple[str, re.Pattern, str]]:
+    """The entries with {values} as patterns, those with the most of their own words first."""
+    out = []
+    for english, translation in strings.items():
+        if not isinstance(translation, str) or "{" not in english:
+            continue
+        pieces = re.split(r"\{([^{}]*)\}", english)
+        words, names = pieces[0::2], pieces[1::2]
+        if sum(len(re.findall(r"[A-Za-z]", w)) for w in words) < 4 or (len(words) > 1 and not any(len(w.strip()) > 2 for w in words)):
+            continue  # (it would fit anything)
+        pattern = ""
+        for n, word in enumerate(words):
+            pattern += re.escape(word)
+            if n < len(names):
+                name = names[n].split(":")[0].split("!")[0]
+                pattern += f"(?P<{name}>.*?)" if name.isidentifier() and f"(?P<{name}>" not in pattern else "(.*?)"
+        out.append((sum(map(len, words)), max(words, key=len), pattern, translation))
+    out.sort(key=lambda e: -e[0])
+    return [(needle, re.compile(pattern, re.S), translation) for _, needle, pattern, translation in out]
+
+
 def _fill(text: str, values: dict, english: str) -> str:
     if not values:
         return text
@@ -123,6 +204,9 @@ def set_language(wanted: str = "auto") -> str:
     code now in use. Text already on screen stays as it was: windows show the new language when built again."""
     global _code, _strings, _rule
     wanted = (wanted or "auto").strip()
+    _known.clear()
+    _back.clear()
+    _patterns.clear()
     if wanted == PSEUDO:
         _code, _strings, _rule = PSEUDO, {}, PLURALS["one_other"]
         return _code
@@ -135,6 +219,7 @@ def set_language(wanted: str = "auto") -> str:
     if table is None:
         code, table = ENGLISH, {"strings": {}, "plural": "one_other"}
     _code, _strings, _rule = code, table["strings"], PLURALS[table["plural"]]
+    _patterns.extend(_compile(_strings))
     return _code
 
 

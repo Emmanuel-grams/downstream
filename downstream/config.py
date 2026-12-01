@@ -50,7 +50,7 @@ class Settings:
     download_dir: str = ""
     category_subfolders: bool = True
     on_exists: str = "rename"  # rename | overwrite
-    theme: str = "dark"  # dark | light
+    theme: str = "dark"  # dark | light | system (as Windows' own apps)
     look: str = "modern"  # modern (gradients and animation) | legacy (the original flat look)
     animations: bool = True  # the modern look's moving gradients and effects
     # Accessibility (see ui/access.py)
@@ -62,6 +62,8 @@ class Settings:
     strong_focus: bool = False  # a thick outline around what has the keyboard
     notify_seconds: int = 0  # how long notifications stay: 0 as usual, -1 until closed
     speak: bool = False  # read notifications aloud
+    read_focus: bool = False  # and what the keyboard is on
+    screen_reader: str = "auto"  # tell screen readers of the controls: auto (while one runs) | on | off
     startup_animation: bool = True  # the modern look's animation when Downstream opens
     language: str = "auto"  # "auto" (Windows' own, if there's a table for it) or a code such as "de" (see i18n)
     confirm_exit: bool = True
@@ -83,6 +85,13 @@ class Settings:
     categories: list = field(default_factory=list)
     auto_extract: bool = False  # extract zip and tar archives when they finish
     extract_delete: bool = False  # ...and then delete the archive
+    find_checksums: bool = True  # use the checksum a site publishes beside a file
+    test_archives: bool = False  # read finished archives through, to see whether they're damaged
+    # What comes by itself (see incoming.py)
+    feeds: list = field(default_factory=list)  # [{"id", "url", "name", "every": minutes, "match", "folder", "queue", "add", …}]
+    watch_folder: bool = False  # links put in a folder go in the queue
+    watch_dir: str = ""
+    keep_history: bool = True  # what finished is remembered, after it's left the list (see history.py)
     # Updates, from Downstream's GitHub releases (see updates.py)
     check_updates: bool = True  # look for a new version once a day
     update_checked: float = 0.0  # when it last looked (time.time())
@@ -128,6 +137,10 @@ class Settings:
     pause_metered: bool = False  # the queues wait while the internet connection is metered...
     pause_battery: bool = False  # ...or this PC runs on a battery that's down to battery_level percent
     battery_level: int = 20
+    yield_screen: bool = False  # go no faster than yield_speed while something is full screen (a game, a film)...
+    yield_others: bool = False  # ...or while other programs download
+    yield_speed: int = 1024 ** 2
+    retry_later: int = 0  # minutes after which a failed download is tried again by itself (0: it isn't)
 
     # Browser integration
     browser_integration: bool = True
@@ -166,6 +179,8 @@ class Settings:
     start_view: str = "all"  # what's shown first: all | active | queued | paused | completed | failed | last
     last_view: str = "all"
     minimize_to_tray: bool = False
+    drop_window: bool = False  # a small window to drop links on, above the others
+    drop_at: str = ""  # where it is: "x,y"
     tray_click: str = "show"  # show | add | toggle (pause or resume all)
     toast_corner: str = "br"  # where notifications appear: br | bl | tr | tl
     quiet_fullscreen: bool = False  # none while a full-screen program, or a presentation, is in front
@@ -203,11 +218,12 @@ class Settings:
             return settings
         if isinstance(raw.get("proxy"), str) and raw["proxy"].startswith(_SECRET_PREFIXES):
             raw["proxy"] = unprotect_secret(raw["proxy"])  # saved encrypted: it holds a password
-        if isinstance(raw.get("site_logins"), str):  # (since 1.25 the sites and names are encrypted too)
-            try:
-                raw["site_logins"] = json.loads(unprotect_secret(raw["site_logins"]) or "[]")
-            except ValueError:
-                raw["site_logins"] = []
+        for name in ("site_logins", "feeds"):  # (since 1.25 the sites and names are encrypted too; feeds' addresses as well)
+            if isinstance(raw.get(name), str):
+                try:
+                    raw[name] = json.loads(unprotect_secret(raw[name]) or "[]")
+                except ValueError:
+                    raw[name] = []
         for f_ in fields(cls):
             if f_.name not in raw:
                 continue
@@ -237,7 +253,7 @@ class Settings:
         self.timeout = min(max(5.0, self.timeout), 600.0)
         if self.on_exists not in ("rename", "overwrite"):
             self.on_exists = "rename"
-        if self.theme not in ("dark", "light"):
+        if self.theme not in ("dark", "light", "system"):
             self.theme = "dark"
         self.text_size = min(max(100, self.text_size), 150)
         if self.contrast not in ("system", "normal", "high"):
@@ -274,6 +290,9 @@ class Settings:
         if not self.download_dir:
             self.download_dir = str(downloads_folder())
         self.battery_level = min(max(5, self.battery_level), 95)
+        self.yield_speed = max(16 * 1024, int(self.yield_speed))
+        if self.retry_later not in RETRY_LATER:
+            self.retry_later = 0
         if not re.fullmatch(r"[a-z]{1,20}|#[0-9a-f]{6}", self.accent):
             self.accent = "default"
         for name, allowed in CHOICES.items():
@@ -282,6 +301,9 @@ class Settings:
         for name in ("columns", "toolbar", "status_items"):
             setattr(self, name, list(dict.fromkeys(x for x in getattr(self, name) if isinstance(x, str))))
         self.keys = {k: v for k, v in self.keys.items() if isinstance(k, str) and isinstance(v, str)}
+        from . import incoming  # (which needs the settings)
+
+        self.feeds = [f for f in map(incoming.clean, self.feeds) if f][:incoming.MOST_FEEDS]
         self.site_rules = [r for r in map(_clean_site_rule, self.site_rules) if r]
         self.categories = [c for c in map(_clean_category, self.categories) if c]
 
@@ -345,8 +367,9 @@ class Settings:
         data = asdict(self)
         if "@" in data["proxy"]:  # user:password@host - encrypt it for this Windows user
             data["proxy"] = protect_secret(data["proxy"])
-        if data["site_logins"]:
-            data["site_logins"] = protect_secret(json.dumps(data["site_logins"]))
+        for name in ("site_logins", "feeds"):
+            if data[name]:
+                data[name] = protect_secret(json.dumps(data[name]))
         with _save_lock:
             atomic_write_json(path, data)
 
@@ -365,13 +388,15 @@ def _minutes(hhmm: str) -> int:
     return int(hours) * 60 + int(minutes)
 
 
+RETRY_LATER = (0, 15, 30, 60, 180, 720)  # minutes
+
 # What these may be set to (the first is the usual).
 CHOICES = {
     "density": ("normal", "compact", "roomy"), "open_done": ("open", "folder", "properties"),
     "open_other": ("properties", "toggle", "folder"), "tray_click": ("show", "add", "toggle"),
     "start_view": ("all", "active", "queued", "paused", "completed", "failed", "last"),
     "toast_corner": ("br", "bl", "tr", "tl"), "speed_units": ("bytes", "bits"), "size_units": ("1024", "1000"),
-    "folder_by": ("none", "site", "month"),
+    "folder_by": ("none", "site", "month"), "screen_reader": ("auto", "on", "off"),
 }
 
 

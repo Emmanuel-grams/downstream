@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 from ..quarantine import Blocked, mark_downloaded
 from ..util import human_duration, human_size, sanitize_filename, split_ext
 from ..winapi import hide_file
-from . import hls, http, mp4, route
+from . import dash, hls, http, mp4, route, subtitles
 from .errors import DownloadError, FatalDownloadError, StopRequested
 
 if TYPE_CHECKING:
@@ -43,13 +43,13 @@ _PLAIN = re.compile(r"(?:index|master|playlist|chunklist|manifest|prog_?index|st
 def name_for(url: str, name: str) -> str:
     """A name without an ending, for a stream whose own is often just index.m3u8."""
     stem, ext = split_ext(name)
-    if ext.lower() not in (".m3u8", ".m3u"):
+    if ext.lower() not in hls.LISTS:
         return stem or "stream"
     if not _PLAIN.fullmatch(stem):
         return stem
     parts = [urllib.parse.unquote(p) for p in urllib.parse.urlsplit(url).path.split("/")[:-1] if p]
     for part in reversed(parts):
-        part = split_ext(part)[0] if part.lower().endswith((".m3u8", ".smil", ".mp4", ".mov", ".mkv", ".ism")) else part
+        part = split_ext(part)[0] if part.lower().endswith((".m3u8", ".mpd", ".smil", ".mp4", ".mov", ".mkv", ".ism")) else part
         if len(part) > 2 and not _PLAIN.fullmatch(part):
             return sanitize_filename(part)
     return sanitize_filename(urllib.parse.urlsplit(url).hostname or "stream")
@@ -125,6 +125,15 @@ def fetch_text(url: str, headers: dict, opts: http.TransportOptions, creds: http
         stream.close()
 
 
+def is_dash(text: str) -> bool:
+    return dash.looks_like_one(text[:4096].encode("utf-8", "replace"))
+
+
+def is_one(content_type: str, start: bytes) -> bool:
+    """What a server answered is a stream's playlist, of either kind."""
+    return hls.looks_like_one(content_type, start) or dash.looks_like_one(start)
+
+
 def is_local_for(url: str, other: str) -> bool:
     """other is on this PC or network, and url isn't."""
     here, there = (urllib.parse.urlsplit(u).hostname or "" for u in (url, other))
@@ -139,12 +148,18 @@ def look(result: http.ProbeResult, headers: dict, opts: http.TransportOptions, c
     result.close()
     found = []
     base = result.url
-    if hls.is_master(text):
-        found = hls.variants(text, base, plain)
-        if opts.guard_local and is_local_for(base, found[0].url):
-            raise route.LocalAddress(urllib.parse.urlsplit(found[0].url).hostname or "")
-        text, base = fetch_text(found[0].url, headers, opts, creds)
-    m = hls.media(text, base, plain)
+    if is_dash(text):
+        found = dash.variants(text, base, plain)
+        m = found[0].media
+    else:
+        if hls.is_master(text):
+            found = hls.variants(text, base, plain)
+            if opts.guard_local and is_local_for(base, found[0].url):
+                raise route.LocalAddress(urllib.parse.urlsplit(found[0].url).hostname or "")
+            text, base = fetch_text(found[0].url, headers, opts, creds)
+        m = hls.media(text, base, plain)
+    if not m.pieces:
+        return Look(found, 0.0, name_for(result.url, result.filename) + ".mp4")
     return Look(found, m.seconds, name_for(result.url, result.filename) + _probable_ending(m))
 
 
@@ -321,13 +336,25 @@ class StreamJob:
         sound = None
         base = result.url
         plain = task.url.lower().startswith("http:")  # (it was asked for over http: https may only have been tried first)
-        if hls.is_master(text):
-            chosen = hls.choose(hls.variants(text, base, plain), task.quality)
-            label = chosen.label
-            if chosen.audio and chosen.audio != chosen.url:
-                sound = hls.media(*self._playlist(chosen.audio), plain)
-            text, base = self._playlist(chosen.url)
-        video = hls.media(text, base, plain)
+        self.texts: list[hls.Track] = []
+        if is_dash(text):
+            chosen = hls.choose(dash.variants(text, base, plain), task.quality)
+            label, video = chosen.label, self._with_index(chosen.media)
+            track = chosen.sound(task.sound)
+            sound = self._with_index(track.media) if track is not None else None
+            self.texts = chosen.texts
+        else:
+            if hls.is_master(text):
+                chosen = hls.choose(hls.variants(text, base, plain), task.quality)
+                label = chosen.label
+                track = chosen.sound(task.sound)
+                address = track.url if track is not None else chosen.audio
+                if address and address != chosen.url:
+                    sound = hls.media(*self._playlist(address), plain)
+                self.texts = chosen.texts
+                text, base = self._playlist(chosen.url)
+            video = hls.media(text, base, plain)
+        self._plain = plain
         self.media = [video] + ([sound] if sound else [])
         for m in self.media:
             for host in {urllib.parse.urlsplit(p.url).hostname or "" for p in m.pieces + ([m.map] if m.map else [])}:
@@ -337,7 +364,7 @@ class StreamJob:
             if m.map is not None:
                 self.items.append(Item(track, -1, m.map))
             self.items += [Item(track, i, p) for i, p in enumerate(m.pieces)]
-        what = ":".join(f"{len(m.pieces)}/{round(m.seconds)}" for m in self.media) + f":{label}"
+        what = ":".join(f"{len(m.pieces)}/{round(m.seconds)}" for m in self.media) + f":{label}:{task.sound}"
         old = task.stream or {}
         there: dict[str, int] = {}
         try:
@@ -370,6 +397,58 @@ class StreamJob:
             task.stream_done = have
             task.size, task.resumable, task.segments = None, True, []
         self._index = {item.name: i for i, item in enumerate(self.items)}
+
+    def _with_index(self, m: hls.Media) -> hls.Media:
+        """(Where a file says itself where its pieces are, that's asked for.)"""
+        if m.index is None:
+            return m
+        task, (url, start, end) = self.task, m.index
+        self._check_host(urllib.parse.urlsplit(url).hostname or "")
+        stream = http.open_stream(url, task._headers, task._transport, start, end, creds=task._creds)
+        try:
+            data = b""
+            while len(data) < min(end - start + 1, hls.MAX_PLAYLIST):
+                more = stream.read(256 * 1024)
+                if not more:
+                    break
+                data += more
+        finally:
+            stream.close()
+        m.pieces = dash.pieces_in_index(data, url, end + 1)
+        return m
+
+    def subtitles(self) -> None:
+        """The subtitles that were asked for, each as an .srt file. (What can't be had is only noted: it's beside the point.)"""
+        task = self.task
+        wanted = [t for t in self.texts if task.subtitles == "all" or t.key in task.subtitles.split("\n")] if task.subtitles else []
+        task._text_files = []
+        names: set[str] = set()
+        for track in wanted:
+            if task._stop.is_set():
+                raise StopRequested
+            try:
+                m = track.media or hls.media(*self._playlist(track.url), self._plain)
+                texts = []
+                for piece in m.pieces:
+                    if task._stop.is_set():
+                        raise StopRequested
+                    self._check_host(urllib.parse.urlsplit(piece.url).hostname or "")
+                    texts.append(fetch_text(piece.url, task._headers, task._transport, task._creds)[0])
+                cues = subtitles.join(texts)
+                if not cues:
+                    raise hls.StreamError("they're in a form that can't be saved")
+                name = sanitize_filename(track.language or track.name or "subtitles")
+                if name.lower() in names:  # (two in one language: for the hard of hearing, say)
+                    name = sanitize_filename(f"{name} {track.name or len(names) + 1}")
+                if name.lower() in names:
+                    name = f"{name} {len(names) + 1}"
+                names.add(name.lower())
+                path = os.path.join(self.folder, f"text-{name}.srt")
+                with open(path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+                    f.write(subtitles.srt(cues))
+                task._text_files.append((name, path))
+            except (DownloadError, OSError) as e:
+                task.log(f"The subtitles ({track.label}) couldn't be saved: {e}")
 
     def _check_host(self, host: str) -> None:
         """A playlist from the internet doesn't get to fetch from this PC or network."""
@@ -702,9 +781,20 @@ class StreamJob:
 
 def finish(task: "DownloadTask") -> None:
     """The file is there: put its sound beside it, where that's a file of its own, and clear the pieces away."""
+    stem = split_ext(task.filename)[0]
+    texts, task._text_files = task._text_files, []
+    for language, path in texts:
+        name = task.manager.unique_name(task.folder, f"{stem}.{language}.srt")
+        try:
+            os.replace(path, os.path.join(task.folder, name))
+            mark_downloaded(os.path.join(task.folder, name), task.final_url or task.url, task.referer, task.settings.mark_source)
+            task.log(f"Its subtitles are in {name}")
+        except Blocked as e:
+            task.log(str(e))
+        except OSError as e:
+            task.log(f"Its subtitles couldn't be saved: {e.strerror or e}")
     sound, task._sound_file = task._sound_file, ""
     if sound and os.path.exists(sound):
-        stem = split_ext(task.filename)[0]
         name = task.manager.unique_name(task.folder, f"{stem} (sound){split_ext(sound)[1]}")
         path = os.path.join(task.folder, name)
         try:

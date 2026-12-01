@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from tkinter import ttk
 from typing import Callable
 
+from .. import i18n
+from ..i18n import N_
 from .theme import Theme
 
 # Words people might look for, by the setting (or the page) they mean.
@@ -37,6 +39,8 @@ KEYWORDS = {
     "Status bar": "bottom speed graph limit queue version hide",
     "Progress and speed in the window's title": "taskbar percent title bar",
     "Minimizing hides it in the notification area": "tray minimise",
+    "Show a small window to drop links on, above the others": "floating basket drop target widget always on top drag",
+    "Or use a bookmark…": "bookmarklet favorite favourite send page link browser button toolbar",
     "Clicking the icon there": "tray notification area action",
     "Where, and which sounds…": "notification corner position wav audio full screen game quiet do not disturb",
     "Colours": "accent color gradient theme palette custom",
@@ -46,8 +50,12 @@ KEYWORDS = {
     "Categories…": "file types folders organise organize own custom extensions",
     "Inside those, by": "subfolder site month date organise organize",
     "Deleted files go to the Recycle Bin": "delete trash undo remove permanently",
-    "While the internet connection is metered": "mobile data hotspot roaming cost pause",
-    "On battery, once it's down to": "power laptop low pause percent",
+    "Waiting and slowing down…": "metered mobile data hotspot roaming battery laptop low pause game full screen throttle other programs yield",
+    "Check files with the checksum their site publishes, if it does": "sha256 hash verify integrity sha256sums",
+    "Automatic": "by itself background watch",
+    "Try it again": "retry failed later automatically hour minutes",
+    "Add the links in files put in this folder to the queue": "watch watched folder hot folder import url txt metalink",
+    "Feeds…": "rss atom podcast subscribe news automatic",
     "Browser": "extension chrome edge comet",
     "Scheduler": "schedule timer",
     "Updates": "version upgrade",
@@ -68,7 +76,8 @@ KEYWORDS = {
     "If the file exists": "duplicate same name already replace",
     "Sort them into category folders (Video, Music, …)": "organise organize type subfolder",
     "Give files the date the server reports": "timestamp modified time",
-    "Extract zip and tar archives when they finish": "unzip unpack decompress",
+    "Extract zip, tar, 7z and rar archives when they finish": "unzip unpack decompress 7zip winrar",
+    "Test them for damage when they finish": "archive zip corrupt verify crc check",
     "Offer to download links I copy": "clipboard paste watch monitor",
     "File types": "extensions clipboard watched",
     "Look": "appearance skin style interface design classic",
@@ -82,6 +91,7 @@ KEYWORDS = {
     "Reduce movement": "motion animation effects fade still",
     "Show a thick outline around what the keyboard is on": "focus ring highlight tab key visible",
     "Keep them on screen": "time duration longer notification toast popup",
+    "Read aloud what the keyboard is on": "speak speech voice narrator nvda jaws screen reader blind",
     "Read them aloud": "speak speech voice narrator screen reader blind notification",
     "Downloads at the same time": "simultaneous parallel concurrent maximum",
     "Connections per download": "threads segments parts faster speed automatic recommended",
@@ -134,7 +144,7 @@ class Item:
     @property
     def where(self) -> str:
         if self.is_page:
-            return "Page"
+            return i18n.auto(N_("Page"))
         return f"{self.page_name}  ›  {self.group}" if self.group else self.page_name
 
 
@@ -155,12 +165,17 @@ def row_mates(w: tk.Misc) -> list[tk.Misc]:
 
 def collect(page: str, page_name: str, frame: tk.Misc) -> list[Item]:
     """A page and the settings on it, in the order they're made, which is reading order."""
-    items = [Item(page_name, page, page_name, "", frame, KEYWORDS.get(page_name, ""))]
+    def words(text):
+        english = i18n.source(text)  # (which can be searched for as well)
+        return KEYWORDS.get(english, "") + (f" {english}" if english != text else "")
+
+    page_name = i18n.auto(page_name)
+    items = [Item(page_name, page, page_name, "", frame, words(page_name))]
     group = ""
 
     def add(w, text):
         if text and text not in (i.text for i in items):
-            items.append(Item(text, page, page_name, group, w, KEYWORDS.get(text, "")))
+            items.append(Item(text, page, page_name, group, w, words(text)))
 
     def note(words):
         if words and page != "about":  # (whose description mentions everything)
@@ -182,9 +197,9 @@ def collect(page: str, page_name: str, frame: tk.Misc) -> list[Item]:
                     m is not w and m.winfo_class() == "TLabel" for m in row_mates(w))):
                 add(w, text.rstrip(":"))  # (not a fact beside its label)
         elif kind in ("TCheckbutton", "TRadiobutton"):
-            note(text) if text in _DAYS else add(w, text)
+            note(text) if i18n.source(text) in _DAYS else add(w, text)
         elif kind == "TButton" or (kind == "Canvas" and text):
-            if text not in _GENERIC:
+            if i18n.source(text) not in _GENERIC:
                 add(w, text)
         elif kind == "TCombobox":
             note(" ".join(str(v) for v in w.cget("values")))
@@ -221,7 +236,7 @@ def find(query: str, items: list[Item]) -> list[Item]:
 class SettingsSearch:
     """The search box over the list of pages, and its results over the page."""
 
-    HINT = "Search settings"
+    HINT = N_("Search settings")
 
     def __init__(self, dialog, theme: Theme, left: tk.Misc, notebook: ttk.Notebook, pages: list[tuple[str, str]],
                  show_title: Callable[[str | None], None]):
@@ -246,7 +261,7 @@ class SettingsSearch:
         self.box.columnconfigure(0, weight=1)
         self.box.rowconfigure(0, weight=1)
         tree = self.tree = ttk.Treeview(self.box, columns=("setting", "page"), show="headings", selectmode="browse")
-        for col, title, width in (("setting", "Setting", 330), ("page", "Where", 190)):
+        for col, title, width in (("setting", N_("Setting"), 330), ("page", N_("Where"), 190)):
             tree.heading(col, text=title, anchor="w")
             tree.column(col, width=px(width), anchor="w")
         tree.grid(row=0, column=0, sticky="nsew")
@@ -326,7 +341,7 @@ class SettingsSearch:
             self.nothing.place_forget()
             tree.selection_set("0")
         else:
-            self.nothing.configure(text=f"Nothing in Settings matches “{self.var.get().strip()[:40]}”.")
+            self.nothing.configure(text=i18n.tr("Nothing in Settings matches “{text}”.", text=self.var.get().strip()[:40]))
             self.nothing.place(relx=0.5, rely=0.4, anchor="center")
         self.box.place(in_=self.notebook, relwidth=1.0, relheight=1.0)
         self.box.tkraise()

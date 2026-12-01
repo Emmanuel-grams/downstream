@@ -22,6 +22,7 @@ ACTIONS: dict[str, tuple[str, str]] = {
     "open": (N_("Open the file (or properties if not finished)"), "Enter"),
     "properties": (N_("Properties"), "Alt+Enter"),
     "hash": (N_("Check the file's MD5 and SHA-256"), "Ctrl+H"),
+    "history": (N_("History"), "Ctrl+Shift+H"),
     "copy": (N_("Copy the address"), "Ctrl+C"),
     "up": (N_("Move up in the queue"), "Ctrl+Up"),
     "down": (N_("Move down in the queue"), "Ctrl+Down"),
@@ -29,9 +30,10 @@ ACTIONS: dict[str, tuple[str, str]] = {
     "search": (N_("Search"), "Ctrl+F"),
     "settings": (N_("Settings"), "Ctrl+,"),
     "quit": (N_("Quit"), "Ctrl+Q"),
+    "anywhere": (N_("Add the copied link, from any program"), ""),
 }
 FIXED = [("Esc", N_("Close the notifications"))]
-ANYWHERE = {"add", "batch", "grab", "search", "settings", "quit"}  # also while something is typed in a field
+ANYWHERE = {"add", "batch", "grab", "search", "settings", "quit", "history"}  # also while something is typed in a field
 
 _TK = {"Enter": "Return", "Esc": "Escape", ",": "comma", ".": "period", "-": "minus", "=": "equal", "/": "slash",
        ";": "semicolon", "[": "bracketleft", "]": "bracketright", "PageUp": "Prior", "PageDown": "Next", "Space": "space",
@@ -59,6 +61,11 @@ def valid(combination: str) -> bool:
                                                              or key in _TK or key in ("Up", "Down", "Left", "Right", "Home", "End"))
 
 
+def allowed(action: str, combination: str) -> bool:
+    """Those for any program need two of Ctrl, Alt and Shift: one is what programs use themselves."""
+    return valid(combination) and (action != "anywhere" or len(split(combination)[0]) >= 2)
+
+
 def sequence(combination: str) -> str:
     """Tk's name for it."""
     modifiers, key = split(combination)
@@ -82,7 +89,7 @@ def from_event(event) -> str:
 def current(changed: dict[str, str]) -> dict[str, str]:
     """Every action's keys, with what the user changed ("" for none). Keys given to two go to the one they were given to."""
     out = {action: usual for action, (_, usual) in ACTIONS.items()}
-    own = {a: k for a, k in changed.items() if a in ACTIONS and (not k or valid(k))}
+    own = {a: k for a, k in changed.items() if a in ACTIONS and (not k or allowed(a, k))}
     for action in out:
         if action not in own and out[action] in own.values():
             out[action] = ""

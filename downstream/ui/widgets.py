@@ -9,7 +9,7 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Callable
 
-from .. import winapi
+from .. import i18n, winapi
 from .images import app_icon  # noqa: F401 - re-exported for main_window
 from .menus import PopupMenu
 from .theme import Theme
@@ -447,6 +447,7 @@ class ToastManager:
         self.seconds = 0  # how long they stay: 0 as usual, -1 until closed
         self.still = False  # they appear at once, rather than fade in
         self.speak: Callable[[str, str], None] | None = None  # given the title and message of each
+        self.told: Callable[[tk.Toplevel, str, str], None] | None = None  # and its window (see reader.py)
         self.corner = "br"  # where they appear: bottom or top, right or left (Settings > General)
         self.quiet = False  # none while something is full screen
 
@@ -502,6 +503,8 @@ class ToastManager:
             win._timers.append(win.after(duration, lambda: self._expire(win)))
         if self.speak is not None:
             self.speak(title, message)
+        if self.told is not None:
+            self.told(win, title, message)
 
     def _expire(self, win):
         if not win.winfo_exists():
@@ -574,6 +577,14 @@ def make_button(parent, text: str, command: Callable | None = None, style: str =
                         danger="Danger" in style, small="Small" in style, bg_key="bg", reveal=reveal)
 
 
+def same_width(buttons) -> None:
+    """Buttons that stand under one another, as wide as the widest. (ttk's stretch; the modern look's own don't.)"""
+    wide = [b for b in buttons if hasattr(b, "at_least")]
+    least = max((b.winfo_reqwidth() for b in wide), default=0)
+    for b in wide:
+        b.at_least(least)
+
+
 def order_buttons(theme: Theme, row) -> None:
     """Put a dialog's buttons in Windows' order, the main one first and the way out last, with Tab following."""
     buttons = row.pack_slaves()[::-1]
@@ -619,7 +630,7 @@ class Dialog(tk.Toplevel):
         self.withdraw()
         self.theme = theme
         self.modal = modal
-        self.title(title)
+        self.title(i18n.auto(title))
         self.configure(bg=theme.c["bg"])
         if not getattr(master.winfo_toplevel(), "_ds_alone", False):  # (see alone.py)
             self.transient(master.winfo_toplevel())

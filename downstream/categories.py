@@ -17,7 +17,7 @@ CATEGORIES: dict[str, tuple[str, ...]] = {
                       "epub", "mobi", "md", "json", "xml"),
     N_("Music"): ("mp3", "flac", "wav", "aac", "m4a", "ogg", "opus", "wma", "aiff", "mid", "midi", "ape"),
     N_("Video"): ("mp4", "mkv", "avi", "mov", "wmv", "webm", "flv", "m4v", "mpg", "mpeg", "3gp", "ts", "m2ts", "vob",
-                  "m3u8"),
+                  "m3u8", "mpd"),
     N_("Programs"): ("exe", "msi", "msix", "msixbundle", "appx", "apk", "dmg", "pkg", "deb", "rpm", "appimage",
                      "jar"),
     N_("Images"): ("jpg", "jpeg", "png", "gif", "bmp", "webp", "svg", "tif", "tiff", "heic", "avif", "psd", "ico",

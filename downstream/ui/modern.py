@@ -21,7 +21,7 @@ import time
 import tkinter as tk
 from typing import Callable
 
-from .. import APP_NAME, VERSION, winapi
+from .. import APP_NAME, VERSION, i18n, winapi
 from . import fx, logo
 from .images import _segment_distance, render
 from .theme import Theme
@@ -1038,12 +1038,12 @@ class ModernSidebar(tk.Canvas):
     GLIDE_MS = 340
 
     def __init__(self, master, theme: Theme, clock: fx.Clock, sections: list[tuple[str, list[tuple[str, str, str]]]],
-                 on_select: Callable[[str], None], width: int, reveal: Reveal | None = None):
+                 on_select: Callable[[str], None], width: int, reveal: Reveal | None = None, item_height: int = 34):
         super().__init__(master, width=width, highlightthickness=0, bd=0, bg=theme.c["surface"])
         self.theme, self.clock, self.on_select, self.reveal = theme, clock, on_select, reveal
         px, c, f = theme.px, theme.c, theme.fonts
         self.inset, self.right = px(10), width - px(10)
-        self.item_height = px(34)
+        self.item_height = px(item_height)
         self.entries: list[_SideEntry] = []
         self.items: dict[str, _SideEntry] = {}
         self.current: str | None = None
@@ -1253,6 +1253,7 @@ class RevealButton(tk.Canvas):
         self.theme, self.clock, self.command = theme, clock, command
         self.accent, self.danger, self.small = accent and not danger, danger, small
         self.why: str | Callable[[], str] | None = None  # why it's disabled, said when it's clicked anyway
+        text = i18n.auto(text)
         self._text = text  # its label (what cget says), which the drawn label may still be changing to
         self._enabled = True
         self._glow = 0.0  # hover, 0 → 1
@@ -1272,6 +1273,7 @@ class RevealButton(tk.Canvas):
             reveal.add(self.light)
         self.text_item = self.create_text(0, 0, text=text, font=self.font)
         self._size = (0, 0)  # the size it should be
+        self._least = 0  # how wide it is at least (see widgets.same_width)
         self._width = 0  # the width it is (moving towards _size's while it grows or shrinks)
         self._fit()
         for sequence, handler in (("<Enter>", lambda e: self._hover(True)), ("<Leave>", lambda e: self._hover(False)),
@@ -1322,6 +1324,7 @@ class RevealButton(tk.Canvas):
             return self._text if cnf == "text" else super().configure(cnf)
         kw.update(cnf or {})
         text, command, state = kw.pop("text", None), kw.pop("command", None), kw.pop("state", None)
+        text = text if text is None else i18n.auto(text)
         if text is not None and text != self._text:
             self._text = text
             self._relabel()
@@ -1348,12 +1351,16 @@ class RevealButton(tk.Canvas):
         except tk.TclError:
             return False
 
+    def at_least(self, width: int) -> None:
+        self._least = width
+        self._fit()
+
     def _fit(self) -> None:
         """Size it as a ttk button would be: the text plus padding, and at least 11 characters wide. A
         button already on screen grows or shrinks to its new width smoothly."""
         px = self.theme.px
         pad_x, pad_y = (px(8), px(2)) if self.small else (px(14), px(5))  # as Small.TButton / TButton
-        w = max(self.font.measure(self._text), 11 * self.font.measure("0")) + 2 * pad_x + 2 * px(2)
+        w = max(self._least, max(self.font.measure(self._text), 11 * self.font.measure("0")) + 2 * pad_x + 2 * px(2))
         h = self.font.metrics("linespace") + 2 * pad_y + 2 * px(2)
         if (w, h) != self._size:
             old_w, old_h = self._width, self._size[1]

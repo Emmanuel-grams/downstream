@@ -33,6 +33,22 @@ def battery() -> tuple[bool, int | None]:
     return s.ac == 0, s.percent
 
 
+def received() -> int | None:
+    """Bytes received so far over the connection that leads to the internet, by every program (modulo 2^32; None if it can't
+    be told)."""
+    if not IS_WINDOWS:
+        return None
+    ip = ctypes.windll.iphlpapi
+    index = ctypes.c_ulong()
+    if ip.GetBestInterface(0x08080808, ctypes.byref(index)):
+        return None
+    row = (ctypes.c_ubyte * 860)()  # MIB_IFROW: wszName[256], dwIndex at 512, ..., dwInOctets at 552
+    ctypes.memmove(ctypes.addressof(row) + 512, ctypes.byref(index), 4)
+    if ip.GetIfEntry(ctypes.byref(row)):
+        return None
+    return int.from_bytes(bytes(row[552:556]), "little")
+
+
 def metered() -> bool:
     """The internet connection is metered. (False where that can't be told.)"""
     if not IS_WINDOWS:

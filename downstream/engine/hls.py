@@ -19,6 +19,7 @@ from .errors import FatalDownloadError
 MAX_PLAYLIST = 8 * 1024 ** 2
 MAX_PIECES = 60_000
 TYPES = {"application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "audio/x-mpegurl", "vnd.apple.mpegurl"}
+DASH_TYPES = {"application/dash+xml", "video/vnd.mpeg.dash.mpd"}
 
 # Sites whose own terms don't allow it: they aren't helped along here.
 REFUSED = ("youtube.com", "youtu.be", "googlevideo.com", "youtube-nocookie.com", "twitch.tv", "ttvnw.net", "jtvnw.net",
@@ -44,17 +45,39 @@ def looks_like_one(content_type: str, start: bytes) -> bool:
 def may_be_one(content_type: str, *urls: str) -> bool:
     """It's worth a look at how it starts."""
     kind = content_type.lower()
-    return kind in TYPES or kind == "text/plain" or any(is_playlist_address(url) for url in urls)
+    return kind in TYPES or kind in DASH_TYPES or kind == "text/plain" or any(is_playlist_address(url) for url in urls)
+
+
+LISTS = (".m3u8", ".m3u", ".mpd")  # what a playlist's name ends with
 
 
 def is_playlist_address(url: str) -> bool:
-    return urllib.parse.urlsplit(url).path.lower().endswith((".m3u8", ".m3u"))
+    return urllib.parse.urlsplit(url).path.lower().endswith(LISTS)
 
 
 def allowed(url: str) -> None:
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
     if any(host == site or host.endswith("." + site) for site in REFUSED):
         raise StreamError("That site doesn't allow its videos to be downloaded")
+
+
+@dataclass
+class Track:
+    """A sound, or subtitles, to choose from."""
+
+    url: str = ""  # its playlist's address...
+    name: str = ""
+    language: str = ""
+    default: bool = False
+    media: "Media | None" = None  # ...or its pieces, where they're known
+
+    @property
+    def key(self) -> str:
+        return f"{self.language}|{self.name}"[:120]
+
+    @property
+    def label(self) -> str:
+        return self.name or self.language or "The usual one"
 
 
 @dataclass
@@ -67,6 +90,17 @@ class Variant:
     height: int = 0
     audio: str = ""  # its sound's own playlist ("" if the sound is in it)
     codecs: str = ""
+    sounds: list[Track] = field(default_factory=list)  # the sounds there are to choose from, where they're apart
+    texts: list[Track] = field(default_factory=list)  # and the subtitles
+    media: "Media | None" = None  # its pieces, where they're known
+
+    def sound(self, key: str) -> Track | None:
+        """The sound chosen (by its key, or else its language), or the usual one."""
+        if not self.sounds:
+            return None
+        return next((t for t in self.sounds if t.key == key), None) or \
+            next((t for t in self.sounds if key and t.language and t.language == key.split("|")[0]), None) or \
+            next((t for t in self.sounds if t.default), self.sounds[0])
 
     @property
     def sound_only(self) -> bool:
@@ -95,10 +129,12 @@ class Media:
     pieces: list[Piece] = field(default_factory=list)
     map: Piece | None = None  # what fragmented MP4 starts with
     breaks: bool = False  # it isn't all one recording (advertisements, say)
+    index: tuple[str, int, int] | None = None  # where in which file the list of its pieces is (DASH)
+    lasts: float = 0.0  # how long it is, where that's known before its pieces are
 
     @property
     def seconds(self) -> float:
-        return sum(p.seconds for p in self.pieces)
+        return sum(p.seconds for p in self.pieces) or self.lasts
 
 
 def _attributes(text: str) -> dict[str, str]:
@@ -139,7 +175,13 @@ def is_master(text: str) -> bool:
 
 def variants(text: str, base: str, plain: bool = False) -> list[Variant]:
     """A master playlist's qualities, the best first."""
+    def tracks(group: list[dict]) -> list[Track]:
+        # (A sound without an address is the one that's in with the picture.)
+        return [Track(_address(base, a["URI"], plain) if a.get("URI") else "", a.get("NAME", "")[:60],
+                      a.get("LANGUAGE", "")[:20], a.get("DEFAULT") == "YES") for a in group[:60]]
+
     sounds: dict[str, list[dict]] = {}
+    subtitles: dict[str, list[dict]] = {}
     found: list[Variant] = []
     coming: dict | None = None
     for line in _lines(text):
@@ -149,6 +191,8 @@ def variants(text: str, base: str, plain: bool = False) -> list[Variant]:
             a = _attributes(line)
             if a.get("TYPE") == "AUDIO":
                 sounds.setdefault(a.get("GROUP-ID", ""), []).append(a)
+            elif a.get("TYPE") == "SUBTITLES" and a.get("URI"):
+                subtitles.setdefault(a.get("GROUP-ID", ""), []).append(a)
         elif line.startswith("#EXT-X-STREAM-INF:"):
             coming = _attributes(line)
         elif not line.startswith("#") and coming is not None:
@@ -157,7 +201,7 @@ def variants(text: str, base: str, plain: bool = False) -> list[Variant]:
             choice = next((a for a in group if a.get("DEFAULT") == "YES"), group[0] if group else {})
             found.append(Variant(_address(base, line, plain), _whole(coming.get("BANDWIDTH", "")), int(size[1]) if size else 0,
                                  int(size[2]) if size else 0, _address(base, choice["URI"], plain) if choice.get("URI") else "",
-                                 coming.get("CODECS", "")))
+                                 coming.get("CODECS", ""), tracks(group), tracks(subtitles.get(coming.get("SUBTITLES", ""), []))))
             coming = None
             if len(found) > 200:
                 break
