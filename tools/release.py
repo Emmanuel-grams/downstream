@@ -2,9 +2,9 @@
 
     python -m tools.release keygen                  once: make the release key; prints the public half,
                                                     which goes in downstream/updates.py (PUBLIC_KEY)
-    python -m tools.release sign [exe]              write Downstream-update.json beside the exe
+    python -m tools.release sign                    write the signed descriptions of the portable exe and Setup
     python -m tools.release publish [--notes-file F]
-                                                    create the GitHub release v<VERSION> with both files
+                                                    create the GitHub release v<VERSION> with all four files
     python -m tools.release backup FILE             write the key, unencrypted, to FILE (for safe keeping)
     python -m tools.release restore FILE            take the key back from a backup, on this PC and account
 
@@ -79,9 +79,9 @@ def sign(exe: Path) -> Path:
     secret = load_key()
     if ed25519.public_key(secret) != updates.PUBLIC_KEY:
         raise Problem("This release key isn't the one in downstream/updates.py (PUBLIC_KEY).")
-    manifest = updates.make_manifest(secret, VERSION, exe.stat().st_size, sha256_of(exe))
-    updates.check_manifest(manifest, VERSION)  # as Downstream will check it
-    out = exe.with_name(updates.MANIFEST)
+    manifest = updates.make_manifest(secret, VERSION, exe.stat().st_size, sha256_of(exe), exe.name)
+    updates.check_manifest(manifest, VERSION, file=exe.name)  # as Downstream will check it
+    out = exe.with_name(updates.MANIFESTS[exe.name])
     out.write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
     print(f"Signed {exe.name} {VERSION} ({manifest['size']:,} bytes, SHA-256 {manifest['sha256']}): {out}")
     return out
@@ -94,17 +94,20 @@ def gh() -> str:
     return found
 
 
-def publish(exe: Path, notes_file: Path | None) -> None:
-    manifest_path = exe.with_name(updates.MANIFEST)
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        raise Problem(f"Sign it first: python -m tools.release sign") from None
-    size, digest = updates.check_manifest(manifest, VERSION)
-    if exe.stat().st_size != size or sha256_of(exe) != digest:
-        raise Problem(f"{exe.name} has changed since it was signed: sign it again.")
-    command = [gh(), "release", "create", f"v{VERSION}", str(exe), str(manifest_path), "--repo", updates.REPO,
-               "--title", f"Downstream {VERSION}"]
+def publish(dist: Path, notes_file: Path | None) -> None:
+    files = []
+    for name, manifest_name in updates.MANIFESTS.items():
+        exe, manifest_path = dist / name, dist / manifest_name
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            size, digest = updates.check_manifest(manifest, VERSION, file=name)
+            if exe.stat().st_size != size or sha256_of(exe) != digest:
+                raise Problem(f"{name} has changed since it was signed: sign it again.")
+        except FileNotFoundError as e:
+            raise Problem(f"No {Path(e.filename).name}: build it, and sign it (python -m tools.release sign).") from None
+        files += [str(exe), str(manifest_path)]
+    command = [gh(), "release", "create", f"v{VERSION}", *files, "--repo", updates.REPO, "--title",
+               f"Downstream {VERSION}"]
     command += ["--notes-file", str(notes_file)] if notes_file else ["--notes", ""]
     subprocess.run(command, check=True)
 
@@ -135,9 +138,9 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("keygen")
     p = sub.add_parser("sign")
-    p.add_argument("exe", nargs="?", type=Path, default=DIST / updates.EXE)
+    p.add_argument("dist", nargs="?", type=Path, default=DIST)
     p = sub.add_parser("publish")
-    p.add_argument("exe", nargs="?", type=Path, default=DIST / updates.EXE)
+    p.add_argument("dist", nargs="?", type=Path, default=DIST)
     p.add_argument("--notes-file", type=Path)
     for name in ("backup", "restore"):
         p = sub.add_parser(name)
@@ -147,9 +150,10 @@ def main(argv=None) -> int:
         if args.command == "keygen":
             keygen()
         elif args.command == "sign":
-            sign(args.exe)
+            for name in updates.MANIFESTS:
+                sign(args.dist / name)
         elif args.command == "publish":
-            publish(args.exe, args.notes_file)
+            publish(args.dist, args.notes_file)
         else:
             (backup if args.command == "backup" else restore)(args.file)
     except (Problem, updates.UpdateError) as e:

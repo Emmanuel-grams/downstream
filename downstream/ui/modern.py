@@ -25,6 +25,7 @@ from .. import APP_NAME, VERSION, winapi
 from . import fx, logo
 from .images import _segment_distance, render
 from .theme import Theme
+from .touches import arrive
 from .widgets import SegmentBar
 
 # How a press feels, in ms: the button goes down quickly, comes back up gently, and its action runs once
@@ -166,6 +167,7 @@ class _Tip:
         self._win = tk.Toplevel(self.widget)
         self._win.wm_overrideredirect(True)
         self._win.attributes("-topmost", True)
+        arrive(self._win)
         tk.Label(self._win, text=text, bg=c["surface2"], fg=c["text"], font=self.theme.fonts["small"],
                  padx=px(8), pady=px(4), highlightthickness=1, highlightbackground=c["border"],
                  justify="left").pack()
@@ -437,13 +439,13 @@ class RevealLight:
 class Reveal:
     """Follows the pointer over a window and lights the edges of the buttons near it (see RevealLight).
 
-    Only in the modern look, and only with animations on. It redraws at most 60 times a second, and only
+    Only in the modern look, and only with animations on. It redraws at most 125 times a second, and only
     while the pointer moves; when the pointer leaves the window, the light fades away.
     """
 
     REACH = 80  # px: how far from the pointer an edge lights up
     PERIOD = 380  # px: the gradient comes round again this far across the window
-    FRAME = 0.016
+    FRAME = 0.008
 
     def __init__(self, top: tk.Misc, theme: Theme, clock: fx.Clock, reach: int | None = None):
         self.top, self.theme, self.clock = top, theme, clock
@@ -677,7 +679,8 @@ class AuroraHeader(tk.Canvas):
             x += w + px(2)
         if self._search is not None and width > 1:
             frame, pill, win = self._search
-            frame.update_idletasks()
+            if frame.winfo_reqwidth() <= 1:  # (not laid out yet: doing that again at every step of a resize is slow)
+                frame.update_idletasks()
             fw, fh = frame.winfo_reqwidth(), frame.winfo_reqheight()
             pw, ph = fw + 2 * px(10), fh + 2 * px(3)
             room = width - px(14) - x - px(6)  # (narrower where the buttons leave less)
@@ -890,7 +893,7 @@ class AuroraHeader(tk.Canvas):
         self.itemconfigure(self._line_item, image=self._line)
         self._drawn = None
         self._place_strips()
-        if self.clock.loop(self, self._frame, fps=30):
+        if self.clock.loop(self, self._frame, fps=60):
             self._last = None
 
     def _place_strips(self) -> None:
@@ -907,8 +910,6 @@ class AuroraHeader(tk.Canvas):
         if last is None or not self.winfo_viewable():
             self._last = now
             return
-        if not self.active and now - last < 1 / 20:
-            return  # idle, the drift is slow: 20 frames a second are plenty, and cost less
         self._last = now
         dt = min(0.1, now - last) * self.theme.scale
         self._offset = (self._offset + dt * self.DRIFT[self.active]) % self._period
@@ -1595,7 +1596,7 @@ class GradientBar(tk.Canvas):
             if state == "active":
                 self._sweep = None
                 self._last = None
-                self.clock.loop((self, "sweep"), self._sweep_frame, fps=30)
+                self.clock.loop((self, "sweep"), self._sweep_frame, fps=60)
             else:
                 self.clock.stop((self, "sweep"))
                 self._sweep = None
@@ -2073,7 +2074,7 @@ class Card(tk.Canvas):
             elif self._build_after is None:
                 self._build_after = self.after(max(1, int(wait * 1000)), self._rebuild)
         self._show()
-        self.clock.loop((self, "round"), self._frame, fps=30)
+        self.clock.loop((self, "round"), self._frame, fps=60)
 
     def _rebuild(self) -> None:
         self._build_after = None
@@ -2085,10 +2086,7 @@ class Card(tk.Canvas):
         if self._built is None or not self.winfo_viewable():
             self._last = None
             return
-        last = self._last
-        if last is not None and self._level <= 0 and now - last < 1 / 24:
-            return  # just the glint: 24 frames a second are plenty, and cost less
-        self._last = now
+        last, self._last = self._last, now
         if last is None:
             return
         idle, busy = self.SPEED
@@ -2473,7 +2471,7 @@ class Splash:
         win.lift()
         winapi.set_round_corners(win)
         self._safety = root.after(int((self.DURATION + self.FADE) * 1000) + 4000, self.finish)
-        self.clock.loop(self, self._frame, fps=60)
+        self.clock.loop(self, self._frame, fps=120, show=True)
 
     def _backdrop(self, w: int, h: int) -> tk.PhotoImage:
         """The card: the window colour, lit violet from the top left and cyan from the bottom right."""

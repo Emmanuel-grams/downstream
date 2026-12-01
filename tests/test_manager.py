@@ -56,6 +56,28 @@ class SettingsTests(unittest.TestCase):
             s.save(path)
             self.assertEqual(Settings.load(path).connections, connections)
 
+    def test_queues_are_stopped_when_downstream_opens(self):
+        s = Settings(download_dir=str(self.tmp))
+        m = DownloadManager(s, self.tmp / "d.json")
+        night, idle = m.add_queue("Overnight"), m.add_queue("Idle")
+        for i, qid in enumerate(("", "", night, idle)):
+            t = m.create_task(f"https://example.com/{i}.zip", queue=qid)
+            m.add(t, "queue")
+        m.add(m.create_task("https://example.com/p.zip"), "paused")
+        m.running_queues.discard(idle)
+        m.save()
+        for setting, running, waiting in ((False, False, 3), (True, True, 0)):
+            s.queue_at_start = setting
+            again = DownloadManager(s, self.tmp / "d.json")
+            again.load()
+            self.assertEqual(again.hold_queues(), waiting, "not the one whose queue was stopped already, nor a paused one")
+            self.assertEqual((again.queue_running, again.queue_is_running(night), again.queue_is_running(idle)),
+                             (running, running, False))
+        new = DownloadManager(Settings(download_dir=str(self.tmp)), self.tmp / "none.json")
+        new.load()
+        self.assertEqual(new.hold_queues(), 0)
+        self.assertFalse(new.queue_running, "the first time too")
+
     def test_certificate_checks_cannot_be_off_for_everything(self):
         (self.tmp / "s.json").write_text('{"verify_tls": false}')  # (as it could be before 1.25)
         s = Settings.load(self.tmp / "s.json")

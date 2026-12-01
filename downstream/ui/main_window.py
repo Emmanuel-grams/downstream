@@ -17,7 +17,7 @@ import webbrowser
 from pathlib import Path
 from tkinter import filedialog, ttk
 
-from .. import APP_NAME, VERSION, clock, i18n, metalink, shortcuts, speech, updates, winapi
+from .. import APP_NAME, VERSION, clock, i18n, install, jumplist, metalink, shortcuts, speech, taskbar, updates, winapi
 from ..browsers import ContactLog
 from ..i18n import N_, ntr, tr
 from ..categories import CATEGORY_NAMES
@@ -27,6 +27,7 @@ from ..engine.task import ACTIVE_STATUSES, PREVIEWABLE, DownloadTask
 from ..integration import BROWSER_EXTENSION, aria2
 from ..integration.pairing import load_or_create_key, prepare_extension
 from ..integration.server import IntegrationServer
+from ..taskbar import Taskbar
 from ..tray import TrayIcon
 from ..util import day_and_time, human_duration, human_size, human_speed, url_extension
 from .dialogs import (
@@ -36,6 +37,8 @@ from .dialogs import (
     CountdownDialog,
     GrabDialog,
     HashDialog,
+    HostKeyDialog,
+    InstallDialog,
     PropertiesDialog,
     QueuesDialog,
     SettingsDialog,
@@ -64,6 +67,7 @@ from .modern import (
     tile_image,
 )
 from .theme import CATEGORY_GLYPHS, Theme
+from .touches import RowGlow, SpeedGraph, appear
 from .widgets import (
     Dialog,
     MenuBar,
@@ -169,6 +173,10 @@ class App:
         self._tk_widgets: list[tuple[tk.Widget, str, str]] = []
         self._awake = False
         self._quitting = False  # quit() has begun: the window is going, or gone
+        self.speed_graph: SpeedGraph | None = None
+        self._speed_at = 0.0  # when the graph last had a sample
+        self._progress_to = 0  # where the legacy look's bar is going
+        self.taskbar = Taskbar(root)
         self._asking = False  # about losing what's downloaded
         self.seen_by_sites: list = []  # the addresses looked up in Settings > Privacy, until Downstream closes
         self._last_clip = None
@@ -374,8 +382,8 @@ class App:
         sb.grid(row=5, column=0, sticky="we")
         self.status_left = self._status_label(sb, "")
         self.status_left.pack(side="left", padx=(px(12), 0), pady=px(4))
-        # The modern look: a passing word beside it for actions that show nothing else (see confirm()).
-        self.status_note = self._status_label(sb, "") if theme.modern else None
+        # A passing word beside it, for actions that show nothing else (see confirm()).
+        self.status_note = self._status_label(sb, "")
         # The version, at the far right; it opens the About page.
         self.status_version = self._status_label(sb, f"{APP_NAME} {VERSION}", clickable=True)
         self.status_version.pack(side="right", padx=(px(6), px(12)))
@@ -395,6 +403,13 @@ class App:
         self.status_speed = self._status_label(sb, "")
         self.status_speed.configure(font=theme.fonts["bold"])
         self.status_speed.pack(side="right", padx=px(10))
+        # The last minute's speed, beside it while there is any; a click opens the statistics.
+        graph = SpeedGraph(sb, theme)
+        if self.speed_graph is not None:
+            graph.samples.extend(self.speed_graph.samples)  # (the window is being built again, in another look)
+        self.speed_graph = graph
+        graph.bind("<Button-1>", lambda e: self.show_stats())
+        Tooltip(graph, lambda: tr("The last minute, up to {speed}", speed=human_speed(self.speed_graph.top)), theme)
 
     # The toolbar's buttons: key, icon, caption, action, tooltip (None marks a gap between groups).
     def _toolbar_items(self):
@@ -651,6 +666,7 @@ class App:
 
     def _configure_tags(self):
         c = self.theme.c
+        self.row_glow = RowGlow(self.tree, self.theme, self.clock)
         self.tree.tag_configure("failed", foreground=c["danger"])
         self.tree.tag_configure("paused", foreground=c["muted"])
         self.tree.tag_configure("completed", foreground=c["text"])
@@ -659,9 +675,10 @@ class App:
             self.tree.tag_configure("hover", background=c["hover"])
 
     def _tags(self, iid: str, tag: str) -> tuple:
+        glow = self.row_glow.tags.get(iid)
         if iid == self._hover_row and iid not in self.tree.selection():
-            return tag, "hover"
-        return (tag,)
+            return (tag, "hover", glow) if glow else (tag, "hover")
+        return (tag, glow) if glow else (tag,)
 
     def _mark_selected(self):
         """The modern look: a selected row's icon carries a small gradient bar at the row's left end."""
@@ -855,6 +872,10 @@ class App:
         if BROWSER_EXTENSION:
             m.add_command(label=tr("Catch downloads from my browsers"), command=lambda: self.settings_dialog("browser"))
         m.add_command(label=tr("Check for updates…"), command=lambda: self.settings_dialog("updates"))
+        if install.is_installed_copy():
+            m.add_command(label=tr("Installed copy…"), command=lambda: InstallDialog(self))
+        elif not getattr(sys, "frozen", False) or install.installed_version() is None:
+            m.add_command(label=tr("Get the installer…"), command=lambda: webbrowser.open(updates.page_url()))
         m.add_separator()
         m.add_command(label=tr("About {app}", app=APP_NAME), command=lambda: show_about(self))
 
@@ -1126,6 +1147,8 @@ class App:
                 return tr("Retrying in {seconds}s · {error}", seconds=seconds, error=t.error)
             return tr("Connecting…")
         if s == Status.DOWNLOADING:
+            if t.joining:
+                return tr("Joining the pieces…")
             return ntr("Downloading · {n} connection", "Downloading · {n} connections", t.active_connections)
         if s == Status.VERIFYING:
             return tr("Verifying checksum…")
@@ -1161,6 +1184,8 @@ class App:
             return tr("If it keeps happening, the site may want its downloads made in a browser.")
         if t.problem == "route":
             return tr("Nothing goes out any other way meanwhile (Settings > Privacy).")
+        if t.problem == "hostkey":
+            return tr("Check that it's the right server, and it goes on. Nothing has been sent to sign in.")
         if t.problem == "certificate":
             return tr("If you trust the site anyway, its check can be turned off for this download in Properties.")
         if t.problem == "server":
@@ -1181,6 +1206,15 @@ class App:
         if address:
             webbrowser.open(address)
 
+    @staticmethod
+    def _wants_trust(t: DownloadTask) -> bool:
+        return t.status == Status.FAILED and t.problem == "hostkey"
+
+    def check_identity(self, t: DownloadTask):
+        """An SFTP server showed an identity that isn't agreed to: show it, to agree to."""
+        self.bring_to_front()
+        HostKeyDialog(self, t)
+
     def _suits_browser(self, t: DownloadTask) -> bool:
         """It failed in a way a browser might not."""
         return (t.status == Status.FAILED and t.problem in ("page", "busy", "reset", "cut", "denied")
@@ -1188,7 +1222,9 @@ class App:
 
     def _details_open(self):
         sel = self.selected_tasks()
-        if len(sel) == 1 and self._suits_browser(sel[0]):
+        if len(sel) == 1 and self._wants_trust(sel[0]):
+            self.check_identity(sel[0])
+        elif len(sel) == 1 and self._suits_browser(sel[0]):
             self.open_in_browser(sel[0])
         else:
             self.open_selected()
@@ -1312,6 +1348,7 @@ class App:
         if self.empty_title.cget("text") != title:
             self.empty_title.configure(text=title)
             self.empty_text.configure(text=text)
+            appear(self.clock, (self, "empty"), [self.empty_title, self.empty_text], self.theme.c["surface"], ms=fx.SLOW)
             if action is None:
                 self.empty_button.pack_forget()
             else:
@@ -1388,8 +1425,7 @@ class App:
 
     def confirm(self, text: str) -> None:
         """A passing word in the status bar, such as "Copied", for an action that shows nothing else. It fades
-        in beside the counts and away again a moment later. The modern look only (the legacy look shows
-        nothing, as before); notifications stay for news."""
+        in beside the counts and away again a moment later; notifications stay for news."""
         note = self.status_note
         if note is None or not note.winfo_exists():
             return
@@ -1473,7 +1509,7 @@ class App:
         self._set_text(self.d_title, title)
         self._set_text(self.d_status, status)
         color = self.theme.c["danger"] if t.status == Status.FAILED else self.theme.c["muted"]
-        if str(self.d_status.cget("foreground")) != color:
+        if str(self.d_status.cget("foreground")) != color and not self.clock.running((self, "details")):
             self.d_status.configure(foreground=color)
         p = t.progress
         if isinstance(self.d_progress, GradientBar):
@@ -1483,14 +1519,20 @@ class App:
                 state = "active" if t.is_running and t.status == Status.DOWNLOADING else "idle"
             self.d_progress.set(p or 0, state, animate=not switched)  # glide, but jump to a newly picked one
         else:
+            self._ease_progress(int((p or 0) * 1000), jump=switched)
             self.d_progress.configure(
-                mode="determinate", value=int((p or 0) * 1000),
+                mode="determinate",
                 style={Status.COMPLETED: "Success.Horizontal.TProgressbar",
                        Status.FAILED: "Danger.Horizontal.TProgressbar",
                        Status.PAUSED: "Muted.Horizontal.TProgressbar"}.get(t.status, "Horizontal.TProgressbar"))
         self._set_text(self.d_pct, "" if p is None else ("100%" if p >= 1 else f"{p * 100:.1f}%"))
         stats = []
-        if t.size is not None:
+        if t.stream and t.status != Status.COMPLETED:
+            stats.append(tr("{size} so far", size=human_size(t.downloaded)))
+            stats.append(tr("{n} of {total} pieces", n=t.stream["done"], total=t.stream["total"]))
+            if t.stream.get("quality"):
+                stats.append(t.stream["quality"])
+        elif t.size is not None:
             stats.append(tr("{done} of {size}", done=human_size(t.downloaded), size=human_size(t.size)))
         else:
             stats.append(tr("{done} of unknown size", done=human_size(t.downloaded)))
@@ -1499,8 +1541,11 @@ class App:
             if t.eta is not None:
                 stats.append(tr("{time} left", time=human_duration(t.eta)))
             n, limit = t.active_connections, t.connection_limit()
-            stats.append(tr("{n} of {limit} connections (automatic)", n=n, limit=limit) if t.automatic else
-                         tr("{n} of {limit} connections", n=n, limit=limit))
+            if t.stream:
+                stats.append(ntr("{n} connection", "{n} connections", n))
+            else:
+                stats.append(tr("{n} of {limit} connections (automatic)", n=n, limit=limit) if t.automatic else
+                             tr("{n} of {limit} connections", n=n, limit=limit))
         elif t.status == Status.COMPLETED and t.active_seconds > 1:
             stats.append(tr("took {time}", time=human_duration(t.active_seconds)))
             stats.append(tr("average {speed}", speed=human_speed(t.downloaded / t.active_seconds)))
@@ -1524,9 +1569,9 @@ class App:
         path = t.path if (t.status == Status.COMPLETED or t.file_complete) else t.part_path
         if self.d_path_var.get() != path:
             self.d_path_var.set(path)
-        in_browser = self._suits_browser(t)
-        self._set_text(self.d_open, tr("Open in browser") if in_browser else tr("Open"))
-        self.d_open.state(["!disabled"] if t.status == Status.COMPLETED or in_browser else ["disabled"])
+        in_browser, trust = self._suits_browser(t), self._wants_trust(t)
+        self._set_text(self.d_open, tr("Check identity…") if trust else tr("Open in browser") if in_browser else tr("Open"))
+        self.d_open.state(["!disabled"] if t.status == Status.COMPLETED or in_browser or trust else ["disabled"])
         self.d_hashes.state(["!disabled"] if t.status == Status.COMPLETED else ["disabled"])
         if self._can_pause(t):
             label = tr("Pause")
@@ -1537,6 +1582,21 @@ class App:
         else:
             label = tr("Resume")
         self._set_text(self.d_action, label)
+        if switched and not force:
+            appear(self.clock, (self, "details"), [self.d_title, self.d_status, self.d_stats, self.d_pct],
+                   self.theme.c["surface"])
+
+    def _ease_progress(self, value: int, jump: bool):
+        """The legacy look's bar glides to each new value, as the modern one does (not to a newly picked download's)."""
+        bar = self.d_progress
+        if value == self._progress_to and not jump:
+            return
+        start, self._progress_to = float(bar.cget("value")), value
+        if jump or not bar.winfo_viewable():
+            self.clock.stop((self, "progress"))
+            bar.configure(value=value)
+            return
+        self.clock.tween((self, "progress"), 380, lambda t: bar.configure(value=start + (value - start) * t), ease=fx.ease_out)
 
     def _details_action(self):
         sel = self.selected_tasks()
@@ -2274,6 +2334,8 @@ class App:
             if self._quitting:  # (Quit from the tray menu, say)
                 return
             self.refresh()
+            self._show_speed()
+            self.taskbar.show(*taskbar.progress(list(self.manager.tasks)))
             self._clip_tick += 1
             if self._clip_tick % 3 == 0:
                 self._check_clipboard()
@@ -2286,6 +2348,25 @@ class App:
             log.exception("UI refresh failed")
         self.root.after(300, self._poll)
 
+    def _show_speed(self):
+        """The speed graph, once a second: in the status bar for as long as there's something in it."""
+        now, graph = time.monotonic(), self.speed_graph
+        if now - self._speed_at < 1.0 or graph is None or not graph.winfo_exists():
+            return
+        self._speed_at = now
+        graph.add(self.manager.total_speed())
+        if graph.busy and not graph.winfo_manager():
+            graph.pack(side="right", after=self.status_speed, pady=self.theme.px(3))
+            graph.draw()
+        elif not graph.busy and graph.winfo_manager():
+            graph.pack_forget()
+
+    def _glow(self, t: DownloadTask, colour: str):
+        """Something happened to it: its row lights up for a moment (once it's in the list)."""
+        c = self.theme.c
+        self.root.after(60, lambda: not self._quitting and self.row_glow.light(
+            t.id, c[colour], c["danger"] if colour == "danger" else c["text"]))
+
     def _drain_events(self):
         s = self.settings
         while True:
@@ -2293,6 +2374,8 @@ class App:
                 kind, task = self.manager.events.get_nowait()
             except queue.Empty:
                 return
+            if kind in ("completed", "failed"):
+                self._glow(task, "success" if kind == "completed" else "danger")
             if kind == "completed" and s.notify_complete:
                 path = task.path
                 self.toasts.show("Download complete", self.named(task), "success", actions=[
@@ -2317,6 +2400,8 @@ class App:
                                  self.named(task), "warning", duration=9000)
             elif kind == "failed" and s.notify_failed:
                 actions = [("Retry", lambda t=task: self.manager.resume(t))]
+                if task.problem == "hostkey":
+                    actions.insert(0, ("Check identity…", lambda t=task: self.check_identity(t)))
                 if task.problem == "page" and self.browser_address(task):
                     actions.insert(0, ("Open in browser", lambda t=task: self.open_in_browser(t)))
                 self.toasts.show("Download failed", f"{self.named(task)}\n{task.error}", "error",
@@ -2402,6 +2487,8 @@ class App:
                 self._update_checked(payload)
             elif kind == "tray":
                 self._tray_command(payload["command"])
+            elif kind == "command":
+                self._command(payload["command"], payload.get("path", ""))
             elif kind == "add":
                 items = payload["items"]
                 batch = payload.get("batch") or len(items) > 1
@@ -2425,6 +2512,52 @@ class App:
                     self.add_dialog(url=item["url"], referer=item.get("referer", ""),
                                     cookies=item.get("cookies", ""), filename=item.get("filename", ""),
                                     cookie_list=item.get("cookie_list"), headers=item.get("headers"))
+
+    def _command(self, command: str, path: str):
+        """What another start of Downstream was asked to do: from the taskbar's list, Explorer's menu, or the
+        uninstaller (see __main__)."""
+        if command == "hash":
+            if os.path.isfile(path):
+                self.bring_to_front()
+                HashDialog.open(self, path)
+        elif command == "links":
+            self.bring_to_front()
+            if path.lower().endswith((".metalink", ".meta4")):
+                self.open_metalink(path)
+                return
+            found = install.links_in(path)
+            if found:
+                self.batch_dialog(text=found)
+            else:
+                self.toasts.show("No links found", self.named_file(path), "warning")
+        else:
+            self._tray_command(command)
+
+    def _say_waiting(self, n: int):
+        """The queue was stopped as Downstream opened, with downloads in it that would have gone on."""
+        if any(t.status == Status.QUEUED for t in self.manager.tasks) and not self.manager.queue_running:
+            self.toasts.show(f"{n} download{'s' if n != 1 else ''} waiting", "The queue is stopped, so nothing starts yet.",
+                             "info", duration=9000, actions=[("Start the queue", self._start_queues)])
+
+    def _start_queues(self):
+        for qid in {self.manager.queue_of(t) for t in self.manager.tasks if t.status == Status.QUEUED}:
+            self.manager.start_queue(qid)
+        self.refresh()
+
+    def next_time(self) -> str:
+        """What becomes of running downloads when Downstream closes."""
+        return ("pause now and pick up where they left off the next time you open Downstream"
+                if self.settings.queue_at_start else
+                "pause now, and wait in the queue the next time you open Downstream until you start it")
+
+    def named_file(self, path: str) -> str:
+        return os.path.basename(path) if self.settings.notify_names else "A file"
+
+    def _set_jump_list(self):
+        """The taskbar icon's right-click list, for the installed copy."""
+        if install.is_installed_copy():
+            jumplist.set_tasks(sys.executable, [(tr("Add download…"), "--add"), (tr("Pause all"), "--pause-all"),
+                                                (tr("Resume all"), "--resume-all")])
 
     def _check_for_update(self):
         """The daily look for a new version, in the background (see updates.py)."""
@@ -2517,7 +2650,7 @@ class App:
         if losing:
             text = self.losing_text(losing)
             if any(t.is_running and t not in losing for t in self.manager.tasks):
-                text += " The other downloads pause now and pick up where they left off."
+                text += f" The other downloads {self.next_time()}."
             if self.ask_about_losing("Quit and lose progress?", text, ("Keep downloading", "Quit anyway")) != 1:
                 return
         elif self.manager.any_running() and self.settings.confirm_exit:
@@ -2525,8 +2658,7 @@ class App:
                 self.bring_to_front()  # the question belongs to the window, which may be hidden in the tray
             if not ask_yes_no(
                 self.root, self.theme, "Quit Downstream?",
-                "Downloads are still running. They will pause now and pick up where they left off the next "
-                "time you open Downstream.",
+                f"Downloads are still running. They {self.next_time()}.",
                 yes="Quit", no="Keep downloading",
             ):
                 return
@@ -2548,6 +2680,7 @@ class App:
             self.tray.stop()
             self.tray = None
         self.speaker.stop()
+        self.taskbar.close()
         self.manager.close()
         winapi.keep_system_awake(False)
         self._take_down()
@@ -2572,8 +2705,10 @@ class App:
 
 
 def run(settings: Settings, settings_path: Path, manager: DownloadManager, start_minimized: bool = False,
-        initial_urls: list[str] | None = None, key: str = "", updated_from: str = "") -> None:
+        initial_urls: list[str] | None = None, key: str = "", updated_from: str = "",
+        command: dict | None = None, waiting: int = 0) -> None:
     winapi.enable_dpi_awareness()
+    winapi.stay_quick()
     winapi.set_app_user_model_id("Downstream.DownloadManager")
     # (DOWNSTREAM_LANGUAGE=pseudo tries the interface in a made-up language: see i18n)
     language = i18n.set_language(os.environ.get("DOWNSTREAM_LANGUAGE") or settings.language)
@@ -2586,4 +2721,9 @@ def run(settings: Settings, settings_path: Path, manager: DownloadManager, start
     if initial_urls:
         app._api_request("add", {"items": [{"url": u} for u in initial_urls], "batch": len(initial_urls) > 1,
                                  "client": "local"})
+    if command:
+        app._api_request("command", command)
+    root.after(3000, app._set_jump_list)
+    if waiting:
+        root.after(2500, lambda: app._say_waiting(waiting))
     root.mainloop()

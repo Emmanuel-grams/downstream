@@ -20,7 +20,7 @@ from ..categories import category_for
 from ..config import Settings, atomic_write_json
 from ..util import guess_filename, sanitize_filename, unique_name
 from ..winapi import protect_secret
-from . import http
+from . import http, streams
 from .http import TransportOptions
 from .ratelimit import RateLimiter
 from .task import ACTIVE_STATUSES, WHEN_DONE, DownloadTask, Status
@@ -158,6 +158,16 @@ class DownloadManager:
             task.manager = self
             self.tasks.append(task)
 
+    def hold_queues(self) -> int:
+        """Downstream is opening: its queues are stopped, unless they're set to go on. Returns how many downloads wait
+        in queues that would have."""
+        if self.settings.queue_at_start:
+            return 0
+        waiting = sum(t.status == Status.QUEUED and self.queue_is_running(self.queue_of(t)) for t in self.tasks)
+        self.queue_running = False
+        self.running_queues.clear()
+        return waiting
+
     def start(self) -> None:
         if self._thread is None:
             self._thread = threading.Thread(target=self._loop, daemon=True, name="ds-manager")
@@ -256,6 +266,7 @@ class DownloadManager:
         queue: str = "",
         sequential: bool = False,
         mirrors: list[str] | None = None,
+        quality: int = 0,
     ) -> DownloadTask:
         url = url.strip()
         name_locked = bool(filename and filename.strip())
@@ -278,6 +289,7 @@ class DownloadManager:
             saved = self.settings.login_for(url)  # a login saved for this site, if any
             if saved:
                 task.auth_user, task.auth_secret = saved["user"], saved["secret"]
+                task.auth_key = saved.get("key") or ""
                 task.login_saved = True
         task.connections = int(connections or 0)
         task.set_speed_limit(int(speed_limit or 0))
@@ -288,6 +300,7 @@ class DownloadManager:
         # (extracting is checked when it finishes: the server may give it an archive's name only then)
         task.queue = queue if queue and self.queue_settings(queue) else ""
         task.sequential = bool(sequential)
+        task.quality = int(quality)  # (of a stream: see streams.py)
         task.mirrors = [m.strip() for m in (mirrors or []) if m.strip() and m.strip() != url]
         task.manager = self
         return task
@@ -373,6 +386,7 @@ class DownloadManager:
             for t in tasks:
                 t.join(10)
                 paths = [t.part_path]
+                streams.clear(t.pieces_folder)
                 if delete_files:
                     paths.append(t.path)
                 for p in paths:

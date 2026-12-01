@@ -190,8 +190,19 @@ class _Handler(BaseHTTPRequestHandler):
         elif self.path == "/show":
             self.server.owner.handle("show", {})
             self._reply(200, {"ok": True})
+        elif self.path == "/command" and client == "local":  # the taskbar's list, Explorer's menu, the uninstaller
+            command, target = payload.get("command"), payload.get("path") or ""
+            if command not in COMMANDS or not isinstance(target, str) or len(target) > 32000:
+                self._reply(400, {"error": "unknown command"})
+                return
+            self.server.owner.handle("command", {"command": command, "path": target})
+            self._reply(200, {"ok": True})
         else:
             self._reply(404, {"error": "not found"})
+
+
+# What another start of Downstream may ask the one that's running (with the key).
+COMMANDS = ("add", "pause_all", "resume_all", "quit", "hash", "links")
 
 
 def _clean_cookies(value) -> list[dict]:

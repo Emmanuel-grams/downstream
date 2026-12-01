@@ -86,6 +86,7 @@ class Settings:
 
     # Connection
     max_concurrent: int = 3
+    queue_at_start: bool = False  # queues that were running go on when Downstream opens (else they're stopped)
     connections: int = 0  # for each download: 0 = automatic (see engine/tuner.py)
     settings_version: int = SETTINGS_VERSION
     min_segment_kb: int = 1024
@@ -337,7 +338,7 @@ def _valid_rule(rule) -> bool:
 
 def is_encrypted(url: str) -> bool:
     """What's sent there can't be read on the way (or doesn't leave this PC)."""
-    return (url.strip().lower().startswith(("https://", "ftps://"))
+    return (url.strip().lower().startswith(("https://", "ftps://", "sftp://"))
             or site_of(url) in ("localhost", "127.0.0.1", "::1"))
 
 

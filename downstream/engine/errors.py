@@ -11,7 +11,7 @@ class DownloadError(Exception):
         # What kind of problem it is, where there's advice to give about it (see App.advice): "busy" (the site
         # turns downloads away for now), "reset" (it refused or dropped the connection), "cut" (it hung up
         # midway, and can't resume), "server" (it's failing), "network", "page" (it sent a web page instead of
-        # the file), "certificate" (it's not valid), "route" (what hides this PC's address isn't there: it waits)
+        # the file), "certificate" (it's not valid), "hostkey" (an SFTP server's identity isn't agreed to), "route" (what hides this PC's address isn't there: it waits)
         # or "denied".
         self.problem = problem
 

@@ -136,7 +136,10 @@ class ClockTests(TkCase):
         frames = []
         self.assertTrue(clock.loop("spin", frames.append, fps=60))
         self.pump(0.2)
-        self.assertGreater(len(frames), 3)
+        self.assertEqual(frames, [], "nobody can see it: the window is hidden")
+        with mock.patch.object(clock, "_loop_frame", lambda: 1 / 60):
+            self.pump(0.5)
+        self.assertGreater(len(frames), 8)
         clock.stop("spin")
         n = len(frames)
         self.pump(0.1)
@@ -146,6 +149,77 @@ class ClockTests(TkCase):
         clock.tween("t", 5000, seen.append, done=lambda: seen.append("done"))
         self.assertEqual(seen, [1.0, "done"], "with animation off a tween jumps to its end")
         self.assertFalse(clock.loop("spin", frames.append))
+
+    def test_there_is_only_ever_one_timer(self):
+        clock = fx.Clock(self.root)
+        ticks = []
+        real = clock._tick
+        clock._tick = lambda: (ticks.append(time.perf_counter()), real())
+        clock.loop("on and on", lambda now: None, fps=60)
+        with mock.patch.object(clock, "_loop_frame", lambda: 1 / 30):
+            def again(n):  # one movement starts as another ends
+                if n:
+                    clock.tween(("m", n), 15, lambda t: None, done=lambda: again(n - 1))
+
+            again(20)
+            self.pump(1.2)
+            ticks.clear()
+            self.pump(1.0)
+            self.assertLess(len(ticks), 40, "the frames of one timer at 30 a second")
+            waiting = [a for a in self.root.tk.splitlist(self.root.tk.call("after", "info"))]
+            clock.stop("on and on")
+            self.pump(0.2)
+        self.assertLessEqual(len(waiting), 3)
+        self.assertIsNone(clock._after)
+
+    def test_frames_come_evenly_and_at_the_screens_pace(self):
+        clock = fx.Clock(self.root)
+        for rate, frame in ((60, 60), (30, 60), (75, 75), (144, 120), (520, 120)):
+            with mock.patch("downstream.winapi.refresh_rate", return_value=rate):
+                clock._rate = 0
+                self.assertEqual(round(1 / clock.frame), frame)
+        seen = []
+        clock.tween("t", 400, lambda t: seen.append(time.perf_counter()))
+        self.pump(0.6)
+        self.assertGreater(len(seen), 25)
+        self.assertLess(len(seen), 60)
+
+    def test_loops_give_way(self):
+        clock = fx.Clock(self.root)
+        self.assertIsNone(clock._loop_frame(), "hidden")
+        self.root.attributes("-alpha", 0.0)
+        self.root.deiconify()
+        self.pump(0.2)
+        try:
+            clock._moved = time.perf_counter()
+            with mock.patch.object(clock, "widget", mock.Mock(wraps=self.root)) as w:
+                w.tk = mock.Mock()
+                for focus, moved, rate in ((".x", 0, clock.LOOPING), (".x", 60, clock.CALM), ("", 0, clock.AWAY)):
+                    w.tk.call.return_value = focus
+                    clock._moved = time.perf_counter() - moved
+                    self.assertEqual(round(1 / clock._loop_frame()), rate)
+                w.tk.call.return_value = ".x"
+                clock._moved, clock._cost = time.perf_counter(), 0.011
+                self.assertAlmostEqual(clock._loop_frame(), 0.05, msg="slow to draw: they go slower")
+                clock._cost = 5.0
+                self.assertEqual(round(1 / clock._loop_frame()), clock.SLOWEST, "but not to a crawl")
+            clock._loops["splash"] = [None, 1 / 120, 0.0, True]
+            self.assertEqual(clock._loop_frame(), clock.frame, "but not the thing to look at")
+        finally:
+            self.root.withdraw()
+            self.root.attributes("-alpha", 1.0)
+
+    def test_flat_shapes_are_drawn_the_same_the_quick_way(self):
+        def seen(rows):  # (what's under nothing doesn't matter)
+            return [[bytes(r[i:i + 4]) if r[i + 3] else b"" for i in range(0, len(r), 4)] for r in rows]
+
+        for w, h, radius in ((141, 27, 6), (90, 34, 9), (30, 8, 4), (33, 33, 16.5), (12, 6, 40), (1, 1, 3), (300, 60, 4.5)):
+            for inset, border, bw, fa, ba in ((0, None, 1, 1, 1), (0, "#445566", 1, 1, 1), (2, "#ffffff", 1.5, 0.5, 0.4),
+                                              (0.5, "#445566", 3, 1, 1)):
+                for fill in ("#112233", (12.7, 200.2, 33.9)):
+                    quick = fx.rounded_rows(w, h, radius, fill, fa, border, ba, bw, inset)
+                    self.assertEqual(seen(quick), seen(fx._any_rows(w, h, radius, fill, fa, border, ba, bw, inset)),
+                                     (w, h, radius, inset, border))
 
     def test_a_failing_step_does_not_stop_the_others(self):
         clock = fx.Clock(self.root)
@@ -397,7 +471,7 @@ class TransitionTests(TkCase):
         watch(0.4)
         went = [n for n in dict.fromkeys(steps[plain]) if n is not None]
         self.assertEqual(went, sorted(went), "it steps towards the hovered look")
-        self.assertIn(2, went, "through the in-between looks")
+        self.assertGreaterEqual(len({1, 2, 3} & set(went)), 2, "through the in-between looks (a busy moment can skip one)")
         self.assertIn(2, steps[accent])
         self.assertEqual(set(steps[link]), {None}, "link buttons don't fade")
         self.assertEqual((steps[plain][-1], steps[accent][-1]), (None, None), "and end on their own look")
@@ -423,9 +497,12 @@ class TransitionTests(TkCase):
             self.assertEqual(calls, [True, False], "asked for while the tween ran, then given back")
             clock.loop("slow", lambda now: None, fps=20)
             self.pump(0.2)
+            with mock.patch.object(clock, "_loop_frame", lambda: 1 / 20):
+                self.pump(0.5)
+                self.assertEqual(calls, [True, False, True], "Windows' own ticks would make it uneven")
             clock.stop("slow")
-            self.pump(0.1)
-        self.assertEqual(calls, [True, False], "a slow loop doesn't need it")
+            self.pump(0.3)
+        self.assertEqual(calls, [True, False, True, False])
 
     def test_sidebar_highlight_flows(self):
         from downstream.ui.modern import ModernSidebar
@@ -1426,7 +1503,7 @@ class WindowTests(unittest.TestCase):
         s = self.open_settings(app, "logins")
         self.assertEqual(s.notebook.tab("current", "text"), "Logins")
         self.assertEqual(set(s.logins_list.get_children()), {"127.0.0.1", "localhost"})
-        with mock.patch.object(dialogs.LoginDialog, "show", lambda self, **kw: ("files.example.com", "amy", "x", False)):
+        with mock.patch.object(dialogs.LoginDialog, "show", lambda self, **kw: ("files.example.com", "amy", "x", False, "")):
             s._add_login()
         s.logins_list.selection_set("127.0.0.1")
         s._remove_login()
@@ -2177,8 +2254,9 @@ class WindowTests(unittest.TestCase):
             self.assertIn("Copied 2 addresses", app.status_note.cget("text"))
             app.set_look("legacy")
             self.pump(0.05)
-            self.assertIsNone(app.status_note, "the legacy look's status bar is as it was")
-            app.copy_url()  # (still copies)
+            app.copy_url()
+            self.pump(0.05)
+            self.assertIn("Copied 2 addresses", app.status_note.cget("text"), "in the legacy look too")
 
     def test_no_animation_in_legacy_or_when_started_hidden(self):
         app = self.make(startup_animation=True, look="legacy")

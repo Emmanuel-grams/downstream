@@ -306,7 +306,7 @@ def existing_ancestor(path: str | os.PathLike) -> Path:
 
 # --------------------------------------------------------------------------- URLs
 
-_URL_RE = re.compile(r"^(?:https?|ftp)://[^\s/$.?#][^\s]*$", re.I)
+_URL_RE = re.compile(r"^(?:https?|ftps?|sftp)://[^\s/$.?#][^\s]*$", re.I)
 
 
 def is_url(text: str) -> bool:

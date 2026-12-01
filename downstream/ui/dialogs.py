@@ -17,10 +17,10 @@ from pathlib import Path
 from tkinter import filedialog, ttk
 from typing import TYPE_CHECKING
 
-from .. import APP_NAME, VERSION, browsers, clock, grabber, i18n, privacy, shortcuts, updates, winapi
+from .. import APP_NAME, VERSION, browsers, clock, grabber, i18n, install, privacy, shortcuts, updates, winapi
 from ..categories import CATEGORY_NAMES, category_for
 from ..config import PRIVATE_USER_AGENT, Settings, data_dir, is_encrypted, site_of
-from ..engine import http, route
+from ..engine import hls, http, route, sftp, streams
 from ..engine.errors import DownloadError
 from ..engine.task import CHECKSUM_TYPES, IDENTIFYING, WHEN_DONE, Status, compute_checksum
 from ..engine.tuner import MOST, STEPS
@@ -122,7 +122,7 @@ def http_only(url: str) -> bool:
 
 def downloadable(url: str) -> bool:
     """A link Downstream can download: http(s), or ftp(s)."""
-    return is_url(url) and url.lower().startswith(("http://", "https://", "ftp://", "ftps://"))
+    return is_url(url) and url.lower().startswith(("http://", "https://", "ftp://", "ftps://", "sftp://"))
 
 
 def request_parts(settings: Settings, url: str, referer: str, cookies: str, user: str, password: str, extra: dict,
@@ -300,7 +300,8 @@ class AddDialog(Dialog):
         self._quiet_login = False
         self.sum_type_var = tk.StringVar(value="None")
         self.sum_var = tk.StringVar()
-        self._name_touched = bool(filename)
+        self.quality_var = tk.StringVar()
+        self._name_touched = bool(filename) and not hls.is_playlist_address("//a/" + filename)
         self._folder_touched = False
         self._cat_touched = False
         self._quiet = False
@@ -327,16 +328,20 @@ class AddDialog(Dialog):
         self.info_label = ttk.Label(info, text="", style="Muted.TLabel")
         self.info_label.pack(side="left", padx=(px(6), 0))
 
-        ttk.Label(b, text="Save as").grid(row=4, column=0, sticky="w", padx=(0, px(12)))
-        ttk.Entry(b, textvariable=self.name_var).grid(row=4, column=1, columnspan=2, sticky="we", pady=px(4))
+        self.quality_label = ttk.Label(b, text="Quality")  # (only for a stream, once its playlist has been read)
+        self.quality_box = ttk.Combobox(b, textvariable=self.quality_var, state="readonly")
+        self._qualities: list[int] = []
 
-        ttk.Label(b, text="Save to").grid(row=5, column=0, sticky="w", padx=(0, px(12)))
-        ttk.Entry(b, textvariable=self.folder_var).grid(row=5, column=1, sticky="we", pady=px(4))
-        make_button(b, text="Browse…", command=self._browse).grid(row=5, column=2, sticky="we", padx=(px(8), 0))
+        ttk.Label(b, text="Save as").grid(row=5, column=0, sticky="w", padx=(0, px(12)))
+        ttk.Entry(b, textvariable=self.name_var).grid(row=5, column=1, columnspan=2, sticky="we", pady=px(4))
+
+        ttk.Label(b, text="Save to").grid(row=6, column=0, sticky="w", padx=(0, px(12)))
+        ttk.Entry(b, textvariable=self.folder_var).grid(row=6, column=1, sticky="we", pady=px(4))
+        make_button(b, text="Browse…", command=self._browse).grid(row=6, column=2, sticky="we", padx=(px(8), 0))
 
         opts = ttk.Frame(b)
-        opts.grid(row=6, column=1, columnspan=2, sticky="we", pady=px(4))
-        ttk.Label(b, text="Category").grid(row=6, column=0, sticky="w", padx=(0, px(12)))
+        opts.grid(row=7, column=1, columnspan=2, sticky="we", pady=px(4))
+        ttk.Label(b, text="Category").grid(row=7, column=0, sticky="w", padx=(0, px(12)))
         cat = ttk.Combobox(opts, textvariable=self.cat_var, values=CATEGORY_NAMES, state="readonly", width=13)
         cat.pack(side="left")
         cat.bind("<<ComboboxSelected>>", self._category_chosen)
@@ -344,11 +349,11 @@ class AddDialog(Dialog):
         connections_choice(opts, self.conn_var).pack(side="left")
         ttk.Label(opts, text="Speed limit").pack(side="left", padx=(px(18), px(8)))
         ttk.Combobox(opts, textvariable=self.limit_var, values=SPEED_PRESETS, width=11).pack(side="left")
-        self.queue_choice = _QueueChoice(app, b, row=7, current=app.filter_key[6:]
+        self.queue_choice = _QueueChoice(app, b, row=8, current=app.filter_key[6:]
                                          if app.filter_key.startswith("queue:") else "")
 
         self.adv_button = make_button(b, text="Show advanced options ▾", style="Link.TButton", command=self._toggle_adv)
-        self.adv_button.grid(row=8, column=1, sticky="w", pady=(px(6), px(4)))
+        self.adv_button.grid(row=9, column=1, sticky="w", pady=(px(6), px(4)))
         self.adv = ttk.Frame(b)
         self.adv.columnconfigure(1, weight=1)
         self.adv.columnconfigure(3, weight=1)
@@ -404,7 +409,7 @@ class AddDialog(Dialog):
         self._adv_shown = False
 
         buttons = ttk.Frame(b)
-        buttons.grid(row=10, column=0, columnspan=3, sticky="e", pady=(px(18), 0))
+        buttons.grid(row=11, column=0, columnspan=3, sticky="e", pady=(px(18), 0))
         make_button(buttons, text="Cancel", command=self.cancel).pack(side="left")
         make_button(buttons, text="Add to queue", command=lambda: self._submit("queue")).pack(side="left", padx=(px(8), 0))
         self.start_button = make_button(buttons, text="Download now", style="Accent.TButton",
@@ -506,7 +511,7 @@ class AddDialog(Dialog):
     def _toggle_adv(self):
         self._adv_shown = not self._adv_shown
         if self._adv_shown:
-            self.adv.grid(row=9, column=0, columnspan=3, sticky="we", pady=(0, self.theme.px(4)))
+            self.adv.grid(row=10, column=0, columnspan=3, sticky="we", pady=(0, self.theme.px(4)))
             self.adv_button.configure(text="Hide advanced options ▴")
         else:
             self.adv.grid_remove()
@@ -531,6 +536,7 @@ class AddDialog(Dialog):
         self._probe_id += 1
         pid = self._probe_id
         self._probe_size = None
+        self._offer_qualities(None)
         if not url:
             self._info("")
             return
@@ -552,7 +558,17 @@ class AddDialog(Dialog):
 
         def work():
             try:
-                out = ("ok", http.probe(url, headers, opts, creds=creds))
+                r = http.probe(url, headers, opts, keep_stream=True, creds=creds)
+                try:
+                    if r.url.lower().startswith("http") and hls.may_be_one(r.content_type, r.url, url) and \
+                            hls.looks_like_one(r.content_type, r.stream.peek(4096)):
+                        out = ("stream", (r, streams.look(r, headers, opts, creds)))
+                    else:
+                        out = ("ok", r)
+                finally:
+                    r.close()
+            except hls.StreamError as e:
+                out = ("refused", str(e))
             except DownloadError as e:
                 out = ("error", str(e))
             except Exception as e:  # noqa: BLE001 - report anything to the user
@@ -577,6 +593,20 @@ class AddDialog(Dialog):
         if kind == "error":
             self._info(f"{value}. You can still add it.", "danger", "error")
             return
+        if kind == "refused":
+            self._info(f"{value}.", "danger", "error")
+            return
+        if kind == "stream":
+            r, found = value
+            self._offer_qualities(found)
+            parts = ["A stream", human_duration(found.seconds)]
+            if len(found.variants) > 1:
+                parts.append(f"{len(found.variants)} qualities")
+            self._info(" · ".join(p for p in parts if p), "success", "check")
+            if not self._name_touched:
+                self._set_quiet(self.name_var, found.name)
+                self._sync_category()
+            return
         r: http.ProbeResult = value
         self._probe_size = r.size
         parts = [human_size(r.size) if r.size is not None else "Size unknown"]
@@ -600,6 +630,33 @@ class AddDialog(Dialog):
                                "danger", "error")
             except OSError:
                 pass
+
+    def _offer_qualities(self, found: streams.Look | None):
+        """A stream's qualities to choose from, the best first (None: it isn't a stream)."""
+        if found is None:
+            if self._qualities:
+                self._qualities = []
+                self.quality_label.grid_remove()
+                self.quality_box.grid_remove()
+            return
+        px = self.theme.px
+        choices: dict[str, int] = {}
+        for v in found.variants or [hls.Variant("")]:
+            size = v.bandwidth * found.seconds / 8
+            label = " · ".join(x for x in ("Sound only" if v.sound_only else "", v.label,
+                                           f"about {human_size(size)}" if size else "") if x)
+            choices.setdefault(label or "As it is", v.bandwidth)
+        choices["Only the playlist (.m3u8)"] = streams.PLAYLIST_ITSELF
+        self._qualities = list(choices.values())
+        self.quality_box.configure(values=list(choices), height=min(14, len(choices)))
+        self.quality_var.set(next(iter(choices)))
+        self.quality_label.grid(row=4, column=0, sticky="w", padx=(0, px(12)))
+        self.quality_box.grid(row=4, column=1, columnspan=2, sticky="we", pady=px(4))
+
+    def _quality(self) -> int:
+        """(0 for the best, which is the first)"""
+        i = self.quality_box.current() if self._qualities else 0
+        return self._qualities[i] if i > 0 else 0
 
     # ---------------------------------------------------------------- submit
 
@@ -654,11 +711,15 @@ class AddDialog(Dialog):
             when_done_target=when_done_target,
             queue=self.queue_choice.value(),
             sequential=self.sequential_var.get(),
+            quality=self._quality(),
         )
         if not explicit_folder and os.path.normcase(task.folder) != os.path.normcase(folder):
             task.folder = folder
         task.category = self.cat_var.get() or task.category
         task.login_saved = self._login_from is not None and bool(task.auth_user)
+        saved = manager.settings.login_for(url) if task.login_saved else None
+        if saved:
+            task.auth_key = saved.get("key") or ""
         if self.remember_var.get() and self.user_var.get().strip():
             manager.settings.remember_login(url, self.user_var.get().strip(), self.pass_var.get())
             self.app._save_settings()
@@ -1021,9 +1082,17 @@ class GrabDialog(Dialog):
 # =========================================================================== Settings
 
 
+def browse_key(parent, var: tk.StringVar) -> None:
+    folder = Path.home() / ".ssh"
+    path = filedialog.askopenfilename(parent=parent, title="Choose an SSH key (the private one)",
+                                      initialdir=str(folder if folder.is_dir() else Path.home()))
+    if path:
+        var.set(os.path.normpath(path))
+
+
 class LoginDialog(Dialog):
-    """A login to save for a site. show() returns (site, user, password, whether it may be sent unencrypted), or
-    None."""
+    """A login to save for a site. show() returns (site, user, password, whether it may be sent unencrypted, its key
+    file), or None."""
 
     def __init__(self, master, theme):
         super().__init__(master, theme, "Save a login")
@@ -1043,11 +1112,19 @@ class LoginDialog(Dialog):
             first = first or entry
         ttk.Label(b, text="e.g. files.example.com, or example.com for all of its subdomains", style="Small.TLabel").grid(
             row=5, column=1, sticky="w")
+        self.key_var = tk.StringVar()
+        ttk.Label(b, text="Key file").grid(row=6, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+        keys = ttk.Frame(b)
+        keys.grid(row=6, column=1, sticky="we", pady=px(3))
+        ttk.Entry(keys, textvariable=self.key_var).pack(side="left", fill="x", expand=True)
+        make_button(keys, text="Browse…", command=lambda: browse_key(self, self.key_var)).pack(side="left", padx=(px(8), 0))
+        ttk.Label(b, text="For SFTP, instead of a password. The password is then the key's own.", style="Small.TLabel").grid(
+            row=7, column=1, sticky="w")
         self.plain_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(b, text="Also send it unencrypted (http, ftp), where others could read it",
-                        variable=self.plain_var).grid(row=6, column=0, columnspan=2, sticky="w", pady=(px(10), 0))
+                        variable=self.plain_var).grid(row=8, column=0, columnspan=2, sticky="w", pady=(px(10), 0))
         buttons = ttk.Frame(b)
-        buttons.grid(row=7, column=0, columnspan=2, sticky="e", pady=(px(16), 0))
+        buttons.grid(row=9, column=0, columnspan=2, sticky="e", pady=(px(16), 0))
         make_button(buttons, text="Cancel", command=self.cancel).pack(side="left")
         make_button(buttons, text="Save", style="Accent.TButton", command=self._ok).pack(side="left", padx=(px(8), 0))
         order_buttons(theme, buttons)
@@ -1062,7 +1139,7 @@ class LoginDialog(Dialog):
         if not site or not user:
             show_message(self, self.theme, "Save a login", "Enter the site and the username.", "warning")
             return
-        self.result = (site, user, self.pass_var.get(), self.plain_var.get())
+        self.result = (site, user, self.pass_var.get(), self.plain_var.get(), self.key_var.get().strip())
         self.destroy()
 
 
@@ -1249,14 +1326,16 @@ class SettingsDialog(Dialog):
         self.clock_note = ttk.Label(sc, style="Small.TLabel", wraplength=px(395), justify="left")
         self.clock_note.grid(row=5, column=1, columnspan=2, sticky="w", pady=(px(6), 0))
         self._tick_clock()
-        ttk.Separator(sc).grid(row=6, column=0, columnspan=3, sticky="we", pady=px(12))
-        ttk.Label(sc, text="When everything is done").grid(row=7, column=0, sticky="w", padx=(0, px(12)))
+        ttk.Checkbutton(sc, text="Start the queue when Downstream opens", variable=var("queue_at_start")).grid(
+            row=6, column=0, columnspan=3, sticky="w", pady=(px(12), 0))
+        ttk.Separator(sc).grid(row=9, column=0, columnspan=3, sticky="we", pady=px(12))
+        ttk.Label(sc, text="When everything is done").grid(row=10, column=0, sticky="w", padx=(0, px(12)))
         self.after_var = tk.StringVar(value=AFTER_LABELS[s.on_queue_complete])
         ttk.Combobox(sc, textvariable=self.after_var, values=list(AFTER_LABELS.values()), state="readonly",
-                     width=28).grid(row=7, column=1, columnspan=2, sticky="w")
+                     width=28).grid(row=10, column=1, columnspan=2, sticky="w")
         ttk.Label(sc, style="Small.TLabel", wraplength=px(395), justify="left",
                   text="Sleep and shut down give you 60 seconds to cancel, then switch back to “Do nothing”.").grid(
-            row=8, column=1, columnspan=2, sticky="w", pady=(px(6), 0))
+            row=11, column=1, columnspan=2, sticky="w", pady=(px(6), 0))
 
         self._fill_updates(tabs["updates"], var("check_updates"))
         self._fill_about(tabs["about"])
@@ -1779,10 +1858,10 @@ class SettingsDialog(Dialog):
     def _add_login(self):
         result = LoginDialog(self, self.theme).show()
         if result:
-            site, user, password, plain = result
+            site, user, password, plain, key = result
             self._logins = [e for e in self._logins if e["site"] != site]
             self._logins.append({"site": site, "user": user, "secret": protect_secret(password) if password else "",
-                                 "plain": plain})
+                                 "plain": plain, **({"key": key} if key else {})})
             self._logins.sort(key=lambda e: e["site"])
             self._fill_logins()
             self.logins_list.selection_set(site)
@@ -1806,7 +1885,7 @@ class SettingsDialog(Dialog):
         except ValueError:
             show_message(self, self.theme, "Data cap", "Enter the cap as a size such as 50 GB or 800 MB.", "warning")
             return
-        for name in ("category_subfolders", "notify_complete", "notify_failed", "sound", "prevent_sleep",
+        for name in ("category_subfolders", "queue_at_start", "notify_complete", "notify_failed", "sound", "prevent_sleep",
                      "preserve_timestamp", "clipboard_monitor", "confirm_exit", "confirm_delete", "launch_at_startup",
                      "https_first", "guard_local", "private_requests", "mark_source", "encrypt_names",
                      "notify_names", "browser_integration", "browser_show_dialog", "sched_enabled", "tray_icon",
@@ -2111,13 +2190,33 @@ class SettingsDialog(Dialog):
         ttk.Checkbutton(frame, text="Check for updates once a day", variable=daily).grid(
             row=5, column=0, columnspan=3, sticky="w")
         where = (f"Updates come from github.com/{updates.REPO}. Each one is checked against {APP_NAME}'s own "
-                 "signature before it's installed; then Downstream restarts, and downloads that were running "
-                 "carry on.")
+                 "signature before it's installed; then Downstream restarts.")
         if updates.running_exe() is None:
             where += (" This copy runs from its source code, so it shows what's new but can't install it: "
                       "get the update with git pull.")
         ttk.Label(frame, text=where, style="Small.TLabel", wraplength=px(470), justify="left").grid(
             row=6, column=0, columnspan=3, sticky="w", pady=(px(8), 0))
+        installed = install.is_installed_copy()
+        heading = ttk.Label(frame, text="On this PC", style="Bold.TLabel")
+        heading.grid(row=7, column=0, columnspan=3, sticky="w", pady=(px(18), px(4)))
+        there = install.installed_version()
+        text = (f"{APP_NAME} is installed for your Windows account." if installed else
+                f"This is the portable copy. {APP_NAME} {install.version_text(there)} is installed too." if there else
+                "This is the portable copy, which needs no installing. An installed one starts faster and has its own "
+                "place in Windows: get Downstream-Setup.exe from the release page.")
+        about = ttk.Label(frame, text=text, style="Small.TLabel", wraplength=px(470), justify="left")
+        about.grid(row=8, column=0, columnspan=3, sticky="w")
+        self._install_words = (heading, about)  # (they make way for a release's notes)
+        self.install_button = make_button(
+            frame, text="Change or uninstall…" if installed else "Get the installer…",
+            command=(lambda: InstallDialog(self.app, self)) if installed else self._open_release_page)
+        if installed or not there:
+            self.install_button.grid(row=9, column=0, columnspan=3, sticky="w", pady=(px(8), 0))
+
+    def _show_notes(self, text: str):
+        self.update_notes.configure(text=text)
+        for label in self._install_words:
+            (label.grid_remove if text else label.grid)()
 
     def _update_action(self):
         state = self._update_state
@@ -2134,7 +2233,10 @@ class SettingsDialog(Dialog):
                     return
             elif self.app.manager.any_running() and not ask_yes_no(
                     self, self.theme, "Update and restart?",
-                    "Downloads that are running pause, and carry on once Downstream has restarted.",
+                    "Downloads that are running " + ("pause, and carry on once Downstream has restarted."
+                                                     if self.app.settings.queue_at_start else
+                                                     "pause. They wait in the queue once Downstream has restarted, "
+                                                     "until you start it."),
                     yes="Update and restart", no="Not now"):
                 return
             self._download_update()
@@ -2219,7 +2321,7 @@ class SettingsDialog(Dialog):
                 when = release_date(release.published)
                 self._set_update("found", f"{APP_NAME} {release.version} is available"
                                           + (f", released {when}." if when else "."))
-                self.update_notes.configure(text=updates.notes_preview(release.notes))
+                self._show_notes(updates.notes_preview(release.notes))
             else:
                 newest = "" if not updates.is_newer(VERSION, release.version) else \
                     f" (The newest release is {release.version}.)"
@@ -2868,8 +2970,18 @@ class PropertiesDialog(Dialog):
         ttk.Label(c, text="Other addresses for the same file, one per line: its connections are shared between them. "
                           "Logins and cookies still go only to the main address's site.", style="Small.TLabel",
                   wraplength=px(440), justify="left").grid(row=8, column=1, sticky="w")
+        self.key_var = tk.StringVar(value=task.auth_key)
+        if sftp.is_sftp(task.url):
+            ttk.Label(c, text="Key file").grid(row=9, column=0, sticky="w", padx=(0, px(12)), pady=px(3))
+            keys = ttk.Frame(c)
+            keys.grid(row=9, column=1, sticky="we", pady=px(3))
+            ttk.Entry(keys, textvariable=self.key_var, state=state).pack(side="left", fill="x", expand=True)
+            browse = make_button(keys, text="Browse…", command=lambda: browse_key(self, self.key_var))
+            browse.pack(side="left", padx=(px(8), 0))
+            if running:
+                browse.state(["disabled"])
         self.unchecked_var = tk.BooleanVar(value=task.unchecked)
-        if is_encrypted(task.url) or task.problem == "certificate":
+        if not sftp.is_sftp(task.url) and (is_encrypted(task.url) or task.problem == "certificate"):
             box = ttk.Checkbutton(c, text="Don't check its site's certificate, until Downstream closes (saved logins "
                                           "aren't sent)", variable=self.unchecked_var)
             box.grid(row=9, column=1, sticky="w", pady=(px(8), 0))
@@ -3030,6 +3142,8 @@ class PropertiesDialog(Dialog):
                 t.login_saved = False  # it's this download's own now
             t.auth_user, t.auth_secret = user, protect_secret(password) if password else ""
             t.unchecked = self.unchecked_var.get()
+            if t.auth_key != self.key_var.get().strip():
+                t.auth_key, t.login_saved = self.key_var.get().strip(), False
             t.headers = parse_header_lines(self.headers_text.get())
             mirrors = [line.strip() for line in self.mirrors_text.get().splitlines() if line.strip()]
             bad = [m for m in mirrors if not downloadable(m)]
@@ -3399,6 +3513,194 @@ class HashDialog(Dialog):
 
 
 # =========================================================================== Countdown
+
+
+INSTALL_LABELS = {
+    "start_menu": "A shortcut in the Start menu",
+    "desktop": "A shortcut on the desktop",
+    "startup": "Start it when I sign in to Windows",
+    "menu": "“Check MD5 / SHA-256” and “Download with Downstream” when I right-click files",
+    "links": "Open downstream:// links (it always asks before downloading)",
+    "sftp": "Open sftp:// links too",
+}
+
+
+class InstallDialog(Dialog):
+    """What the installed copy adds to Windows, and uninstalling it. (Installing is Setup's: see installer.py.)"""
+
+    def __init__(self, app: "App", settings_window: "SettingsDialog | None" = None):
+        self.app, self.settings_window = app, settings_window
+        title = "Installed copy"
+        super().__init__(settings_window or app.root, app.theme, title)
+        px, b = app.theme.px, self.body
+        ttk.Label(b, text=title, style="Title.TLabel").pack(anchor="w")
+        place = ttk.Frame(b)
+        place.pack(fill="x", pady=(px(8), px(12)))
+        ttk.Label(place, text="Folder").pack(side="left", padx=(0, px(10)))
+        self.move_button = make_button(place, text="Move…", command=self._move)
+        self.move_button.pack(side="right", padx=(px(8), 0))
+        self.place_label = ttk.Label(place, text=str(install.root()), style="Muted.TLabel", wraplength=px(300),
+                                     justify="left")
+        self.place_label.pack(side="left")
+        ttk.Label(b, text="What it adds to Windows", style="Bold.TLabel").pack(anchor="w", pady=(0, px(4)))
+        now = install.chosen()
+        self.vars = {}
+        for name, label in INSTALL_LABELS.items():
+            self.vars[name] = tk.BooleanVar(value=now[name])
+            ttk.Checkbutton(b, text=label, variable=self.vars[name]).pack(anchor="w", pady=px(2))
+        self.status = ttk.Label(b, style="Small.TLabel", wraplength=px(440), justify="left")
+        self.status.pack(anchor="w", pady=(px(10), 0))
+        row = ttk.Frame(b)
+        row.pack(fill="x", pady=(px(14), 0))
+        self.remove_button = make_button(row, text="Uninstall…", command=self._uninstall)
+        self.remove_button.pack(side="left")
+        self._busy = False
+        self._results: queue.Queue = queue.Queue()
+        buttons = ttk.Frame(row)
+        buttons.pack(side="right")
+        self.cancel_button = make_button(buttons, text="Cancel", command=self.cancel)
+        self.cancel_button.pack(side="left")
+        self.go = make_button(buttons, text="Save", style="Accent.TButton", command=self._go)
+        self.go.pack(side="left", padx=(px(8), 0))
+        order_buttons(app.theme, buttons)
+        self.show(focus=self.go)
+
+    def options(self) -> dict[str, bool]:
+        return {name: bool(v.get()) for name, v in self.vars.items()}
+
+    def cancel(self):
+        if not self._busy:  # (it's done in a moment, one way or the other)
+            super().cancel()
+
+    def _move(self):
+        folder = filedialog.askdirectory(parent=self, title="Where to move Downstream", mustexist=False,
+                                         initialdir=str(install.root().parent))
+        if folder:
+            self.move_to(Path(install.suggest(os.path.normpath(folder))))
+
+    def move_to(self, to: Path):
+        """Move the program to that folder: Downstream closes, and opens again from there."""
+        problem = install.why_not(str(to))
+        if problem:
+            self.status.configure(text=problem, style="Danger.TLabel")
+            return
+        losing = self.app.losing()
+        if losing:
+            if self.app.ask_about_losing("Move and lose progress?", self.app.losing_text(losing),
+                                         ("Not now", "Move anyway"), parent=self) != 1:
+                return
+        elif not ask_yes_no(self, self.theme, "Move Downstream?",
+                            f"The program moves to {to}. Downstream closes and opens again from there. Your settings, "
+                            "list and downloads stay where they are.", yes="Move", no="Cancel"):
+            return
+        self._busy = True
+        for button in (self.go, self.cancel_button, self.move_button, self.remove_button):
+            button.state(["disabled"])
+        self.status.configure(text="Moving…", style="Small.TLabel")
+        old = install.root()
+
+        def work():
+            try:
+                self._results.put(("ok", install.move(to)))
+            except install.InstallError as e:
+                self._results.put(("error", str(e)))
+            except Exception as e:  # noqa: BLE001 - say what happened, whatever it was
+                self._results.put(("error", f"{e.__class__.__name__}: {e}"))
+
+        threading.Thread(target=work, daemon=True, name="ds-install-move").start()
+        self._poll(old)
+
+    def _poll(self, old: Path):
+        if not self.winfo_exists():
+            return
+        try:
+            kind, value = self._results.get_nowait()
+        except queue.Empty:
+            self.after(100, self._poll, old)
+            return
+        self._busy = False
+        if kind == "ok":
+            try:
+                install.start(value, "--after-update", str(os.getpid()), "--moved-from", str(old))
+                self.app.quit()
+                return
+            except install.InstallError as e:
+                value = f"It has moved, but: {e}"
+        for button in (self.go, self.cancel_button, self.move_button, self.remove_button):
+            button.state(["!disabled"])
+        self.status.configure(text=value, style="Danger.TLabel")
+
+    def _go(self):
+        try:
+            install.apply(self.options())
+        except install.InstallError as e:
+            self.status.configure(text=str(e), style="Danger.TLabel")
+            return
+        s = self.app.settings
+        if s.launch_at_startup != self.vars["startup"].get():
+            s.launch_at_startup = bool(self.vars["startup"].get())
+            self.app._save_settings()
+        self.destroy()
+
+    def _uninstall(self):
+        try:
+            install.start(install.program(), "--uninstall")
+        except install.InstallError as e:
+            self.status.configure(text=str(e), style="Danger.TLabel")
+            return
+        self.destroy()
+
+
+class HostKeyDialog(Dialog):
+    """An SFTP server whose identity isn't known, or has changed: its fingerprint, to agree to or not."""
+
+    def __init__(self, app: "App", task):
+        self.app, self.task = app, task
+        try:
+            self.site = sftp.Place(task.url, task.credentials()).site
+        except DownloadError:
+            self.site = ""
+        shown, known = sftp.shown_key(self.site), sftp.known_key(self.site)
+        self.changed = bool(known)
+        title = "The server's identity has changed" if self.changed else "Is this the right server?"
+        super().__init__(app.root, app.theme, title)
+        px, b, c = app.theme.px, self.body, app.theme.c
+        ttk.Label(b, text=title, style="Title.TLabel").pack(anchor="w")
+        text = (f"{self.site} showed another identity than before. That can be a new server in its place, or someone "
+                "posing as it to get your password. Ask whoever runs it before agreeing." if self.changed else
+                f"{self.site} hasn't been used here before. Compare its fingerprint with the one its owner gives, so you "
+                "know it's really that server. Nothing has been sent to sign in yet.")
+        ttk.Label(b, text=text, style="Muted.TLabel", wraplength=px(460), justify="left").pack(anchor="w", pady=(px(4), px(12)))
+        for label, keys in (("It was", known), ("It's now", shown)) if self.changed else (("Fingerprint", shown),):
+            for kind, print_ in keys:
+                ttk.Label(b, text=f"{label}  ({kind.removeprefix('ssh-').upper()})", style="Bold.TLabel").pack(anchor="w")
+                entry = tk.Entry(b, font=app.theme.fonts["mono"], relief="flat", bd=0, readonlybackground=c["bg"],
+                                 fg=c["text"], highlightthickness=0)
+                entry.insert(0, print_)
+                entry.configure(state="readonly", width=max(20, len(print_) + 1))
+                entry.pack(anchor="w", pady=(px(1), px(8)))
+        if not shown:
+            ttk.Label(b, text="It isn't there any more: start the download again to see it.", style="Danger.TLabel").pack(anchor="w")
+        buttons = ttk.Frame(b)
+        buttons.pack(anchor="e", pady=(px(14), 0))
+        stay = make_button(buttons, text="Don't connect", style="Accent.TButton", command=self.cancel)
+        stay.pack(side="left")
+        self.agree = make_button(buttons, text="Trust the new identity" if self.changed else "Trust it and download",
+                                 command=self._trust)
+        if shown:
+            self.agree.pack(side="left", padx=(px(8), 0))
+        order_buttons(app.theme, buttons)
+        self.show(focus=stay)
+
+    def _trust(self):
+        try:
+            sftp.trust(self.site)
+        except OSError as e:
+            show_message(self, self.theme, "Server's identity", f"It couldn't be saved: {e.strerror or e}", "error")
+            return
+        self.destroy()
+        self.app.manager.resume(self.task)
+        self.app.refresh()
 
 
 class CountdownDialog(Dialog):

@@ -38,7 +38,7 @@ def clean_url(url: str) -> str:
         parts = urllib.parse.urlsplit(url)
     except ValueError:
         return ""
-    if parts.scheme not in ("http", "https", "ftp", "ftps"):
+    if parts.scheme not in ("http", "https", "ftp", "ftps", "sftp"):
         return ""
     host = parts.hostname or ""
     if ":" in host:

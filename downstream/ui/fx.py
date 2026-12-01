@@ -8,6 +8,7 @@ per window runs every animation from a single timer.
 from __future__ import annotations
 
 import logging
+import functools
 import math
 import struct
 import time
@@ -182,6 +183,78 @@ def rounded_rows(width: int, height: int, radius: float, fill: str | Gradient | 
     `inset` leaves a see-through margin on every side.
     """
     w, h = max(1, width), max(1, height)
+    if not isinstance(fill, Gradient):
+        rows = _flat_rows(w, h, radius, rgb(fill) if isinstance(fill, str) else tuple(fill), fill_alpha,
+                          rgb(border) if border else None, border_alpha, border_width, inset)
+        if rows is not None:
+            return rows
+    return _any_rows(w, h, radius, fill, fill_alpha, border, border_alpha, border_width, inset)
+
+
+@functools.lru_cache(maxsize=256)
+def _corner(r: float, bw: float, inset: float, edge: int) -> tuple[list, list]:
+    """How much of each pixel a rounded rectangle and its inside cover, as (outer, inner): of the corner's `edge` rows
+    of `edge` pixels, and, along a straight edge, of the pixels in from it. The same for every size."""
+    ir = max(0.0, r - bw)
+
+    def cover(x: float, y: float) -> tuple[float, float]:
+        def part(gap: float, radius: float) -> float:
+            qx, qy = gap + radius - x, gap + radius - y
+            return min(1.0, max(0.0, 0.5 - (math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - radius)))
+
+        return part(inset, r), part(inset + bw, ir)
+
+    far = 1e6  # (well inside, the other way)
+    return ([[cover(x + 0.5, y + 0.5) for x in range(edge)] for y in range(edge)],
+            [cover(far, y + 0.5) for y in range(edge)])
+
+
+def _flat_rows(w: int, h: int, radius: float, c: tuple, fill_alpha: float, bc: tuple | None, border_alpha: float,
+               border_width: float, inset: float) -> list[bytearray] | None:
+    """rounded_rows for one colour: only the corner is worked out, and only once for each kind of corner. None for
+    one too small to have a straight edge."""
+    hw, hh = w / 2 - inset, h / 2 - inset
+    r = max(0.0, min(radius, hw, hh))
+    bw = border_width if bc else 0.0
+    edge = int(math.ceil(max(r, bw) + inset)) + 1
+    if w < 2 * edge + 2 or h < 2 * edge + 2:
+        return None
+    fa = int(round(255 * fill_alpha))
+    inside = bytes((int(c[0]), int(c[1]), int(c[2]), fa))
+    made: dict[tuple[float, float], bytes] = {}
+
+    def pixel(cover: tuple[float, float]) -> bytes:
+        found = made.get(cover)
+        if found is None:
+            outer, inner = cover
+            if outer <= 0.0:
+                found = b"\x00\x00\x00\x00"
+            elif bc is not None:
+                wb, wf = (outer - inner) * border_alpha, inner * fill_alpha
+                total = wb + wf
+                if total <= 0:
+                    found = b"\x00\x00\x00\x00"
+                else:
+                    found = bytes((int((bc[0] * wb + c[0] * wf) / total), int((bc[1] * wb + c[1] * wf) / total),
+                                   int((bc[2] * wb + c[2] * wf) / total), min(255, int(round(255 * total)))))
+            else:
+                found = inside[:3] + bytes((int(round(fa * outer)),))
+            made[cover] = found
+        return found
+
+    corner, straight = _corner(r, bw, inset, edge)
+    middle = w - 2 * edge
+    top = []
+    for y in range(edge):
+        left = [pixel(cover) for cover in corner[y]]
+        top.append(bytearray(b"".join(left) + pixel(straight[y]) * middle + b"".join(reversed(left))))
+    left = [pixel(cover) for cover in straight]
+    row = b"".join(left) + inside * middle + b"".join(reversed(left))
+    return top + [bytearray(row) for _ in range(h - 2 * edge)] + [bytearray(r_) for r_ in reversed(top)]
+
+
+def _any_rows(w: int, h: int, radius: float, fill, fill_alpha: float, border: str | None, border_alpha: float,
+              border_width: float, inset: float) -> list[bytearray]:
     if isinstance(fill, Gradient):
         span = max(1.0, w - 2 * inset)
         cols = [fill.rgb_at((x + 0.5 - inset) / span) for x in range(w)]
@@ -361,11 +434,21 @@ class Clock:
     (called every frame until stopped). With animations turned off, tweens jump straight to their end and
     loops never start.
 
-    While anything needs more than about 30 frames a second, Windows is asked for fine timer ticks
-    (winapi.fine_timer), and given them back when it's done.
+    Frames come at even times: each is due a set time after the last was due, however long that one took. Windows'
+    own timer ticks every 16 ms, which would make them uneven (and loops run at 21 a second instead of 30), so while
+    anything moves it's asked for fine ticks (winapi.fine_timer), and given them back when it's done. Movements go
+    at the screen's own pace, up to FASTEST; loops, which go on and on, at LOOPING. Where frames take long to draw, or
+    the window isn't the one in use, loops go slower; where it can't be seen, they stop.
     """
 
-    FRAME = 16  # ms between frames while a tween runs
+    FASTEST = 120  # frames a second, at most
+    LOOPING = 60
+    CALM = 30  # ...when nothing else has moved for CALM_AFTER seconds
+    CALM_AFTER = 1.5
+    AWAY = 20  # ...while another program's window is in use
+    SHARE = 0.22  # of the time, at most, that loops may take up (if they needn't go slower than SLOWEST for it)
+    SLOWEST = 15
+    HIDDEN = 250  # ms between looks at whether the window can be seen again
 
     def __init__(self, widget: tk.Misc, enabled: bool = True):
         self.widget = widget
@@ -375,9 +458,16 @@ class Clock:
         self._after: str | None = None
         self._due = 0.0  # when the next frame is due
         self._fine = False
+        self._cost = 0.0  # seconds a frame takes, drawing included (smoothed)
+        self._began = 0.0
+        self._looped = 0.0  # when loops last ran
+        self._moved = 0.0  # when something else last moved
+        self._ticking = False  # a frame is being drawn, and will see to the next one itself
+        self._rate = 0  # the screen's (0: not looked up yet)
 
     def tween(self, key: object, duration_ms: float, step: Callable[[float], None],
               done: Callable[[], None] | None = None, ease: Callable[[float], float] = ease_out) -> None:
+        moving = bool(self._tweens)
         self._tweens.pop(key, None)
         if not self.enabled or duration_ms <= 0:
             step(1.0)
@@ -387,14 +477,15 @@ class Clock:
         # The time starts at the first frame, not now: whatever the caller does next (filling a list, say)
         # mustn't eat the start of the movement and make it jump.
         self._tweens[key] = [None, duration_ms / 1000.0, step, done, ease]
-        self._kick(soon=True)
+        self._kick(soon=not moving)
 
-    def loop(self, key: object, fn: Callable[[float], None], fps: int = 30) -> bool:
-        """fn(now) every frame. Returns False (and does nothing) when animations are off."""
+    def loop(self, key: object, fn: Callable[[float], None], fps: int = 30, show: bool = False) -> bool:
+        """fn(now) every frame. Returns False (and does nothing) when animations are off. `show`: it's the thing to
+        look at (the startup animation), so it keeps its pace whatever else is going on."""
         if not self.enabled:
             return False
         if key not in self._loops:
-            self._loops[key] = [fn, 1.0 / fps, 0.0]
+            self._loops[key] = [fn, 1.0 / fps, 0.0, show]
         self._kick()
         return True
 
@@ -418,6 +509,8 @@ class Clock:
     def _kick(self, soon: bool = False) -> None:
         """Make sure a frame is coming; `soon`, in the next few ms (a new movement starts at once, rather than
         waiting for the next of the slower frames that only loops need)."""
+        if self._ticking:
+            return  # (a second timer, started here, would never end: one movement often starts as another ends)
         if self._after is not None and soon and self._due - time.perf_counter() > 0.004:
             try:
                 self.widget.after_cancel(self._after)
@@ -449,9 +542,64 @@ class Clock:
 
             winapi.fine_timer(fine)
 
+    @property
+    def frame(self) -> float:
+        """Seconds between frames while something moves: as the screen shows them."""
+        if not self._rate:
+            from .. import winapi
+
+            self._rate = min(self.FASTEST, max(60, winapi.refresh_rate()))
+        return 1.0 / self._rate
+
+    def _loop_frame(self) -> float | None:
+        """Seconds between frames while only loops run, or None where nobody can see them."""
+        if any(job[3] for job in self._loops.values()):
+            return self.frame
+        try:
+            top = self.widget.winfo_toplevel()
+            if not top.winfo_viewable():
+                return None
+            away = self.widget.tk.call("focus") == ""
+        except tk.TclError:
+            return None
+        calm = time.perf_counter() - self._moved > self.CALM_AFTER
+        rate = self.AWAY if away else self.CALM if calm else self.LOOPING
+        return max(1.0 / rate, min(1.0 / self.SLOWEST, self._cost / self.SHARE))
+
+    def _drawn(self) -> None:
+        """Everything the last frame changed is on the screen now."""
+        took = min(0.25, time.perf_counter() - self._began)
+        self._cost += (took - self._cost) * 0.1
+
     def _tick(self) -> None:
         self._after = None
-        now = time.perf_counter()
+        self._ticking = True
+        try:
+            step = self._frame_step()
+        finally:
+            self._ticking = False
+        if step is None:
+            self._set_fine(False)
+            return
+        self._set_fine(step < 0.1)
+        self._due += step
+        after = time.perf_counter()
+        if self._due < after + 0.001:  # late: it goes on from now (but the events waiting get their turn)
+            self._due = after + 0.001
+        elif self._due > after + step:
+            self._due = after + step
+        try:
+            self.widget.after_idle(self._drawn)
+            self._after = self.widget.after(max(1, int((self._due - after) * 1000 + 0.3)), self._tick)
+        except tk.TclError:
+            self._after = None
+            self._set_fine(False)
+
+    def _frame_step(self) -> float | None:
+        """Draw a frame. Seconds until the next is due, or None when nothing moves any more."""
+        now = self._began = time.perf_counter()
+        if self._tweens:
+            self._moved = now
         for key, job in list(self._tweens.items()):
             if self._tweens.get(key) is not job:
                 continue
@@ -465,26 +613,22 @@ class Clock:
                     del self._tweens[key]
                 if ok and done is not None:
                     self._call(done)
-        for key, job in list(self._loops.items()):
-            fn, interval, last = job
-            if now - last >= interval * 0.85:
-                job[2] = now
-                if not self._call(fn, now) and self._loops.get(key) is job:
-                    del self._loops[key]
-        if self._tweens or self._loops:
-            if self._tweens:
-                delay = self.FRAME
-            else:
-                delay = max(8, int(min(j[1] for j in self._loops.values()) * 1000 * 0.95))
-            self._set_fine(delay < 25)
-            try:
-                self._after = self.widget.after(delay, self._tick)
-                self._due = now + delay / 1000
-            except tk.TclError:
-                self._after = None
-                self._set_fine(False)
-        else:
-            self._set_fine(False)
+        pace = self._loop_frame() if self._loops else None
+        if pace is not None and now - self._looped >= pace * 0.8:
+            self._looped = now
+            for key, job in list(self._loops.items()):
+                fn, interval, last, _ = job
+                if now - last >= interval * 0.8:
+                    job[2] = now
+                    if not self._call(fn, now) and self._loops.get(key) is job:
+                        del self._loops[key]
+        if self._tweens:
+            return self.frame
+        if not self._loops:
+            return None
+        if pace is None:
+            return self.HIDDEN / 1000
+        return max(pace, min(j[1] for j in self._loops.values()))
 
 
 def clock_for(widget: tk.Misc) -> Clock:

@@ -27,7 +27,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import APP_NAME, VERSION, ed25519, winapi
+from . import APP_NAME, VERSION, ed25519
+from . import install as installed
+from . import winapi
 from .engine.errors import DownloadError
 from .engine.http import TransportOptions, open_stream
 
@@ -38,8 +40,9 @@ REPO = "Emmanuel-grams/downstream"
 PUBLIC_KEY = bytes.fromhex("ed5c0f08e153eb7756310b2b787ce2278aac58ababd33716b1ef2368cf26644f")
 API = "https://api.github.com/repos/{repo}/releases/latest"
 PAGE = "https://github.com/{repo}/releases/latest"
-EXE = "Downstream.exe"
-MANIFEST = "Downstream-update.json"
+EXE = "Downstream.exe"  # the portable copy
+SETUP = "Downstream-Setup.exe"  # what installs it, and updates an installed copy
+MANIFESTS = {EXE: "Downstream-update.json", SETUP: "Downstream-Setup-update.json"}  # each one's signed description
 CHECK_EVERY = 24 * 3600  # seconds between automatic checks
 MAX_JSON = 1024 * 1024
 MAX_EXE = 300 * 1024 * 1024
@@ -60,6 +63,7 @@ class Release:
     exe_url: str = ""
     exe_size: int = 0
     manifest_url: str = ""
+    file: str = EXE
 
     @property
     def is_newer(self) -> bool:
@@ -87,31 +91,31 @@ def page_url(repo: str = "") -> str:
 
 # --------------------------------------------------------------------------- the signed description
 
-def signed_text(version: str, size: int, sha256: str) -> bytes:
+def signed_text(version: str, size: int, sha256: str, file: str = EXE) -> bytes:
     """What the release key signs: exactly these lines, so nothing else in the file counts."""
-    return f"{APP_NAME} update\nversion {version}\nfile {EXE}\nsize {size}\nsha256 {sha256.lower()}\n".encode()
+    return f"{APP_NAME} update\nversion {version}\nfile {file}\nsize {size}\nsha256 {sha256.lower()}\n".encode()
 
 
-def make_manifest(secret: bytes, version: str, size: int, sha256: str) -> dict:
-    signature = ed25519.sign(secret, signed_text(version, size, sha256))
-    return {"version": version, "file": EXE, "size": size, "sha256": sha256.lower(),
+def make_manifest(secret: bytes, version: str, size: int, sha256: str, file: str = EXE) -> dict:
+    signature = ed25519.sign(secret, signed_text(version, size, sha256, file))
+    return {"version": version, "file": file, "size": size, "sha256": sha256.lower(),
             "signature": base64.b64encode(signature).decode("ascii")}
 
 
-def check_manifest(manifest, release_version: str, public: bytes | None = None) -> tuple[int, str]:
+def check_manifest(manifest, release_version: str, public: bytes | None = None, file: str = EXE) -> tuple[int, str]:
     """The exe's size and SHA-256, once the manifest's signature is shown to be the release key's."""
     if not isinstance(manifest, dict):
         raise UpdateError("The update's description can't be read.")
     version, size, digest = manifest.get("version"), manifest.get("size"), manifest.get("sha256")
     if (not isinstance(version, str) or not isinstance(size, int) or isinstance(size, bool)
             or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)
-            or manifest.get("file") != EXE or not 0 < size <= MAX_EXE):
+            or manifest.get("file") != file or not 0 < size <= MAX_EXE):
         raise UpdateError("The update's description can't be read.")
     try:
         signature = base64.b64decode(manifest.get("signature") or "", validate=True)
     except (ValueError, TypeError):
         signature = b""
-    if not ed25519.verify(public or PUBLIC_KEY, signed_text(version, size, digest), signature):
+    if not ed25519.verify(public or PUBLIC_KEY, signed_text(version, size, digest, file), signature):
         raise UpdateError("The update isn't signed with Downstream's release key, so it wasn't installed.")
     if parse_version(version) != parse_version(release_version):
         raise UpdateError(f"The update is signed as version {version}, but the release says {release_version}.")
@@ -146,6 +150,11 @@ def _fetch(url: str, opts: TransportOptions, limit: int, accept: str) -> bytes:
         stream.close()
 
 
+def wanted_file() -> str:
+    """Which of a release's files this copy updates from."""
+    return SETUP if installed.is_installed_copy() else EXE
+
+
 def latest(opts: TransportOptions, repo: str = "", api: str = "") -> Release:
     """The newest published release (not drafts or pre-releases)."""
     url = api or API.format(repo=repo or REPO)
@@ -166,30 +175,31 @@ def latest(opts: TransportOptions, repo: str = "", api: str = "") -> Release:
         raise UpdateError("GitHub's answer can't be read.") from None
     if not version:
         raise UpdateError(f"The latest release's tag ({data.get('tag_name')!r}) isn't a version number.")
-    exe, manifest = assets.get(EXE) or {}, assets.get(MANIFEST) or {}
+    file = wanted_file()
+    exe, manifest = assets.get(file) or {}, assets.get(MANIFESTS[file]) or {}
     return Release(version=version, page=str(data.get("html_url") or page_url(repo)),
                    notes=str(data.get("body") or "").strip(), published=str(data.get("published_at") or ""),
                    exe_url=str(exe.get("browser_download_url") or ""),
                    exe_size=exe.get("size") if isinstance(exe.get("size"), int) else 0,
-                   manifest_url=str(manifest.get("browser_download_url") or ""))
+                   manifest_url=str(manifest.get("browser_download_url") or ""), file=file)
 
 
 def download(release: Release, folder: Path, opts: TransportOptions, progress=None,
              stop: threading.Event | None = None, public: bytes | None = None) -> Path:
-    """Fetch and check the release's exe. Returns its path (Downstream.exe.new in folder)."""
+    """Fetch and check the release's file. Returns its path (Downstream.exe.new in folder, say)."""
     if not release.exe_url or not release.manifest_url:
-        raise UpdateError(f"Version {release.version} has no signed {EXE} to install. Get it from the release page.")
+        raise UpdateError(f"Version {release.version} has no signed {release.file} to install. Get it from the release page.")
     try:
         manifest = json.loads(_fetch(release.manifest_url, opts, 64 * 1024, "application/octet-stream"))
     except DownloadError as e:
         raise UpdateError(f"Couldn't download the update: {e}") from None
     except ValueError:
         raise UpdateError("The update's description can't be read.") from None
-    size, digest = check_manifest(manifest, release.version, public)
+    size, digest = check_manifest(manifest, release.version, public, release.file)
     if release.exe_size and release.exe_size != size:
         raise UpdateError("The update on GitHub isn't the size its signature says.")
-    part = folder / (EXE + ".download")
-    done = folder / (EXE + ".new")
+    part = folder / (release.file + ".download")
+    done = folder / (release.file + ".new")
     sha = hashlib.sha256()
     got = 0
     try:
@@ -247,6 +257,12 @@ def can_install() -> bool:
 
 def install(new: Path, exe: Path | None = None, launch=True) -> None:
     """Put the downloaded exe in place of this one and start it. The caller then quits."""
+    if exe is None and installed.is_installed_copy():
+        try:
+            installed.update_from(new)
+        except installed.InstallError as e:
+            raise UpdateError(str(e)) from None
+        return
     exe = exe or running_exe()
     if exe is None:
         raise UpdateError("Downstream is running from its source code: get the update with git pull.")
@@ -298,7 +314,8 @@ def is_old_copy(path: str, exe: Path | None) -> bool:
     if exe is None or not path:
         return False
     old = os.path.normcase(os.path.abspath(path))
-    return old in (os.path.normcase(str(exe)), os.path.normcase(str(exe) + ".old"))
+    return old in (os.path.normcase(str(exe)), os.path.normcase(str(exe) + ".old"),
+                   os.path.normcase(os.path.abspath(installed.program())))
 
 
 def tidy(exe: Path | None = None, tries: int = 10) -> threading.Thread | None:
@@ -308,7 +325,7 @@ def tidy(exe: Path | None = None, tries: int = 10) -> threading.Thread | None:
         return None
 
     def work():
-        for name in (exe.name + ".download", exe.name + ".new"):
+        for name in (exe.name + ".download", exe.name + ".new", SETUP + ".download", SETUP + ".new"):
             _remove(exe.with_name(name))
         old = exe.with_name(exe.name + ".old")
         for _ in range(tries):

@@ -1,4 +1,7 @@
-# PyInstaller recipe for Downstream.exe: one file, no console window.
+# PyInstaller recipe for two files, each a program on its own with no console window:
+#   Downstream.exe        the portable one
+#   Downstream-Setup.exe  the installer: the same, and the program of a folder build (app/Downstream.exe) inside it.
+#                         What it unpacks when it starts is the rest of that build (see downstream/install.py).
 # Build with build_exe.bat (or: python -m PyInstaller --noconfirm --clean downstream.spec).
 import os
 import re
@@ -18,23 +21,34 @@ LANGUAGES = [(os.path.join(LOCALES, name), "downstream/locales") for name in sor
 
 # Version details shown in the file's Properties and in Task Manager.
 version_file = os.path.join(ROOT, "build", "version_info.txt")
+setup_version_file = os.path.join(ROOT, "build", "version_info_setup.txt")
 os.makedirs(os.path.dirname(version_file), exist_ok=True)
-with open(version_file, "w", encoding="utf-8") as f:
-    f.write(f"""VSVersionInfo(
+
+
+
+def version_info(description, name):
+    """Version details shown in the file's Properties and in Task Manager."""
+    return f"""VSVersionInfo(
   ffi=FixedFileInfo(filevers={nums}, prodvers={nums}, mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1,
                     subtype=0x0, date=(0, 0)),
   kids=[
     StringFileInfo([StringTable('040904B0', [
-      StringStruct('FileDescription', 'Downstream download manager'),
+      StringStruct('FileDescription', '{description}'),
       StringStruct('FileVersion', '{VERSION}'),
-      StringStruct('InternalName', 'Downstream'),
-      StringStruct('OriginalFilename', 'Downstream.exe'),
+      StringStruct('InternalName', '{name}'),
+      StringStruct('OriginalFilename', '{name}.exe'),
       StringStruct('ProductName', 'Downstream'),
       StringStruct('ProductVersion', '{VERSION}')])]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])
   ]
 )
-""")
+"""
+
+
+with open(version_file, "w", encoding="utf-8") as f:
+    f.write(version_info("Downstream download manager", "Downstream"))
+with open(setup_version_file, "w", encoding="utf-8") as f:
+    f.write(version_info("Downstream setup", "Downstream-Setup"))
 
 a = Analysis(  # noqa: F821
     [os.path.join(ROOT, "Downstream.pyw")],
@@ -45,6 +59,30 @@ a = Analysis(  # noqa: F821
     excludes=["tests", "pydoc", "doctest", "lib2to3", "xmlrpc", "pdb"],
 )
 pyz = PYZ(a.pure)  # noqa: F821
+installed = EXE(  # noqa: F821 - the folder build's program: it expects the rest beside it, in _internal
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    contents_directory="_internal",
+    name="Downstream",
+    icon=os.path.join(ROOT, "assets", "downstream.ico"),
+    version=version_file,
+    console=False,
+    upx=False,
+)
+setup = EXE(  # noqa: F821
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas + [("app/Downstream.exe", installed.name, "DATA")],
+    [],
+    name="Downstream-Setup",
+    icon=os.path.join(ROOT, "assets", "downstream.ico"),
+    version=setup_version_file,
+    console=False,
+    upx=False,
+)
 exe = EXE(  # noqa: F821
     pyz,
     a.scripts,

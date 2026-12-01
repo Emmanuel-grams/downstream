@@ -4,9 +4,9 @@ A download manager for Windows 10/11. It splits each file across several paralle
 pauses and resumes (even after restarting the PC), and runs a queue with a scheduler. It can take over
 your browser's downloads (see [Downloads from your browser](#downloads-from-your-browser)).
 
-It comes as a single program file, `Downstream.exe`, which runs without Python: get the newest from
-the [releases page](https://github.com/Emmanuel-grams/downstream/releases/latest), or build it into
-`dist\` yourself. Or you can run it from source with Python, which uses only the standard library.
+It comes as a single portable program file, `Downstream.exe`, or with an installer, `Downstream-Setup.exe`. Neither needs
+Python. Get the newest from the [releases page](https://github.com/Emmanuel-grams/downstream/releases/latest), or build
+them into `dist\` yourself. Or you can run it from source with Python, which uses only the standard library.
 
 ## Start it
 
@@ -19,6 +19,28 @@ The first time, Windows may show "Windows protected your PC", because the file i
 publisher. Click **More info**, then **Run anyway**. Some antivirus programs also distrust new
 unsigned programs packed this way. If yours does, rebuild it from source (see below) or run it
 with Python.
+
+### Installing
+
+Two files are on the releases page. **`Downstream.exe`** is portable: it runs from anywhere and needs no installing.
+**`Downstream-Setup.exe`** (a little bigger) installs it for your Windows account, without admin rights or anything to
+download, into `%LOCALAPPDATA%\Programs\Downstream` or a folder you choose. Both use the same settings, list and
+downloads, so you can go from one to the other.
+- It starts faster: the portable file unpacks itself at every start.
+- It's in Settings > Apps, to uninstall, and in the Start menu. Uninstalling keeps your settings and list unless you
+  tick the box to delete them, and never touches what you've downloaded.
+- Right-clicking a file offers **Check MD5 / SHA-256**, and a `.url`, `.txt` or Metalink file **Download with
+  Downstream** (on Windows 11 under "Show more options").
+- `downstream://add?url=…` links open the Add window. A web page can offer one, so it always asks: nothing starts by
+  itself, and only web and FTP addresses are taken.
+- Right-clicking its taskbar icon offers Add download, Pause all and Resume all.
+- An update is a newer Setup, signed and checked like the portable one, which takes the old version's place once that has
+  quit. If the new one doesn't start, the old one stays.
+
+**Help > Installed copy** changes these, uninstalls it, or moves it to another folder: Downstream closes, and opens again
+from there. (Running Setup and choosing another folder does the same.) A folder on another drive is set so that only your
+account and administrators can change what's in it. Program Files isn't offered, as it needs admin rights.
+`Downstream-Setup.exe --install --quiet [--at FOLDER]` and `Downstream.exe --uninstall --quiet` ask nothing.
 
 **From source:** you need Python 3.10 or newer from python.org, with "tcl/tk" ticked (it is by
 default). It's built and tested on Python 3.13.
@@ -158,6 +180,24 @@ switch between them.
   Downstream closes. Saved logins aren't sent then. It can't be turned off for everything.
 - Links that start with `http://` are tried over https first (Settings > Advanced). If the site has no https,
   the details pane says "not encrypted".
+- **SFTP** (`sftp://user@host/path`), through Windows' own OpenSSH Client, so it's kept up to date with Windows and adds
+  nothing to the download: several connections, pausing and resuming, a password or a key file (a saved login's, or
+  in the download's Properties), and your usual SSH keys and agent. `/~/` at the start of the path is your own
+  folder there.
+  - The server's identity is checked. The first time, and if it ever changes, the download stops before signing in,
+    and **Check identity…** shows its fingerprint to compare and agree to.
+  - It goes through Tor, a SOCKS5 proxy or your VPN's connection like other downloads. Your own SSH settings
+    (`~/.ssh/config`) aren't used.
+- **Streams** (`.m3u8`, the playlists many sites' players use): paste the playlist's address. The Add window shows how long it
+  is and lets you choose the quality, with about how large each is; otherwise the best is taken. The pieces are downloaded
+  several at once and joined as they come, so it pauses, resumes and previews like any video.
+  - The result is an ordinary file: `.mp4` for newer streams (with the sound put in, where that's a separate playlist),
+    `.ts` for older ones, or `.m4a`, `.aac` or `.mp3` for sound alone. Nothing is converted, so no quality is lost, and no other
+    program is needed.
+  - Protected streams are refused before anything is downloaded, whatever the protection, and so are live ones that haven't
+    ended. Downstream doesn't decrypt anything. Sites that don't allow downloading their videos (YouTube, Twitch, Netflix
+    and the like) are refused too.
+  - **Only the playlist** in the Quality list saves the `.m3u8` itself.
 - **Refresh address:** if a link expires, paste a new one into Properties. Progress is kept when
   it points to the same file.
 - **Mirrors:** a download can have other addresses for the same file (in its Properties, one per
@@ -172,6 +212,8 @@ switch between them.
 **Organising**
 - A queue with a limit on how many downloads run at once, reordering (Ctrl+Up/Down), "Download
   now" and "Add to queue".
+- The queue is stopped when Downstream opens: downloads that were running wait in it, with a note saying so, until you
+  start it (or the scheduler does). Settings > Scheduler can have it start by itself instead.
 - **Several queues** (Tools > Queues): besides the main queue, add queues such as "Overnight" or
   "Big files". Each has its own downloads, its own number running at once (within the overall limit
   in Settings > Connection) and its own schedule, and starts and stops on its own. Choose the queue
@@ -227,8 +269,8 @@ switch between them.
 - A tray icon: closing the window keeps Downstream running in the notification area (see above).
 - Desktop and Start menu shortcuts, from Settings > General or the File menu.
 - **Updates:** Settings > Updates (or Help > Check for updates…) looks for a new release on GitHub.
-  **Update and restart** downloads it, checks its signature, puts it in place of the running .exe and
-  restarts; downloads that were running carry on. Downstream also looks once a day by itself and says
+  **Update and restart** downloads it, checks its signature, puts it in place of the running copy and
+  restarts. Downstream also looks once a day by itself and says
   when there's something new (once per version); untick "Check for updates once a day" to stop that.
   Run from the source code, it shows what's new and you update with `git pull`.
 - **Other languages (groundwork):** the main window's text, its menus and the tray menu can come from a
@@ -288,8 +330,9 @@ switch between them.
       - In dialogs, the line under the chosen tab glides to the tab you pick, and a tick draws
         itself into a check box.
     - Everything moves to one set of timings, so the whole app moves alike.
-    - Animations run at 60 frames a second. While something moves, Downstream asks Windows for
-      finer timer ticks; it gives them back when the motion stops.
+    - Movements run at the screen's own pace, up to 120 frames a second, and the drifting light at 60 while
+      something else moves and 30 at rest (less while another window is in use, and not at all unseen). While
+      something moves, Downstream asks Windows for finer timer ticks; it gives them back when the motion stops.
     - The progress bar eases to each new value, with a light sweeping along it while the
       download runs.
     - Buttons, fields and menus have rounded corners, and the title bar takes the window's colour
@@ -385,6 +428,7 @@ and NVDA can't read the download list. Reading notifications aloud is there part
 
 `%APPDATA%\Downstream` holds:
 - `settings.json`
+- `known_hosts`, the SFTP servers whose identity you've agreed to.
 - `downloads.json`, the list and resume positions. Addresses, cookies, passwords, errors and each
   download's log are encrypted for your Windows account. It also holds the fastest your internet connection
   has been lately, for automatic connections. (What suits each server is only remembered until you quit.)
@@ -511,9 +555,9 @@ Unfinished downloads sit next to their final name as `name.ext.dspart`.
 - Security fixes in the Python and OpenSSL inside the .exe arrive with the next release built on a newer
   Python (3.13.17 with OpenSSL 3.5 as of 1.25).
 - Any account on the PC can replace a program in a folder it may write to. Folders made at the top of a drive
-  other than C: usually allow that: keep `Downstream.exe` in your own user folder, or one only you can change.
+  other than C: usually allow that. Installing puts it in your own user folder, which other accounts can't change.
 - Windows looks beside a program for some of its libraries before Downstream's own code runs (from then on it
-  loads them from Windows' folder). Keep `Downstream.exe` in a folder of its own, not in Downloads.
+  loads them from Windows' folder). Installed, it has a folder of its own; keep a portable one out of Downloads.
 - Anything Aria2 Explorer or another extension sees: it's made by others, and handles your links and cookies.
 
 ## Tests
@@ -522,7 +566,7 @@ Unfinished downloads sit next to their final name as `name.ext.dspart`.
 python -m unittest discover -s tests -t .
 ```
 
-There are 449 tests. Most run against a local test server that imitates difficult servers: no
+There are 588 tests. Most run against a local test server that imitates difficult servers: no
 range support (or a wrong idea of it), no length, dropped connections, a cap on connections, throttling,
 connections that go silent, redirects, `Content-Disposition`, files with no name, and files that change
 between pause and resume. The security tests check:
@@ -536,6 +580,8 @@ between pause and resume. The security tests check:
 
 Hiding your address is tried with a stand-in for Tor, and on one network connection: nothing may reach the test
 server while the way out is missing.
+
+Installing, updating and uninstalling are tried in throwaway folders and a throwaway part of the registry.
 
 Automatic connections are tried on simulated links of many kinds (fast, slow, noisy, shared, changing, and
 servers that refuse), and the accessibility colours are measured, colour blindness included.
@@ -563,7 +609,7 @@ Then add `http://127.0.0.1:8765/file/50000000/big.bin?rate=2000000`.
 .\build_exe.bat
 ```
 
-The result is `dist\Downstream.exe`, about 12 MB.
+The results are `dist\Downstream.exe` (portable, about 14 MB) and `dist\Downstream-Setup.exe` (about 17 MB).
 
 The first run creates a private `.build-venv` folder and installs PyInstaller into it, so your
 main Python isn't touched. Later builds reuse it. The recipe is `downstream.spec`.
@@ -606,12 +652,14 @@ python -m tools.release sign
 python -m tools.release publish --notes-file notes.md
 ```
 
-`sign` writes `dist\Downstream-update.json` (the version, size, SHA-256 and signature); `publish`
-creates the GitHub release `v<VERSION>` with it and the .exe, using the GitHub CLI (`gh`).
+`sign` writes `dist\Downstream-update.json` and `dist\Downstream-Setup-update.json` (each file's version, size,
+SHA-256 and signature); `publish` creates the GitHub release `v<VERSION>` with them, the portable .exe and Setup, using
+the GitHub CLI (`gh`).
 
 ## Limits
 
-- HTTP, HTTPS, FTP and FTPS only: no SFTP, BitTorrent, or saving videos from streaming sites. FTP
+- HTTP, HTTPS, FTP, FTPS and SFTP only: no BitTorrent. Streams need the address of their `.m3u8` (Downstream doesn't look
+  for it in web pages), and their subtitles aren't saved. A stream that changes its format midway can't be joined. FTP
   doesn't go through a custom proxy (a download that would is stopped, with a message, rather than
   sent around it).
 - No browser extension of its own for now; extensions made for aria2 can be used instead (see

@@ -164,6 +164,12 @@ class DownloadTests(EngineTestCase):
         task = self.download("/file/5000/done.bin?norange=1")
         self.assertEqual((task.resumable, task.lost_if_stopped), (False, 0), "it's complete")
 
+    def test_the_servers_date(self):
+        task = self.download("/file/5000/dated.bin")
+        self.assertEqual(int(os.path.getmtime(task.path)), 1_445_412_480, "21 October 2015, as the server said")
+        self.settings.preserve_timestamp = False
+        self.assertGreater(os.path.getmtime(self.download("/file/5000/new.bin").path), 1_700_000_000)
+
     def test_reserving_space_writes_nothing(self):
         # (truncate() would write all of it: 5 GB of zeros, with the server's connection waiting)
         task = self.mgr.create_task(self.server.url("/file/10/big.bin"))

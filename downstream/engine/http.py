@@ -20,7 +20,7 @@ import urllib.request
 from dataclasses import dataclass, field
 
 from ..util import guess_filename
-from . import ftp, route
+from . import ftp, route, sftp
 from .errors import DownloadError, FatalDownloadError, RangeNotSatisfiable
 from .socks import SocksError
 
@@ -160,15 +160,16 @@ class Credentials:
     origin: str = ""  # scheme://host:port of the address the user gave
     headers: dict = field(default_factory=dict)  # Authorization and custom headers, sent only to `origin`
     jar: http.cookiejar.CookieJar | None = None  # cookies, each sent only where the browser would send it
+    key_file: str = ""  # an SSH key, for SFTP
 
     @classmethod
     def build(cls, url: str, cookies: str = "", browser_cookies: list | None = None, user: str = "",
-              password: str = "", headers: dict | None = None) -> "Credentials":
+              password: str = "", headers: dict | None = None, key_file: str = "") -> "Credentials":
         private: dict[str, str] = {}
         if user:
             private["Authorization"] = "Basic " + base64.b64encode(f"{user}:{password}".encode("utf-8")).decode()
         private.update(headers or {})
-        return cls(origin_of(url), private, make_cookie_jar(url, cookies, browser_cookies))
+        return cls(origin_of(url), private, make_cookie_jar(url, cookies, browser_cookies), key_file)
 
 
 class _SafeRedirects(urllib.request.HTTPRedirectHandler):
@@ -594,6 +595,8 @@ def open_stream(
     """headers are the public ones (User-Agent, Accept, Referer); creds decides what else each server sees."""
     if ftp.is_ftp(url):
         return ftp.FtpStream(url, opts, start or 0, end, creds)  # (FTP and FTPS: the same shape of stream)
+    if sftp.is_sftp(url):
+        return sftp.SftpStream(url, opts, start or 0, end, creds)
     h = dict(headers)
     referrer = h.pop("Referer", "")
     ref = referrer_for(referrer, url)

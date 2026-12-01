@@ -56,6 +56,18 @@ def _shell_link() -> _Com:
 
 # --------------------------------------------------------------------------- low level
 
+def set_text(store: _Com, key: tuple[str, int], text: str) -> None:
+    """Set a text property (IPropertyStore) and save it."""
+    fmtid, pid = key
+    name = _PROPERTYKEY(_guid(fmtid), pid)
+    buf = ctypes.create_unicode_buffer(text)
+    value = _PROPVARIANT(vt=31)  # VT_LPWSTR
+    value.value = ctypes.addressof(buf)
+    # IPropertyStore: SetValue 6, Commit 7
+    store.call(6, (ctypes.POINTER(_PROPERTYKEY), ctypes.POINTER(_PROPVARIANT)), ctypes.byref(name), ctypes.byref(value))
+    store.call(7, ())
+
+
 def write_shortcut(path: Path, target: str, arguments: str = "", workdir: str = "", icon: str = "",
                    description: str = "", app_id: str = "") -> None:
     if not IS_WINDOWS:
@@ -73,15 +85,7 @@ def write_shortcut(path: Path, target: str, arguments: str = "", workdir: str = 
         if app_id:
             try:
                 with link.query(_IID_PROPERTY_STORE) as store:
-                    fmtid, pid = _PKEY_APP_USER_MODEL_ID
-                    key = _PROPERTYKEY(_guid(fmtid), pid)
-                    text = ctypes.create_unicode_buffer(app_id)
-                    value = _PROPVARIANT(vt=31)  # VT_LPWSTR
-                    value.value = ctypes.addressof(text)
-                    # IPropertyStore: SetValue 6, Commit 7
-                    store.call(6, (ctypes.POINTER(_PROPERTYKEY), ctypes.POINTER(_PROPVARIANT)),
-                               ctypes.byref(key), ctypes.byref(value))
-                    store.call(7, ())
+                    set_text(store, _PKEY_APP_USER_MODEL_ID, app_id)
             except OSError:
                 pass  # the shortcut still works; it just won't group with a pinned taskbar icon
         with link.query(_IID_PERSIST_FILE) as file:

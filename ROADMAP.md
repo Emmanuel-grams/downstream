@@ -11,10 +11,9 @@ sites. Rough sizes from the planning list.
   package (tkinterdnd2, which brings a DLL) or Windows' OLE drop interface by hand; then trying it from Comet.
 - **Video from web pages:** yt-dlp and ffmpeg (and Deno, which yt-dlp now wants for some sites). About 100 MB
   more, or a separate download, which ends the one-file design. Your call on how it's shipped.
+  (Since 1.28 unprotected `.m3u8` streams are downloaded as they are, given their playlist's address: `engine/hls.py`,
+  `engine/streams.py` and `engine/mp4.py`.)
 - **7z and rar extraction:** 7-Zip (its command-line `7z.exe`, or the 7z.dll). Zip and tar already work.
-- **Installer:** Inno Setup to build it. See *Installer rollout* below. (Updates came in 1.20.0, from the
-  GitHub releases, signed: see `downstream/updates.py` and README > Making a release.)
-- **SFTP:** the paramiko package (and its cryptography dependency, about 10 MB).
 - **Tk 9 and Python 3.14:** 1.25 is built with Python 3.13, the last with Tk 8.6 (security fixes until October 2029).
   Tk 9 draws and scales differently, so both looks need going over.
 - **Screen readers:** Tk tells Windows' UI Automation nothing about its widgets, so Narrator and NVDA can't read the
@@ -123,16 +122,16 @@ Things to say again when it's back: an extension can't hand over downloads made 
 (POST); and downloads Downstream takes over skip the browser's own malware check (Safe Browsing), which
 the Mark of the Web, SmartScreen and the antivirus scan cover.
 
-## Installer rollout (later)
+## Installer rollout
 
-Downstream ships today as a portable single-file exe (`dist\Downstream.exe`). It unpacks itself to a temp
-folder on every start, and any program running as you can replace it. Installing it properly unlocks the
-features below.
+Since 1.26.0 the portable `Downstream.exe` can install itself for one Windows account (README > Installing;
+`downstream/install.py`): the folder build, Settings > Apps, the right-click options, `downstream://` links, the
+taskbar list, and updates. Below is the whole plan as it was, for what's left of it.
 
 ### With a normal installer (per user, no admin rights needed)
 
-Downstream could install itself ("Install on this PC") into `%LOCALAPPDATA%\Programs\Downstream`, with no
-extra build tools. Alternatively, an Inno Setup or WiX installer.
+Downstream installs itself ("Install on this PC") into `%LOCALAPPDATA%\Programs\Downstream`, with no
+extra build tools. Done but for: the browser starting Downstream, the Send to entry, and Windows' own notifications.
 
 - **Listed in Settings > Apps,** with a clean uninstall. The uninstall also removes the shortcuts, the
   registry entries and the browser hookup.

@@ -35,14 +35,16 @@ from ..util import (
     PART_SUFFIX,
     existing_ancestor,
     extension_for_type,
+    human_duration,
     human_size,
     needs_extension,
     sanitize_filename,
     sniff_extension,
+    split_ext,
     with_extension,
 )
 from ..winapi import hide_file, make_sparse, protect_secret, set_file_size, unprotect_secret
-from . import extract, http, route
+from . import extract, hls, http, route, sftp, streams
 from .errors import DownloadError, FatalDownloadError, NeedsRestart, StopRequested
 from .ratelimit import RateLimiter
 from .tuner import MOST, UNKNOWN_SPEED, Tuner
@@ -238,6 +240,10 @@ class SegmentWorker(threading.Thread):
 IDENTIFYING = ("user-agent", "accept-language", "referer", "origin", "cookie", "sec-", "x-client-data", "dnt", "via",
                "x-forwarded", "forwarded", "x-requested-with", "from")
 
+# A stream's file, which is named by what its pieces are: what counts as that kind already, and what's replaced.
+SAME_KIND = ({".ts", ".m2ts", ".mts"}, {".mp4", ".m4v", ".mov"}, {".m4a"}, {".aac"}, {".mp3"}, {".ac3"})
+STREAM_ENDINGS = {".m3u8", ".m3u", ".ts", ".mp4", ".mkv", ".webm", ".avi", ".m4v", ".mov", ".aac", ".mp3", ".m4a", ".ac3"}
+
 PREVIEWABLE = ("Video", "Music")  # (only these: nothing to run, and no document to open, before it's marked)
 
 # What a download does once it's finished. "move" and the rest happen as it finishes: the move here, in the
@@ -254,14 +260,14 @@ WHEN_DONE = {
 
 class DownloadTask:
     PERSISTED = (
-        "id", "folder", "filename", "category", "auth_user", "auth_secret",
+        "id", "folder", "filename", "category", "auth_user", "auth_secret", "auth_key",
         "connections", "speed_limit", "checksum_type", "checksum_value", "checksum_actual", "checksum_ok",
         "size", "resumable", "etag", "last_modified", "content_type", "created",
         "completed_at", "name_locked", "folder_auto", "file_complete", "active_seconds",
-        "when_done", "when_done_target", "queue", "sequential", "problem", "login_saved",
+        "when_done", "when_done_target", "queue", "sequential", "problem", "login_saved", "quality", "stream",
     )
     # (these too, unless it's saved for other PCs to read: see to_dict)
-    NAMES = ("folder", "filename", "category", "auth_user", "checksum_value", "checksum_actual", "etag",
+    NAMES = ("folder", "filename", "category", "auth_user", "auth_key", "checksum_value", "checksum_actual", "etag",
              "last_modified", "content_type", "when_done_target")
     # Saved encrypted for this Windows user: addresses often carry one-time access codes, cookies
     # and headers carry sign-ins, and errors and the log can quote addresses.
@@ -281,6 +287,7 @@ class DownloadTask:
         self.browser_cookies: list[dict] = []
         self.auth_user = ""
         self.auth_secret = ""  # password, DPAPI-protected
+        self.auth_key = ""  # an SSH key file, for SFTP
         self.login_saved = False  # it's the one saved for the site
         self.unchecked = False  # (runtime) its site's certificate isn't checked, until Downstream closes
         self.connections = 0  # 0 = use the global setting, -1 = automatic, else this many
@@ -299,6 +306,12 @@ class DownloadTask:
         self.queue = ""  # the queue it waits in: "" for the main one, else a queue's id (Settings.queues)
         # Downloaded from the start onwards (in small pieces, taken in order) so it can be previewed.
         self.sequential = False
+        # A stream of pieces (see streams.py): which of its qualities (by bits a second, 0 for the best), and how far it is.
+        self.quality = 0
+        self.stream: dict | None = None
+        self.stream_done: set[int] = set()  # (runtime) the pieces that are there
+        self.joining = False  # (runtime) they all are, and one file is made of them
+        self._sound_file = ""  # (runtime) its sound, where that stays a file of its own
         self.preview_link = ""  # (runtime) the link a player opened it through, while it downloaded
         # Other addresses for the same file (mirrors): new connections are spread over them and the main one.
         # Logins, cookies and custom headers still go only to the main address's site.
@@ -382,9 +395,57 @@ class DownloadTask:
         return self.downloaded if self.is_running and not self.stopping else 0
 
     @property
+    def pieces_folder(self) -> str:
+        """Where a stream's pieces wait to be joined."""
+        return os.path.join(self.folder, f".{sanitize_filename(self.id)[:16]}.pieces")
+
+    def segment_view(self) -> tuple[int | None, list]:
+        """(how long the picture of it is, its stretches: (from, to, how far, whether something arrives there))."""
+        with self.lock:
+            if self.stream and self.status != Status.COMPLETED:
+                out, start = [], None  # a stretch for each run of pieces that are there
+                total = self.stream.get("total", 0)
+                for i in range(total + 1):
+                    if i in self.stream_done and i < total:
+                        start = i if start is None else start
+                    elif start is not None:
+                        out.append((start, i - 1, i, False))
+                        start = None
+                return total or None, out
+            return self.size, [(s.start, s.end, s.pos, s.worker is not None) for s in self.segments]
+
+    def add_bytes(self, n: int) -> None:
+        """A piece of a stream has got that much more."""
+        with self.lock:
+            self.downloaded += n
+            self.received += n
+            self._since_space_check += n
+            if self._since_space_check < SPACE_CHECK_EVERY:
+                return
+            self._since_space_check = 0
+        self._check_space_left()
+
+    def take_back(self, n: int) -> None:
+        with self.lock:
+            self.downloaded = max(0, self.downloaded - n)
+
+    def take_ending(self, ending: str) -> None:
+        """Name a stream's file by what it turned out to be (before anything is in it)."""
+        stem, ext = split_ext(self.filename)
+        if any(ext.lower() in kinds and ending in kinds for kinds in SAME_KIND):
+            return
+        if ext.lower() not in STREAM_ENDINGS:
+            stem = self.filename
+        self.filename = self.manager.unique_name(self.folder, stem + ending, exclude=self)
+        self.category = category_for(self.filename)
+
+    @property
     def progress(self) -> float | None:
         if self.status == Status.COMPLETED:
             return 1.0
+        if self.stream and not self.file_complete:
+            total = self.stream.get("total") or 0
+            return min(1.0, self.stream.get("done", 0) / total) if total else 0.0
         if self.size:
             return min(1.0, self.downloaded / self.size)
         if self.size == 0:
@@ -393,6 +454,9 @@ class DownloadTask:
 
     @property
     def eta(self) -> float | None:
+        if self.stream and self.status == Status.DOWNLOADING:
+            p = self.progress
+            return self.downloaded * (1 - p) / p / self.speed if p and self.speed > 0 else None
         if self.size and self.speed > 0 and self.status == Status.DOWNLOADING:
             return max(0.0, (self.size - self.downloaded) / self.speed)
         return None
@@ -424,6 +488,8 @@ class DownloadTask:
             n = max(1, min(MOST, int(self.connections or self.settings.connections)))
         if self.manager is not None and self.settings.hide_with == "tor":
             n = min(n, route.TOR_MOST)
+        if sftp.is_sftp(self.url):
+            n = min(n, sftp.MOST)
         return n
 
     def allowed_connections(self) -> int:
@@ -466,7 +532,8 @@ class DownloadTask:
             cookies, browser = ("", []) if browser else (cookies, [])
             headers = {k: v for k, v in headers.items() if not k.lower().startswith(IDENTIFYING)}
         password = unprotect_secret(self.auth_secret) if user else ""
-        return http.Credentials.build(url or self.url, cookies, browser or None, user, password, headers)
+        return http.Credentials.build(url or self.url, cookies, browser or None, user, password, headers,
+                                      self.auth_key if user else "")
 
     @property
     def via(self) -> str:
@@ -532,6 +599,8 @@ class DownloadTask:
             self.checksum_actual = ""
             self.error = self.problem = ""
             self.active_seconds = 0.0
+            self.stream, self.stream_done = None, set()
+        streams.clear(self.pieces_folder)
         for p in (self.part_path,):
             try:
                 os.remove(p)
@@ -628,6 +697,9 @@ class DownloadTask:
         try:
             if self._stop.is_set():
                 raise StopRequested
+            if self._is_stream(result):
+                self._download_stream(result)
+                return
             if self._is_web_page(result):  # (before anything already downloaded is thrown away for it)
                 raise FatalDownloadError("The site sent a web page instead of the file", problem="page")
             self.final_url = result.url
@@ -676,6 +748,45 @@ class DownloadTask:
         finally:
             result.close()
         self._close_file()
+
+    def _is_stream(self, result: http.ProbeResult) -> bool:
+        """It's a stream's playlist, to fetch what it lists. (Unless it's the playlist itself that's wanted.)"""
+        if result.stream is None or self.quality == streams.PLAYLIST_ITSELF or not result.url.lower().startswith("http"):
+            return False
+        kind = result.content_type.lower()
+        if not (self.stream or hls.may_be_one(kind, result.url, self.url)):
+            return False
+        start = result.stream.peek(4096)
+        if hls.looks_like_one(kind, start):
+            return True
+        if self.stream or (kind in PAGE_TYPES and start.lstrip(b"\xef\xbb\xbf \t\r\n")[:1] == b"<"):
+            raise FatalDownloadError("The site sent something else instead of the stream's playlist", problem="page")
+        return False
+
+    def _download_stream(self, result: http.ProbeResult) -> None:
+        self.final_url = result.url
+        self.content_type, self.etag, self.last_modified = result.content_type, "", ""
+        hls.allowed(self.url)
+        if self.stream is None:
+            listed = self.filename.lower().endswith((".m3u8", ".m3u"))
+            if listed or not self.name_locked:
+                self.name_locked = False
+                self._adopt_server_name(streams.name_for(result.url, self.filename if listed else result.filename) + ".mp4")
+        job = streams.StreamJob(self)
+        job.plan(result)
+        s = self.stream
+        self.log(f"A stream of {s['total']} pieces, {human_duration(s['seconds']) or 'some'} long" +
+                 (f", {s['quality']}" if s["quality"] else "") + (f": {s['done']} are here already" if s["done"] else ""))
+        self.status = Status.DOWNLOADING
+        self.error = self.problem = ""
+        self.manager.mark_dirty()
+        try:
+            job.run()
+            self.joining = True
+            job.join()
+        finally:
+            self.joining = False
+            job.close()
 
     def _probe(self) -> http.ProbeResult:
         """Ask its site for it: over https first, where its address says http."""
@@ -779,7 +890,11 @@ class DownloadTask:
 
     def can_preview(self) -> bool:
         """A video or music file that's still downloading, with its start already here."""
-        if self.category not in PREVIEWABLE or self.status == Status.COMPLETED or not self.segments:
+        if self.category not in PREVIEWABLE or self.status == Status.COMPLETED:
+            return False
+        if self.stream:  # (its pieces are joined in order, as they come)
+            return self.stream.get("joined", 0) >= 2 * 1024 ** 2 and os.path.exists(self.part_path)
+        if not self.segments:
             return False
         first = self.segments[0]
         enough = min(2 * 1024 ** 2, max(64 * 1024, (self.size or 0) // 50))
@@ -1130,11 +1245,12 @@ class DownloadTask:
                 break
             except PermissionError as e:
                 # A player previewing it holds it open, and Windows won't rename an open file: wait for it to
-                # close (pausing still works; the file is kept, complete, for later).
-                if not self.preview_link or waited >= 600:
+                # close (pausing still works; the file is kept, complete, for later). An antivirus program may, too,
+                # for a moment.
+                if waited >= (600 if self.preview_link else 5):
                     self._fail(f"Could not save the finished file: {e.strerror or e}")
                     return
-                if not waited:
+                if not waited and self.preview_link:
                     self.log("Finished: waiting for the preview to be closed, to save the file under its name")
                 if self._stop.wait(1.0):
                     raise StopRequested from None
@@ -1143,12 +1259,8 @@ class DownloadTask:
                 self._fail(f"Could not save the finished file: {e.strerror or e}")
                 return
         self.file_complete = True
-        if self.settings.preserve_timestamp and self.last_modified:
-            try:
-                ts = email.utils.parsedate_to_datetime(self.last_modified).timestamp()
-                os.utime(target, (ts, ts))
-            except (TypeError, ValueError, OSError, OverflowError):
-                pass
+        if self.stream:
+            streams.finish(self)
         # Like a browser: tag the file as downloaded from the internet (SmartScreen and Office's
         # Protected View use the tag) and let the antivirus scan it.
         self.status = Status.VERIFYING
@@ -1159,6 +1271,12 @@ class DownloadTask:
             self.file_complete = False
             self._fail(str(e))
             return
+        if self.settings.preserve_timestamp and self.last_modified:  # (last: the mark changes a file's date)
+            try:
+                ts = email.utils.parsedate_to_datetime(self.last_modified).timestamp()
+                os.utime(target, (ts, ts))
+            except (TypeError, ValueError, OSError, OverflowError):
+                pass
         self._verify_and_complete()
 
     def _add_missing_extension(self, part: str) -> None:
@@ -1263,6 +1381,12 @@ class DownloadTask:
         task.status = status
         task.segments = [Segment(int(a), None if b is None else int(b), int(p)) for a, b, p in data.get("segments", [])]
         task.downloaded = sum(s.pos - s.start for s in task.segments)
+        task.stream = streams.restored(task.stream)
+        if not isinstance(task.quality, int):
+            task.quality = 0
+        if task.stream:
+            task.downloaded = task.stream["bytes"]
+            task.stream_done = set(range(task.stream["done"]))  # (roughly, until it goes on)
         if status == Status.COMPLETED and task.size is not None:
             task.downloaded = task.size
         if not task.log_lines:

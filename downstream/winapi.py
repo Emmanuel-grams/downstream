@@ -32,6 +32,12 @@ def protect_dll_loading() -> None:
         kernel32.LoadLibraryExW(ctypes.c_wchar_p(os.path.join(system, name + ".dll")), None, 0x800)
 
 
+def message_box(text: str, title: str) -> None:
+    """Windows' own message box, where there's no window of ours to show it in."""
+    if IS_WINDOWS:
+        ctypes.windll.user32.MessageBoxW(None, ctypes.c_wchar_p(text), ctypes.c_wchar_p(title), 0x40)
+
+
 def private_clipboard() -> bool:
     """What's on the clipboard was marked by the program that put it there (a password manager, say) as not for
     others to look at."""
@@ -220,6 +226,45 @@ def ui_language() -> str:
     import locale
 
     return (locale.getlocale()[0] or "").replace("_", "-")
+
+
+def stay_quick() -> None:
+    """Ask Windows 11 not to slow this program down while its window isn't the one in use: it would go to the slow
+    cores, and its fine timer ticks (see fine_timer) would be ignored."""
+    if not IS_WINDOWS:
+        return
+
+    class State(ctypes.Structure):
+        _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG), ("StateMask", wintypes.ULONG)]
+
+    try:
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        # ProcessPowerThrottling 4: EXECUTION_SPEED 1 and IGNORE_TIMER_RESOLUTION 4, both off
+        state = State(1, 1 | 4, 0)
+        if not kernel32.SetProcessInformation(kernel32.GetCurrentProcess(), 4, ctypes.byref(state), ctypes.sizeof(state)):
+            state = State(1, 1, 0)  # (Windows 10 knows only the first)
+            kernel32.SetProcessInformation(kernel32.GetCurrentProcess(), 4, ctypes.byref(state), ctypes.sizeof(state))
+    except (OSError, AttributeError):
+        pass
+
+
+def refresh_rate() -> int:
+    """How many times a second the main screen is drawn (60 if Windows doesn't say)."""
+    if not IS_WINDOWS:
+        return 60
+    try:
+        user32, gdi32 = ctypes.WinDLL("user32"), ctypes.WinDLL("gdi32")
+        user32.GetDC.restype = ctypes.c_void_p
+        dc = user32.GetDC(None)
+        try:
+            rate = gdi32.GetDeviceCaps(ctypes.c_void_p(dc), 116)  # VREFRESH
+        finally:
+            user32.ReleaseDC(None, ctypes.c_void_p(dc))
+        return rate if rate > 1 else 60
+    except Exception:
+        return 60
 
 
 def fine_timer(on: bool) -> None:

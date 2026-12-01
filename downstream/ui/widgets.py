@@ -13,6 +13,8 @@ from .. import winapi
 from .images import app_icon  # noqa: F401 - re-exported for main_window
 from .menus import PopupMenu
 from .theme import Theme
+from . import fx
+from .touches import Fading, arrive
 
 # --------------------------------------------------------------------------- tooltip
 
@@ -43,6 +45,7 @@ class Tooltip:
         self._tip = tk.Toplevel(self.widget)
         self._tip.wm_overrideredirect(True)
         self._tip.attributes("-topmost", True)
+        arrive(self._tip)
         label = tk.Label(self._tip, text=text, bg=c["surface2"], fg=c["text"], font=self.theme.fonts["small"],
                          padx=self.theme.px(8), pady=self.theme.px(4), highlightthickness=1,
                          highlightbackground=c["border"], justify="left", wraplength=self.theme.px(520))
@@ -61,15 +64,15 @@ class Tooltip:
 # --------------------------------------------------------------------------- toolbar button
 
 
-class ToolButton(tk.Frame):
-    """Icon above a short caption, flat, with hover and disabled states."""
+class ToolButton(Fading, tk.Frame):
+    """Icon above a short caption, flat, with hover, pressed and disabled states."""
 
     def __init__(self, master, theme: Theme, glyph: str, text: str, command: Callable, tooltip: str = "",
                  bg_key: str = "bg"):
         super().__init__(master, cursor="hand2")
         self.theme, self.command, self.bg_key = theme, command, bg_key
         self._enabled = True
-        self._hover = False
+        self._hover = self._down = False
         self.icon = tk.Label(self, text=theme.glyph(glyph), font=theme.fonts["icon"])
         self.caption = tk.Label(self, text=text, font=theme.fonts["small"])
         self.icon.pack(padx=theme.px(10), pady=(theme.px(6), 0))
@@ -77,6 +80,7 @@ class ToolButton(tk.Frame):
         for w in (self, self.icon, self.caption):
             w.bind("<Enter>", self._enter)
             w.bind("<Leave>", self._leave)
+            w.bind("<ButtonPress-1>", self._press)
             w.bind("<ButtonRelease-1>", self._click)
         if tooltip:
             Tooltip(self, tooltip, theme)
@@ -94,27 +98,34 @@ class ToolButton(tk.Frame):
             self.configure(cursor="hand2" if enabled else "arrow")
             self.recolor()
 
-    def recolor(self):
+    def targets(self):
         c = self.theme.c
         bg = c["hover"] if (self._hover and self._enabled) else c[self.bg_key]
+        if self._down and self._enabled:
+            bg = fx.mix(bg, c["accent"], 0.18)
         fg = c["text"] if self._enabled else c["faint"]
         icon_fg = c["accent"] if (self._enabled and self._hover) else fg
-        self.configure(bg=bg)
-        self.icon.configure(bg=bg, fg=icon_fg)
-        self.caption.configure(bg=bg, fg=fg if self._enabled else c["faint"])
+        return {(self, "bg"): bg, (self.icon, "bg"): bg, (self.icon, "fg"): icon_fg, (self.caption, "bg"): bg,
+                (self.caption, "fg"): fg}
 
     def _enter(self, _e):
         self._hover = True
-        self.recolor()
+        self.glide(fx.FAST)
 
     def _leave(self, e):
         x, y = self.winfo_pointerxy()
         if self.winfo_containing(x, y) in (self, self.icon, self.caption):
             return
-        self._hover = False
-        self.recolor()
+        self._hover = self._down = False
+        self.glide(fx.SLOW)
+
+    def _press(self, _e):
+        self._down = True
+        self.glide(fx.FAST)
 
     def _click(self, _e):
+        self._down = False
+        self.glide(fx.NORMAL)
         if self._enabled:
             self.command()
 
@@ -282,7 +293,7 @@ class MenuBar(tk.Frame):
 # --------------------------------------------------------------------------- sidebar
 
 
-class SidebarItem(tk.Frame):
+class SidebarItem(Fading, tk.Frame):
     def __init__(self, master, theme: Theme, key: str, glyph: str, text: str, on_select: Callable[[str], None]):
         super().__init__(master, cursor="hand2")
         self.theme, self.key, self.on_select = theme, key, on_select
@@ -306,32 +317,35 @@ class SidebarItem(tk.Frame):
 
     def _enter(self, _e):
         self._hover = True
-        self.recolor()
+        self.glide(fx.FAST)
 
     def _leave(self, _e):
         x, y = self.winfo_pointerxy()
         if self.winfo_containing(x, y) in (self, self.icon, self.label, self.count, self.bar):
             return
         self._hover = False
-        self.recolor()
+        self.glide(fx.SLOW)
 
     def set_selected(self, selected: bool):
         self.selected = selected
-        self.recolor()
+        self.label.configure(font=self.theme.fonts["bold" if selected else "base"])
+        self.glide(fx.NORMAL)
 
     def set_count(self, n: int):
         text = str(n) if n else ""
         if self.count.cget("text") != text:
             self.count.configure(text=text)
 
-    def recolor(self):
+    def targets(self):
         c = self.theme.c
         bg = c["select_side"] if self.selected else (c["hover"] if self._hover else c["surface"])
-        self.configure(bg=bg)
-        self.bar.configure(bg=c["accent"] if self.selected else bg)
-        self.icon.configure(bg=bg, fg=c.get("link", c["accent"]) if self.selected else c["muted"])
-        self.label.configure(bg=bg, fg=c["text"], font=self.theme.fonts["bold" if self.selected else "base"])
-        self.count.configure(bg=bg, fg=c["muted"])
+        return {(self, "bg"): bg, (self.bar, "bg"): c["accent"] if self.selected else bg, (self.icon, "bg"): bg,
+                (self.icon, "fg"): c.get("link", c["accent"]) if self.selected else c["muted"], (self.label, "bg"): bg,
+                (self.label, "fg"): c["text"], (self.count, "bg"): bg, (self.count, "fg"): c["muted"]}
+
+    def recolor(self):
+        self.label.configure(font=self.theme.fonts["bold" if self.selected else "base"])
+        super().recolor()
 
 
 class SideNav(tk.Frame):
@@ -378,9 +392,8 @@ class SegmentBar(tk.Canvas):
         if task is None:
             self._data = None
         else:
-            with task.lock:
-                segs = [(s.start, s.end, s.pos, s.worker is not None) for s in task.segments]
-            self._data = (task.size, segs, task.status.value)
+            size, segs = task.segment_view()
+            self._data = (size, segs, task.status.value)
         self.redraw()
 
     def redraw(self, force: bool = False):
@@ -604,7 +617,8 @@ class Dialog(tk.Toplevel):
         self.modal = modal
         self.title(title)
         self.configure(bg=theme.c["bg"])
-        self.transient(master.winfo_toplevel())
+        if not getattr(master.winfo_toplevel(), "_ds_alone", False):  # (see alone.py)
+            self.transient(master.winfo_toplevel())
         self.resizable(resizable, resizable)
         icon = getattr(master.winfo_toplevel(), "_app_icons", None)
         if icon:
@@ -662,6 +676,7 @@ class Dialog(tk.Toplevel):
         x = max(area[0], min(x, area[2] - w - self.theme.px(8)))
         y = max(area[1], min(y, area[3] - h - frame))  # its buttons are at its foot: they must be reachable
         self.geometry(f"+{x}+{y}")
+        arrive(self, (x, y), self.theme.px(8) if self.theme.modern else 0)
         self.deiconify()
         self.lift()
         self.attributes("-topmost", True)

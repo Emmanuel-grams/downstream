@@ -58,6 +58,7 @@
   "Help": "",
   "Categories": "",
   "Queues": "",
+  "The last minute, up to {speed}": "",
   "Add URL": "",
   "Add a download (Ctrl+N)": "",
   "Batch": "",
@@ -119,6 +120,8 @@
   "Keyboard shortcuts": "",
   "Catch downloads from my browsers": "",
   "Check for updates…": "",
+  "Installed copy…": "",
+  "Get the installer…": "",
   "About {app}": "",
   "Custom…": "",
   "Stop “{name}”": "",
@@ -144,6 +147,7 @@
   "Waiting · {error}": "",
   "Retrying in {seconds}s · {error}": "",
   "Connecting…": "",
+  "Joining the pieces…": "",
   "Downloading · {n} connection": [
    "",
    ""
@@ -161,6 +165,7 @@
   "It may allow fewer connections: try Automatic, or 1, in Properties.": "",
   "If it keeps happening, the site may want its downloads made in a browser.": "",
   "Nothing goes out any other way meanwhile (Settings > Privacy).": "",
+  "Check that it's the right server, and it goes on. Nothing has been sent to sign in.": "",
   "If you trust the site anyway, its check can be turned off for this download in Properties.": "",
   "That's usually only for a while.": "",
   "Check your internet connection. If other sites work, this one may be down.": "",
@@ -201,10 +206,16 @@
    ""
   ],
   "The download you select shows its details here.": "",
+  "{size} so far": "",
+  "{n} of {total} pieces": "",
   "{done} of {size}": "",
   "{done} of unknown size": "",
   "Speed {speed}": "",
   "{time} left": "",
+  "{n} connection": [
+   "",
+   ""
+  ],
   "{n} of {limit} connections (automatic)": "",
   "{n} of {limit} connections": "",
   "took {time}": "",
@@ -214,6 +225,7 @@
   "limited to {speed}": "",
   "through {way}": "",
   "not encrypted": "",
+  "Check identity…": "",
   "Open in browser": "",
   "Download again": "",
   "Retry": "",

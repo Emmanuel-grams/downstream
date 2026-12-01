@@ -138,7 +138,8 @@ class LosingTests(_WindowTests):
                 self.assertEqual(leave.called, left, answer)
                 ((title, message, _),) = self.asked
                 self.assertEqual(title, "Quit and lose progress?")
-                self.assertTrue(message.endswith("The other downloads pause now and pick up where they left off."))
+                self.assertTrue(message.endswith("The other downloads pause now, and wait in the queue the next time you "
+                                                 "open Downstream until you start it."))
                 self.asked.clear()
             self.assertTrue(front.called, "the window was hidden")
             app._asking = True  # the question is open, and Quit is chosen from the tray too
