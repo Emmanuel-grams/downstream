@@ -114,6 +114,20 @@ class WhyTests(_WindowTests):
             app.quit()
             self.app = None
 
+    def test_the_columns_fit_whatever_the_width_was(self):
+        for look in ("modern", "legacy"):
+            for first in ("900x640+0+0", "960x640+0+0", "980x640+0+0", "1180x740+0+0"):
+                with self.subTest(look=look, first=first):
+                    app = self.make(look=look, geometry=first)
+                    app.root.attributes("-alpha", 0.0)
+                    app.root.deiconify()
+                    for then in ("", "1000x700+0+0", "940x700+0+0"):
+                        if then:
+                            app.root.geometry(then)
+                        self.pump(0.3)
+                        wide = sum(app.tree.column(c, "width") for c in ["#0", *map(str, app.tree.cget("displaycolumns"))])
+                        self.assertLessEqual(wide, app.tree.winfo_width() + 2, then)
+
     def test_the_notification(self):
         app = self.make()
         task = self.add_tasks(1)[0]

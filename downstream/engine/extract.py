@@ -155,6 +155,8 @@ def _zip(path: str, dest: str, times: list[tuple[str, float]]) -> tuple[int, int
 
 
 def _tar(path: str, dest: str) -> tuple[int, int]:
+    if not hasattr(tarfile, "data_filter"):  # (Python before 3.11.4)
+        raise ExtractError("Extracting tar files needs a newer Python")
     with tarfile.open(path) as tf:
         members, safe, skipped = tf.getmembers(), [], 0
         if len(members) > MAX_ENTRIES:

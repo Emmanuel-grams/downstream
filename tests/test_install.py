@@ -1,6 +1,7 @@
 """Installing for this Windows account, updating that and uninstalling, all in throwaway folders and a throwaway part of
 the registry."""
 
+import ctypes
 import os
 import shutil
 import subprocess
@@ -162,8 +163,14 @@ class FolderTests(Trial):
         place = self.tmp / "other drive"
         place.mkdir()
         before = who(place)
-        install.protect(place)
+        with mock.patch.dict(os.environ, {"USERPROFILE": str(self.tmp)}):
+            install.protect(place)
         self.assertEqual(who(place), before, "in the user's own folder it's left alone")
+        short = ctypes.create_unicode_buffer(400)
+        ctypes.windll.kernel32.GetShortPathNameW(str(place), short, 400)
+        with mock.patch.dict(os.environ, {"USERPROFILE": os.path.realpath(self.tmp)}), mock.patch.object(install.subprocess, "run") as run:
+            install.protect(Path(short.value or place))  # (by its short name)
+        self.assertFalse(run.called)
         with mock.patch.dict(os.environ, {"USERPROFILE": r"C:\Users\nobody"}):
             install.protect(place)
         self.assertNotIn("Authenticated Users", who(place))

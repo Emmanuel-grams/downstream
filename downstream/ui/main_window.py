@@ -739,7 +739,7 @@ class App:
             if spare in shown:
                 shown.remove(spare)
         wide = sum(tree.column(c, "width") for c in ["#0", *shown])
-        if list(map(str, tree.cget("displaycolumns"))) != shown or (wide > width + 2 and shown != USUAL_COLUMNS):
+        if list(map(str, tree.cget("displaycolumns"))) != shown or wide > width + 2:
             tree.configure(displaycolumns=shown)
             # The name and the status share what's left (ttk doesn't work it out again for other columns).
             left = width - sum(tree.column(c, "width") for c in shown if c != "status")

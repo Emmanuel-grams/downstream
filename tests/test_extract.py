@@ -6,6 +6,7 @@ import sys
 import tarfile
 import time
 import zipfile
+from unittest import mock
 
 from downstream.engine import Status, extract
 from tests.test_engine import EngineTestCase
@@ -85,6 +86,15 @@ class ExtractTests(EngineTestCase):
         while not again.extracted_to and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual(os.path.basename(again.extracted_to), "bundle (1)", "never into an existing folder")
+
+    def test_a_python_that_cannot_do_it_safely(self):
+        path = os.path.join(self.tmp, "a.tar")
+        with tarfile.open(path, "w") as tf:
+            tf.add(__file__, "a.py")
+        with mock.patch.object(extract, "tarfile", mock.Mock(spec=["open"])):
+            with self.assertRaises(extract.ExtractError):
+                extract.extract(path)
+        self.assertEqual(os.listdir(self.tmp).count("a"), 0)
 
     def test_the_setting_extracts_tar_and_deletes_the_archive(self):
         self.settings.auto_extract, self.settings.extract_delete = True, True

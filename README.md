@@ -51,7 +51,7 @@ from there. (Running Setup and choosing another folder does the same.) A folder 
 account and administrators can change what's in it. Program Files isn't offered, as it needs admin rights.
 `Downstream-Setup.exe --install --quiet [--at FOLDER]` and `Downstream.exe --uninstall --quiet` ask nothing.
 
-**From source:** you need Python 3.10 or newer from python.org, with "tcl/tk" ticked (it is by
+**From source:** you need Python 3.11.4 or newer from python.org, with "tcl/tk" ticked (it is by
 default). It's built and tested on Python 3.13.
 
 - Double-click **`Downstream.pyw`** (or `run.bat`). No console window appears.
@@ -652,7 +652,7 @@ python -m tools.testing
 It runs them all, and the ones that fail once more on their own (a few time animations, which a busy PC can't keep up with). GitHub
 runs the same for every push (`.github/workflows/tests.yml`).
 
-There are 799 tests. Most run against a local test server that imitates difficult servers: no
+There are 801 tests. Most run against a local test server that imitates difficult servers: no
 range support (or a wrong idea of it), no length, dropped connections, a cap on connections, throttling,
 connections that go silent, redirects, `Content-Disposition`, files with no name, and files that change
 between pause and resume. The security tests check:

@@ -162,7 +162,8 @@ class WindowTests(test_looks.WindowTests):
     def test_the_pages_fit(self):
         for look in ("modern", "legacy"):
             app = self.make(look=look, language="es")
-            d = dialogs.SettingsDialog(app, "general")
+            with mock.patch.object(dialogs.access, "sizes_that_fit", return_value=[100, 110]):  # (a small screen, which is said)
+                d = dialogs.SettingsDialog(app, "general")
             self.pump(0.2)
             room = d.notebook.winfo_height(), d.notebook.winfo_width()
             for tab in d.notebook.tabs():

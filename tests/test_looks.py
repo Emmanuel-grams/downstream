@@ -1072,7 +1072,9 @@ class WindowTests(unittest.TestCase):
         gc.collect()
         values = {"server_port": _free_port(), "download_dir": str(self.home / "dl"), "tray_icon": False,
                   "confirm_exit": False, "clipboard_monitor": False, "proxy_mode": "none",
-                  "startup_animation": False, **settings}
+                  "startup_animation": False,
+                  "reduce_motion": "off",  # (whether or not Windows' own animations are on here)
+                  **settings}
         (self.home / "settings.json").write_text(json.dumps(values))
         s = Settings.load(self.home / "settings.json")
         manager = DownloadManager(s, self.home / "downloads.json")

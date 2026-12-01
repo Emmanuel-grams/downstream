@@ -165,8 +165,10 @@ def protect(folder: Path) -> None:
     """Let only this account (and administrators) change what's in a new folder, where others could: folders made on
     other drives usually let every account. Left alone inside the user's own folder, and on drives without
     permissions (FAT)."""
-    home = Path(os.environ.get("USERPROFILE") or Path.home())
-    if not winapi.IS_WINDOWS or os.path.normcase(os.path.abspath(folder)).startswith(os.path.normcase(str(home)) + os.sep):
+    def plain(path) -> str:  # (a folder can be given by its short name, such as RUNNER~1)
+        return os.path.normcase(os.path.realpath(path))
+
+    if not winapi.IS_WINDOWS or plain(folder).startswith(plain(os.environ.get("USERPROFILE") or Path.home()) + os.sep):
         return
     icacls = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe")
     user = "\\".join(filter(None, (os.environ.get("USERDOMAIN"), os.environ.get("USERNAME"))))

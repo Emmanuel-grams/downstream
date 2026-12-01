@@ -393,6 +393,7 @@
   "It couldn't be extracted: {0}": "",
   "It holds more than {0} entries": "",
   "It's protected with a password": "",
+  "Extracting tar files needs a newer Python": "",
   "It's one of several parts, which can't be put together here": "",
   "The FTP server refused the login ({0})": "",
   "File not found on the FTP server ({0})": "",

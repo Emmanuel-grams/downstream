@@ -847,7 +847,7 @@
   "Local port": "Puerto local",
   "Seeing": "Vista",
   "Size of text and buttons": "Tamaño del texto y los botones",
-  "Up to {0}% fits this screen": "Hasta un {0}% cabe en esta pantalla",
+  "Up to {0}% fits this screen": "Aquí, hasta un {0}%",
   "Contrast": "Contraste",
   "Blue and orange instead of green and red, for colour blindness": "Azul y naranja en vez de verde y rojo, para el daltonismo",
   "Underline links": "Subrayar los enlaces",
@@ -1424,6 +1424,7 @@
   "{n} row": [
    "{n} fila",
    "{n} filas"
-  ]
+  ],
+  "Extracting tar files needs a newer Python": "Para extraer archivos tar hace falta un Python más nuevo"
  }
 }
