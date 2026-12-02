@@ -2271,7 +2271,9 @@ class WindowTests(unittest.TestCase):
         self.pump(0.05)
         app._on_toolbar("pause", lambda: ran.append("pause"))
         self.assertEqual(ran, [], "it runs once the button has shown being pressed")
-        self.pump(0.02)
+        end = time.time() + 0.08  # (the press's first frame: within a frame or two, later on a busy machine)
+        while app.buttons["pause"].down == 0 and time.time() < end:
+            self.pump(0.005)
         self.assertGreater(app.buttons["pause"].down, 0)
         self.pump(0.1)
         self.assertEqual(ran, ["pause"])
