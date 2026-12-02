@@ -121,6 +121,11 @@ def main(argv: list[str] | None = None) -> int:
         return sftp.answer(argv)
     if argv[:1] == ["--pipe"] and len(argv) == 3 and os.environ.get(sftp.PIPE_ENV):  # or to go through a proxy
         return sftp.pipe(argv[1], argv[2])
+    if argv[:1] == ["--pictures"]:  # to read pictures, where that can't take Downstream with it (see pictures.py)
+        from . import pictures
+
+        winapi.protect_dll_loading()
+        return pictures.main()
     if argv[:1] == ["--unpack"] and len(argv) >= 4:  # to read an archive, where that can't take Downstream with it
         from .engine import libarchive
 

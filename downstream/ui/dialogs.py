@@ -17,7 +17,7 @@ from pathlib import Path
 from tkinter import filedialog, ttk
 from typing import TYPE_CHECKING
 
-from .. import APP_NAME, VERSION, browsers, clock, dates, grabber, i18n, install, privacy, shortcuts, updates, winapi
+from .. import APP_NAME, VERSION, browsers, clock, dates, grabber, licences, i18n, install, privacy, shortcuts, updates, winapi
 from .. import categories
 from ..categories import category_for
 from ..config import PRIVATE_USER_AGENT, Settings, data_dir, is_encrypted, site_of
@@ -1192,6 +1192,30 @@ def browse_key(parent, var: tk.StringVar) -> None:
         var.set(os.path.normpath(path))
 
 
+class LicenceDialog(Dialog):
+    """Downstream's licence, and the notices of what's in the program with it."""
+
+    def __init__(self, master, theme):
+        super().__init__(master, theme, "Licence")
+        px, b = theme.px, self.body
+        ttk.Label(b, text="Licence", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(b, style="Muted.TLabel", justify="left", wraplength=px(560),
+                  text=f"{licences.COPYRIGHT}. Downstream is free software: you can share it and change it under the terms of the "
+                       f"{licences.NAME}. It comes with no warranty. The program files also carry Python and the libraries in it, "
+                       "each under its own licence.").pack(anchor="w", pady=(px(2), px(12)))
+        nb = make_notebook(b)
+        nb.pack(fill="both", expand=True)
+        for title, text in (("Downstream", licences.own()), ("Python and its libraries", licences.python())):
+            page = ttk.Frame(nb, padding=px(8))
+            nb.add(page, text=title)
+            box = _ScrolledText(page, theme, height=16, width=78, mono=True, readonly=True)
+            box.set(text)
+            box.pack(fill="both", expand=True)
+        buttons = ttk.Frame(b)
+        buttons.pack(anchor="e", pady=(px(16), 0))
+        make_button(buttons, text="Close", style="Accent.TButton", command=self.cancel).pack(side="left")
+
+
 class LoginDialog(Dialog):
     """A login to save for a site. show() returns (site, user, password, whether it may be sent unencrypted, its key
     file), or None."""
@@ -1720,6 +1744,8 @@ class SettingsDialog(Dialog):
             r += 1
         r = customize.fill_colours(self, p, r, var)
         r = customize.fill_units(self, p, r)
+        self._check(p, r, "Fetch a picture of each download from the page it came from", var("fetch_pictures"))
+        r += 1
         r = self._group(p, r, "Motion")
         motion = [self._check(p, r, "Moving gradients and effects", var("animations")),
                   self._check(p, r + 1, "Play the startup animation", var("startup_animation"))]
@@ -2124,7 +2150,7 @@ class SettingsDialog(Dialog):
                      "notify_names", "browser_integration", "browser_show_dialog", "sched_enabled", "tray_icon",
                      "close_to_tray", "animations", "startup_animation", "cap_enabled", "auto_extract",
                      "extract_delete", "check_updates", "aria2_enabled", "safe_colors", "underline_links",
-                     "strong_focus", "speak", "read_focus", "watch_folder"):
+                     "strong_focus", "speak", "read_focus", "watch_folder", "fetch_pictures"):
             if name in v:
                 setattr(s, name, bool(v[name].get()))
         customize.save(self, s)
@@ -2616,6 +2642,12 @@ class SettingsDialog(Dialog):
                   text="A download manager with parallel connections, pause and resume, queues with schedules, "
                        "speed limits, file hashes and signed updates. Built entirely on the Python standard "
                        "library.").pack(anchor="w", pady=(px(6), 0))
+        terms = ttk.Frame(words)
+        terms.pack(anchor="w", fill="x", pady=(px(6), 0))
+        ttk.Label(terms, style="Small.TLabel", justify="left", wraplength=px(330),
+                  text=f"{licences.COPYRIGHT}. Free software under the GNU GPL, version 3, with no warranty.").pack(side="left")
+        make_button(terms, text="Licence…", style="Link.TButton", command=lambda: LicenceDialog(self, self.app.theme).show()).pack(
+            side="left", padx=(px(8), 0))
         ttk.Separator(frame).grid(row=1, column=0, columnspan=3, sticky="we", pady=px(14))
         details = self.about_details()[1:]  # (the version is said just above)
         folders = {"Settings and downloads": ("Open", winapi.open_path),

@@ -273,7 +273,7 @@ class DownloadTask:
              "last_modified", "content_type", "when_done_target", "tags", "note")
     # Saved encrypted for this Windows user: addresses often carry one-time access codes, cookies
     # and headers carry sign-ins, and errors and the log can quote addresses.
-    SECRET = ("url", "referer", "final_url", "cookies", "headers", "browser_cookies", "error", "mirrors")
+    SECRET = ("url", "referer", "final_url", "cookies", "headers", "browser_cookies", "error", "mirrors", "picture_url")
 
     def __init__(self, url: str, folder: str, filename: str, *, id: str | None = None):
         self.id = id or uuid.uuid4().hex
@@ -282,6 +282,7 @@ class DownloadTask:
         self.filename = filename
         self.category = category_for(filename)
         self.referer = ""
+        self.picture_url = ""  # the picture its feed gives for it (see pictures.py)
         self.headers: dict[str, str] = {}
         self.cookies = ""  # Cookie header text, as shown and edited in the dialogs
         # The same cookies as the browser gave them, with domain, path and https-only flags, so each
@@ -1400,7 +1401,7 @@ class DownloadTask:
                 setattr(task, key, data[key])
         if data.get("secrets"):
             if isinstance(secrets, dict):
-                for key in ("url", "referer", "final_url", "cookies", "error"):
+                for key in ("url", "referer", "final_url", "cookies", "error", "picture_url"):
                     if isinstance(secrets.get(key), str):
                         setattr(task, key, secrets[key])
                 if isinstance(secrets.get("headers"), dict):

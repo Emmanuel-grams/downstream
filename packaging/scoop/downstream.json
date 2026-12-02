@@ -3,7 +3,8 @@
     "description": "A download manager with parallel connections, pause and resume, queues with schedules, and signed updates",
     "homepage": "https://github.com/Emmanuel-grams/downstream",
     "license": {
-        "identifier": "Freeware"
+        "identifier": "GPL-3.0-only",
+        "url": "https://github.com/Emmanuel-grams/downstream/blob/main/LICENSE"
     },
     "architecture": {
         "64bit": {

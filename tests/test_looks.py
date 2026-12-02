@@ -111,6 +111,18 @@ class PictureTests(TkCase):
 
 
 class ClockTests(TkCase):
+    def test_it_stops_when_its_window_goes(self):
+        root = tk.Tk()
+        root.withdraw()
+        clock = fx.Clock(root)
+        clock.tween("a", 400, lambda t: None)
+        due = clock._after
+        self.assertIsNotNone(due)
+        interp = root.tk
+        root.destroy()
+        self.assertIsNone(clock._after)
+        self.assertNotIn(due, interp.call("after", "info"))  # (it would have run on a window that's gone)
+
     def test_tween_runs_to_its_end(self):
         clock = fx.Clock(self.root)
         seen, done = [], []
@@ -589,6 +601,24 @@ class RevealTests(TkCase):
         self.point(reveal, canvas, 150, 80)
         self.assertFalse(light.lit)
 
+    def test_a_button_that_changes_size_while_it_ripples(self):
+        reveal, light, canvas = self.make()
+        clock = fx.clock_for(self.root)
+        for box in ((100, 60, 260, 100), (100, 60, 150, 100)):  # (its label changed as it was pressed: wider, then narrower)
+            light.place((100, 60, 200, 100))
+            self.pump(0.05)
+            light.press(clock, 150, 80)
+            light.place(box)
+            w = box[2] - box[0]
+            for cx, radius in ((w - 10, 40), (w / 2, w), (10, w * 2)):
+                light._paint_ripple(cx, 20, radius, 0.8)
+                self.assertEqual((light._ripple_img.width(), light._ripple_img.height()), (w, 40))
+            light.flash = 1.0
+            light._paint_ring()
+            self.assertEqual(light._ring_img.width(), w)
+            self.assertFalse(light._ring_img.transparency_get(w - 1, 20), "its edge is where the button is now")
+            self.pump(0.7)  # (the rest of the ripple, on the clock)
+
     def test_disabled_buttons_stay_dark(self):
         reveal, light, canvas = self.make()
         light.enabled = False
@@ -1054,7 +1084,14 @@ class WindowTests(unittest.TestCase):
         gc.collect()
         gc.enable()
         self.env.stop()
-        self.dir.cleanup()
+        for attempt in range(10):  # (Windows' taskbar or an antivirus can hold the window's icon file a moment longer)
+            try:
+                self.dir.cleanup()
+                break
+            except OSError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.2)
 
     def quit(self):
         app, self.app = self.app, None
@@ -1074,6 +1111,7 @@ class WindowTests(unittest.TestCase):
                   "confirm_exit": False, "clipboard_monitor": False, "proxy_mode": "none",
                   "startup_animation": False,
                   "reduce_motion": "off",  # (whether or not Windows' own animations are on here)
+                  "layout": "list",  # (the list with columns, which most of these look at; test_shelf has the other)
                   **settings}
         (self.home / "settings.json").write_text(json.dumps(values))
         s = Settings.load(self.home / "settings.json")

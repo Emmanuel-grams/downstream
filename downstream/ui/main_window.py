@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import logging
 import math
@@ -50,7 +51,9 @@ from .dialogs import (
     speed_label,
 )
 from . import access, feeds, fx, library, wording
+from . import shelf
 from .dropwindow import DropWindow
+from .shelf import Shelf
 from .feeds import FeedsDialog
 from .images import app_icon, pie_image
 from . import menus, reader
@@ -192,6 +195,9 @@ class App:
         self._awake = False
         self._quitting = False  # quit() has begun: the window is going, or gone
         self.speed_graph: SpeedGraph | None = None
+        self.speed_history: collections.deque[float] = collections.deque(maxlen=shelf.HISTORY)  # (a second each)
+        self.speed_peak = 0.0
+        self.shelf: Shelf | None = None
         self._speed_at = 0.0  # when the graph last had a sample
         self._progress_to = 0  # where the legacy look's bar is going
         self.taskbar = Taskbar(root)
@@ -373,7 +379,12 @@ class App:
         body.rowconfigure(0, weight=1)
         self._build_side(body)
         self.paned = ttk.Panedwindow(body, orient="vertical")
-        self.paned.grid(row=0, column=2, sticky="nsew")
+        self.shelf = None
+        if self.settings.layout == "sections":  # (the list is made all the same: it's what's selected, and what the menus act on)
+            self.shelf = Shelf(body, self)
+            self.shelf.grid(row=0, column=2, sticky="nsew")
+        else:
+            self.paned.grid(row=0, column=2, sticky="nsew")
         if theme.modern:
             # The list and the details stand on the backdrop as raised cards (see modern.Card), so no line
             # is needed between them and the sidebar.
@@ -949,8 +960,14 @@ class App:
 
     def _menu_view(self, m: PopupMenu):
         m.add_cascade(label=tr("Only"), menu=self._filter_menu(m))
+        self._layout_var = tk.StringVar(value=self.settings.layout)
+        shown = self.theme.make_menu(m)
+        for key, label in (("sections", N_("Sections")), ("list", N_("A list with columns"))):
+            shown.add_radiobutton(label=tr(label), value=key, variable=self._layout_var, command=lambda k=key: self.set_layout(layout=k))
+        m.add_cascade(label=tr("Show downloads as"), menu=shown)
         self._details_var = tk.BooleanVar(value=self.settings.show_details)
-        m.add_checkbutton(label=tr("Details pane"), variable=self._details_var, command=self.toggle_details)
+        m.add_checkbutton(label=tr("Details pane"), variable=self._details_var, command=self.toggle_details,
+                          state="normal" if self.shelf is None else "disabled")
         self._drop_var = tk.BooleanVar(value=self.settings.drop_window)
         m.add_checkbutton(label=tr("Drop window"), variable=self._drop_var,
                           command=lambda: self.set_drop_window(self._drop_var.get()))
@@ -960,7 +977,7 @@ class App:
                           command=lambda: self.set_layout(show_sidebar=self._side_var.get()))
         m.add_checkbutton(label=tr("Status bar"), variable=self._sbar_var,
                           command=lambda: self.set_layout(show_statusbar=self._sbar_var.get()))
-        m.add_cascade(label=tr("Columns"), menu=self._columns_menu(m))
+        m.add_cascade(label=tr("Columns"), menu=self._columns_menu(m), state="normal" if self.shelf is None else "disabled")
         show = self.theme.make_menu(m)
         self._filter_var = tk.StringVar(value=self.filter_key)
         for key, _, label in FILTERS:
@@ -1158,6 +1175,10 @@ class App:
         iid = self.tree.identify_row(event.y)
         if iid and iid not in self.tree.selection():
             self.tree.selection_set(iid)
+        self.task_menu(event.x_root, event.y_root)
+
+    def task_menu(self, x_root: int, y_root: int):
+        """The menu of what's selected (or of the list, with nothing selected)."""
         tasks = self.selected_tasks()
         m = self.theme.make_menu(self.root)
         if not tasks:
@@ -1208,7 +1229,7 @@ class App:
             m.add_separator()
             m.add_command(label=tr("Properties") if one else tr("Change them…"), accelerator=self.keys["properties"],
                           command=self.properties_selected)
-        m.popup(event.x_root, event.y_root)
+        m.popup(x_root, y_root)
 
     # ================================================================== keyboard
 
@@ -1255,6 +1276,8 @@ class App:
                 sequence = keymap.sequence(self.keys[action])
                 self.tree.bind(sequence, lambda e, run=run: (run(), "break")[1])
                 self.tree._own_keys.append(sequence)
+                if self.shelf is not None:
+                    self.shelf.canvas.bind(sequence, lambda e, run=run: (run(), "break")[1])
 
     def _on_toolbar(self, key: str, action) -> None:
         """A shortcut that's also a toolbar button. In the modern look the button presses in as if clicked
@@ -1568,16 +1591,15 @@ class App:
                           tags=self._tags(t.id, tag))
                 self._row_cache[t.id] = row
         self._update_empty(tasks)
+        if self.shelf is not None:
+            self.shelf.refresh(tasks, None if tasks else self._empty_state())
         self._update_sidebar()
         self._update_toolbar()
         self._update_statusbar()
         self.update_details()
 
-    def _update_empty(self, tasks):
-        """An empty list: never just blank, and with the way on when there is one."""
-        if tasks:
-            self.empty_box.place_forget()
-            return
+    def _empty_state(self) -> tuple[str, str, tuple | None]:
+        """What an empty list says: (title, text, (what the button says, what it does) or None)."""
         action = None
         if self.search_var.get().strip():
             title = tr("No downloads match your search")
@@ -1592,6 +1614,14 @@ class App:
             title = tr("No downloads yet")
             text = tr("Add a link to start. Or copy one in your browser, and Downstream offers to fetch it.")
             action = (tr("Add a download"), self.add_dialog)
+        return title, text, action
+
+    def _update_empty(self, tasks):
+        """An empty list: never just blank, and with the way on when there is one."""
+        if tasks or self.shelf is not None:
+            self.empty_box.place_forget()
+            return
+        title, text, action = self._empty_state()
         if self.empty_title.cget("text") != title:
             self.empty_title.configure(text=title)
             self.empty_text.configure(text=text)
@@ -2266,7 +2296,10 @@ class App:
         tasks = self.selected_tasks()
         if self.tree.identify_region(event.x, event.y) not in ("tree", "cell") or len(tasks) != 1:
             return
-        t = tasks[0]
+        self.activate(tasks[0])
+
+    def activate(self, t: DownloadTask):
+        """What double-clicking a download does (Settings > Window)."""
         what = self.settings.open_done if t.status == Status.COMPLETED else self.settings.open_other
         if what == "folder":
             self.open_folder_selected()
@@ -2376,7 +2409,7 @@ class App:
     def _appearance(self) -> tuple:
         """What the settings say the window should look like."""
         s = self.settings
-        layout = (s.accent, s.accent_icon, s.density, *map(tuple, (s.columns, s.toolbar, s.status_items)), s.toolbar_text, s.show_sidebar,
+        layout = (s.layout, s.accent, s.accent_icon, s.density, *map(tuple, (s.columns, s.toolbar, s.status_items)), s.toolbar_text, s.show_sidebar,
                   s.sidebar_categories, s.sidebar_counts, s.show_statusbar, tuple(categories.names()), tuple(sorted(self.keys.items())))
         return winapi.shown_theme(s.theme), s.look, access.moving(s), access.from_settings(s, self.theme.dpi_scale), layout
 
@@ -2905,7 +2938,10 @@ class App:
         if now - self._speed_at < 1.0 or graph is None or not graph.winfo_exists():
             return
         self._speed_at = now
-        graph.add(self.manager.total_speed())
+        speed = self.manager.total_speed()
+        self.speed_history.append(speed)
+        self.speed_peak = max(self.speed_peak, speed)
+        graph.add(speed)
         if "graph" not in self.settings.status_items:
             return
         if graph.busy and not graph.winfo_manager():
@@ -2917,6 +2953,9 @@ class App:
     def _glow(self, t: DownloadTask, colour: str):
         """Something happened to it: its row lights up for a moment (once it's in the list)."""
         c = self.theme.c
+        if self.shelf is not None:
+            self.root.after(60, lambda: not self._quitting and self.shelf is not None and self.shelf.glow(t.id, c[colour]))
+            return
         self.root.after(60, lambda: not self._quitting and self.row_glow.light(
             t.id, c[colour], c["danger"] if colour == "danger" else c["text"]))
 

@@ -276,6 +276,12 @@ class RevealLight:
             cols.append(tuple(int(v + (255 - v) * lift) for v in g))
         self._ring = [(x, y, int(255 * cover), *cols[x]) for x, y, cover in self._shape]
 
+    def _fresh(self) -> None:
+        """Its colours and shape made for the box as it is now: a button can change size while it's lit or rippling (its
+        label changes when it's pressed, say)."""
+        if self._where is None or self._where[0] != self.box:
+            self._colour()
+
     def clear(self) -> None:
         if self.lit:
             self.lit = False
@@ -319,6 +325,7 @@ class RevealLight:
 
     def _paint_ring(self) -> None:
         """The edge: lit near the pointer (if it's near), and all round while a press's flash lasts."""
+        self._fresh()
         x0, y0, x1, y1 = self.box
         w, h = x1 - x0, y1 - y0
         blank = bytes(4 * w)
@@ -383,6 +390,7 @@ class RevealLight:
     def _paint_ripple(self, cx: float, cy: float, radius: float, strength: float) -> None:
         """A disc of light of this radius around (cx, cy), brightest along its spreading edge, cut to the
         button's rounded shape."""
+        self._fresh()
         x0, y0, x1, y1 = self.box
         w, h = x1 - x0, y1 - y0
         if radius < 1 or strength <= 0.01:

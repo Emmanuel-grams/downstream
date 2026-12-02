@@ -55,6 +55,7 @@ KEYWORDS = {
     "Automatic": "by itself background watch",
     "Try it again": "retry failed later automatically hour minutes",
     "Add the links in files put in this folder to the queue": "watch watched folder hot folder import url txt metalink",
+    "Fetch a picture of each download from the page it came from": "thumbnail image preview cover art og:image artwork",
     "Feeds…": "rss atom podcast subscribe news automatic",
     "Browser": "extension chrome edge comet",
     "Scheduler": "schedule timer",

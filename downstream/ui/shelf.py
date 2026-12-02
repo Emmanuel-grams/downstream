@@ -1,0 +1,816 @@
+"""The downloads as a page of sections, as games' download pages have them: a banner with what's downloading now and a graph of
+the speed, then the downloads in groups (Downloading, Up next, Scheduled, Paused, Failed, Completed), each a row with a tile, its
+name and size, what it's doing, and the button for what's most likely next.
+
+It's a view of the list the window keeps anyway (App.tree): what's selected here is selected there, so the menus, the keys and
+everything else work on it as on the list. Only the rows that can be seen are drawn.
+"""
+
+from __future__ import annotations
+
+import base64
+import collections
+import datetime
+import time
+import tkinter as tk
+from tkinter import font as tkfont
+from tkinter import ttk
+from typing import TYPE_CHECKING, Callable
+
+from .. import dates, i18n
+from ..engine import Status
+from ..engine.task import ACTIVE_STATUSES
+from ..i18n import N_, ntr, tr
+from ..util import human_duration, human_size, human_speed, split_ext
+from . import fx
+from .theme import CATEGORY_GLYPHS
+
+if TYPE_CHECKING:
+    from ..engine.task import DownloadTask
+    from .main_window import App
+
+# The groups, in the order they're shown.
+GROUPS = (("active", N_("Downloading")), ("next", N_("Up next")), ("scheduled", N_("Scheduled")), ("paused", N_("Paused")),
+          ("failed", N_("Failed")), ("done", N_("Completed")))
+ALWAYS = ("next",)  # (shown even when there's nothing in it, as the place where downloads wait)
+# The tiles' colours, by category (others take one by their name).
+TILES = {"Video": "#7c3aed", "Music": "#db2777", "Compressed": "#d97706", "Programs": "#2563eb", "Documents": "#0d9488",
+         "Images": "#16a34a", "Other": "#64748b"}
+SPARE_TILES = ("#9333ea", "#0891b2", "#ca8a04", "#e11d48", "#4f46e5", "#059669")
+HISTORY = 600  # seconds of speed the banner can show
+PICTURES_AT_HAND = 240  # downloads' pictures kept made for Tk
+
+
+def group_of(t: "DownloadTask") -> str:
+    if t.is_running or t.status in ACTIVE_STATUSES:
+        return "active"
+    if t.status == Status.COMPLETED:
+        return "done"
+    if t.start_at:
+        return "scheduled"
+    if t.status == Status.QUEUED:
+        return "next"
+    return "failed" if t.status == Status.FAILED else "paused"
+
+
+def sections(tasks: list["DownloadTask"]) -> list[tuple[str, list["DownloadTask"]]]:
+    """The groups that are shown, each with its downloads in the list's order (the scheduled ones by their time)."""
+    out: dict[str, list] = {key: [] for key, _ in GROUPS}
+    for t in tasks:
+        out[group_of(t)].append(t)
+    out["scheduled"].sort(key=lambda t: t.start_at)
+    return [(key, out[key]) for key, _ in GROUPS if out[key] or key in ALWAYS]
+
+
+def tile_colour(category: str) -> str:
+    return TILES.get(category) or SPARE_TILES[sum(category.encode()) % len(SPARE_TILES)]
+
+
+class Row:
+    """What's drawn of one entry, where."""
+
+    __slots__ = ("kind", "y", "h", "key", "task", "text")
+
+    def __init__(self, kind: str, y: int, h: int, key: str = "", task=None, text: str = ""):
+        self.kind, self.y, self.h, self.key, self.task, self.text = kind, y, h, key, task, text
+
+
+class Banner(tk.Canvas):
+    """What's downloading now, and the speed of the last minutes, as bars."""
+
+    def __init__(self, master, shelf: "Shelf"):
+        self.shelf, self.app, self.theme = shelf, shelf.app, shelf.theme
+        px = self.theme.px
+        super().__init__(master, height=px(150 if self.theme.modern else 128), highlightthickness=0, bd=0, bg=self.theme.c["bg"])
+        self._backdrop: tk.PhotoImage | None = None
+        self._spots: list[tuple[int, int, int, int, Callable, str]] = []  # (x0, y0, x1, y1, what it does, its name)
+        self._hover: Callable | None = None
+        self._drawn = None
+        self.bind("<Configure>", lambda e: self.draw(force=True))
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda e: self._set_hover(None))
+        self.bind("<Button-1>", self._click)
+
+    # ---- what's in it
+
+    def _figures(self) -> tuple:
+        app = self.app
+        history = app.speed_history
+        running = [t for t in app.manager.tasks if group_of(t) == "active"]
+        today = app.manager.usage.between(*(datetime.date.today(),) * 2)[0]
+        return running, (history[-1] if history else 0.0), app.speed_peak, today
+
+    def draw(self, force: bool = False) -> None:
+        running, now, peak, today = self._figures()
+        first = running[0] if running else None
+        state = (self.winfo_width(), self.winfo_height(), tuple(self.app.speed_history)[-120:], peak, today, self._hover, len(running),
+                 first and (first.id, first.downloaded, first.size, first.status, first.speed, first.stopping, first.active_connections),
+                 self.shelf.pictures_version())
+        if state == self._drawn and not force:
+            return
+        self._drawn = state
+        self.delete("all")
+        self._spots = []
+        theme, c, px, f = self.theme, self.theme.c, self.theme.px, self.theme.fonts
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 50:
+            return
+        self.configure(bg=c["bg"])
+        if theme.modern:  # light from the left, as the header's
+            stops = [fx.mix(c["grad_b"], c["bg"], 0.62), fx.mix(c["grad_a"], c["bg"], 0.82), c["bg"]]
+            grad = fx.Gradient(stops)
+            if self._backdrop is None or self._backdrop.width() != w or self._backdrop.height() != h:
+                self._backdrop = fx.photo(self, w, h, [bytes(b for x in range(w) for b in (*map(int, grad.rgb_at(min(1.0, x / (w * 0.55)))), 255))] * h)
+            self.create_image(0, 0, image=self._backdrop, anchor="nw")
+        else:
+            self.create_rectangle(0, 0, w, h, fill=c["surface2"], width=0)
+            self.create_line(0, h - 1, w, h - 1, fill=c["border"])
+        self._graph(w, h)
+        self._stats(w)
+        self._now(first, len(running), h)
+
+    def _graph(self, w: int, h: int) -> None:
+        """The last minutes' speed, a bar a second, on the right: the newest at its right edge."""
+        c, px = self.theme.c, self.theme.px
+        history = list(self.app.speed_history)
+        bar, gap = px(3), px(1)
+        left, right = max(px(560), int(w * 0.46)), w - px(24)
+        n = max(0, (right - left) // (bar + gap))
+        history = history[-n:] if n else []
+        top = max(history, default=0.0) or 1.0
+        base, room = h - px(14), h - px(80)
+        colour = fx.mix(c["grad_c" if self.theme.modern else "accent"], c["bg" if self.theme.modern else "surface2"], 0.5)
+        x = right - len(history) * (bar + gap)
+        for v in history:
+            if v > 0:
+                self.create_rectangle(x, base - max(px(1), room * v / top), x + bar, base, fill=colour, width=0)
+            x += bar + gap
+        if n:
+            self.create_line(left, base, right, base, fill=fx.mix(colour, c["bg" if self.theme.modern else "surface2"], 0.5))
+
+    def _stats(self, w: int) -> None:
+        c, px, f = self.theme.c, self.theme.px, self.theme.fonts
+        running, now, peak, today = self._figures()
+        x = w - px(92)
+        self._button(x + px(48), px(16), px(32), px(32), "settings", "settings", lambda: self.app.settings_dialog())
+        for label, value, colour in ((N_("Today"), human_size(today), c["muted"]), (N_("Peak"), human_speed(peak) or "0 B/s", c["accent"]),
+                                     (N_("Network"), human_speed(now) or "0 B/s", c["grad_c"] if self.theme.modern else c["success"])):
+            x -= px(118)
+            self.create_rectangle(x, px(22), x + px(3), px(36), fill=colour, width=0)
+            self.create_text(x + px(10), px(22), text=i18n.auto(label).upper(), font=f["small_bold"], fill=c["muted"], anchor="nw")
+            self.create_text(x + px(10), px(38), text=value, font=f["bold"], fill=c["text"], anchor="nw")
+
+    def _now(self, t, count: int, h: int) -> None:
+        c, px, f = self.theme.c, self.theme.px, self.theme.fonts
+        x, y = px(24), px(22)
+        if t is None:
+            self.create_text(x, y + px(4), text=tr("Nothing is downloading"), font=f["heading"], fill=c["text"], anchor="nw")
+            waiting = [q for q in self.app.manager.tasks if q.status == Status.QUEUED and not q.start_at]
+            stopped = waiting and not any(self.app.manager.queue_is_running(self.app.manager.queue_of(q)) for q in waiting)
+            text = tr("{n} waiting in the queue", n=len(waiting)) if waiting else tr("Add a link to start.")
+            self.create_text(x, y + px(36), text=text, font=f["base"], fill=c["muted"], anchor="nw")
+            if stopped:
+                self._link(x, y + px(62), tr("Start the queue"), self.app.toggle_queue, "queue")
+            return
+        tw, th = px(160), px(75)
+        self.shelf.draw_tile(self, t, x, y + px(4), tw, th, f["icon_big"])
+        left = x + tw + px(20)
+        room = max(px(200), max(px(560), int(self.winfo_width() * 0.46)) - left - px(24))
+        self.create_text(left, y - px(2), text=self.shelf.fitted(t.filename, room, f["heading"]), font=f["heading"], fill=c["text"],
+                         anchor="nw")
+        p = t.progress or 0.0
+        line = tr("Pausing…") if t.stopping else (f"{p:.0%}" if t.size else human_size(t.downloaded))
+        if t.size:
+            line += " · " + tr("{done} of {size}", done=human_size(t.downloaded), size=human_size(t.size))
+        if t.eta is not None and not t.stopping:
+            line += " · " + tr("{time} left", time=human_duration(t.eta))
+        if count > 1:
+            line += " · " + tr("and {n} more", n=count - 1)
+        self.create_text(left, y + px(30), text=self.shelf.fitted(i18n.auto(line), room, f["small"]), font=f["small"], fill=c["muted"],
+                         anchor="nw")
+        self.shelf.bar(self, left, y + px(56), room - px(48), px(6), p)
+        self.create_text(left, y + px(70), text=self.shelf.connections(t), font=f["small"], fill=c["muted"], anchor="nw")
+        self._button(left + room - px(32), y + px(43), px(32), px(32), "pause", "pause", lambda t=t: self.app.pause([t]))
+
+    def _button(self, x, y, w, h, glyph, name, run) -> None:
+        c, f = self.theme.c, self.theme.fonts
+        lit = self._hover == run
+        fill = c["hover"] if lit else (fx.mix(c["surface2"], c["bg"], 0.2) if self.theme.modern else c["surface"])
+        self.shelf.box(self, x, y, w, h, fill, c["border"])
+        self.create_text(x + w / 2, y + h / 2, text=self.theme.glyph(glyph), font=f["icon_small"], fill=c["text"])
+        self._spots.append((x, y, x + w, y + h, run, name))
+
+    def _link(self, x, y, text, run, name) -> None:
+        f, c = self.theme.fonts, self.theme.c
+        item = self.create_text(x, y, text=text, font=f["bold"], fill=c.get("link", c["accent"]), anchor="nw")
+        x0, y0, x1, y1 = self.bbox(item)
+        self._spots.append((x0, y0, x1, y1, run, name))
+
+    # ---- the mouse
+
+    def _at(self, x, y) -> Callable | None:
+        return next((run for x0, y0, x1, y1, run, _ in self._spots if x0 <= x <= x1 and y0 <= y <= y1), None)
+
+    def _motion(self, e):
+        self._set_hover(self._at(e.x, e.y))
+
+    def _set_hover(self, run):
+        if run is not self._hover:
+            self._hover = run
+            self.configure(cursor="hand2" if run else "")
+            self.draw(force=True)
+
+    def _click(self, e):
+        run = self._at(e.x, e.y)
+        if run is not None:
+            run()
+            self.after(10, lambda: self.winfo_exists() and self.draw(force=True))
+
+
+class Shelf(ttk.Frame):
+    def __init__(self, master, app: "App"):
+        super().__init__(master)
+        self.app, self.theme = app, app.theme
+        px, c = self.theme.px, self.theme.c
+        self.rowconfigure(1, weight=1)
+        self.columnconfigure(0, weight=1)
+        self.banner = Banner(self, self)
+        self.banner.grid(row=0, column=0, columnspan=2, sticky="we")
+        self.canvas = tk.Canvas(self, highlightthickness=0, bd=0, bg=c["surface"], takefocus=1, yscrollincrement=px(12))
+        self.canvas.grid(row=1, column=0, sticky="nsew")
+        self.canvas.said_now = self.said_now
+        self.bar_widget = ttk.Scrollbar(self, orient="vertical", command=self._scroll)
+        self.rows: list[Row] = []
+        self.order: list[str] = []  # the downloads' ids, as shown
+        self.height = 0
+        self._tiles: dict[tuple, tk.PhotoImage] = {}
+        self._boxes: dict[tuple, tk.PhotoImage] = {}
+        self._pictures: collections.OrderedDict[tuple, tk.PhotoImage] = collections.OrderedDict()  # (id, w, h, r, png's hash)
+        self._spots: list[tuple[int, int, int, int, str, str]] = []  # (x0, y0, x1, y1, what, id)
+        self._hover: str | None = None  # a row's id
+        self._hover_spot: tuple | None = None
+        self._drawn = None
+        self._anchor: str | None = None
+        self._drag: dict | None = None
+        self._glows: dict[str, tuple[str, float]] = {}
+        self.name_font = tkfont.Font(self, family=self.theme.fonts["base"].actual("family"),
+                                     size=-px(16) if self.theme.modern else -px(14))
+        self.empty: tuple | None = None  # (title, text, action) while nothing is shown
+        cv = self.canvas
+        cv.bind("<Configure>", lambda e: self.draw(force=True))
+        for sequence, run in (("<MouseWheel>", self._wheel), ("<Motion>", self._motion), ("<Leave>", lambda e: self._set_hover(None, None)),
+                              ("<ButtonPress-1>", self._press), ("<B1-Motion>", self._dragging), ("<ButtonRelease-1>", self._release),
+                              ("<Double-Button-1>", self._double), ("<Button-3>", self._menu), ("<FocusIn>", lambda e: self.draw(force=True)),
+                              ("<FocusOut>", lambda e: self.draw(force=True)), ("<Up>", lambda e: self._step(-1, e)),
+                              ("<Down>", lambda e: self._step(1, e)), ("<Shift-Up>", lambda e: self._step(-1, e, True)),
+                              ("<Shift-Down>", lambda e: self._step(1, e, True)), ("<Home>", lambda e: self._step(-10 ** 6, e)),
+                              ("<End>", lambda e: self._step(10 ** 6, e)), ("<Prior>", lambda e: self._step(-8, e)),
+                              ("<Next>", lambda e: self._step(8, e)), ("<space>", lambda e: self._main_action()),
+                              ("<App>", self._key_menu), ("<Shift-F10>", self._key_menu), ("<Escape>", lambda e: self._cancel_drag())):
+            cv.bind(sequence, run)
+        self.theme.on_change(self._recolour)
+        self.bind("<Destroy>", lambda e: e.widget is self and self.theme.off_change(self._recolour))
+
+    # ---- what's shown
+
+    def _recolour(self):
+        self._tiles.clear()
+        self._boxes.clear()
+        self.canvas.configure(bg=self.theme.c["surface"])
+        self.banner.draw(force=True)
+        self.draw(force=True)
+
+    def refresh(self, tasks: list["DownloadTask"], empty: tuple | None) -> None:
+        """The downloads as the list shows them (already filtered and sorted), and what to say if there are none."""
+        px = self.theme.px
+        self.empty = empty
+        rows, y, order = [], px(8), []
+        if not tasks and empty is not None:
+            rows.append(Row("empty", y, px(220)))
+            y += px(220)
+        else:
+            for key, group in sections(tasks):
+                rows.append(Row("head", y, px(58), key, text=str(len(group))))
+                y += px(58)
+                if not group:
+                    rows.append(Row("note", y, px(46), key))
+                    y += px(46)
+                for t in group:
+                    rows.append(Row("task", y, px(84), key, t))
+                    order.append(t.id)
+                    y += px(84)
+                y += px(14)
+        self.rows, self.order, self.height = rows, order, y + px(24)
+        self.canvas.configure(scrollregion=(0, 0, 1, self.height))
+        self._scrollbar()
+        self.banner.draw()
+        self.draw()
+
+    def _scrollbar(self) -> None:
+        if self.height > self.canvas.winfo_height() > 1:
+            self.bar_widget.grid(row=1, column=1, sticky="ns")
+        else:
+            self.bar_widget.grid_remove()
+            self.canvas.yview_moveto(0)
+
+    def _scroll(self, *args):
+        self.canvas.yview(*args)
+        self.draw(force=True)
+
+    def _wheel(self, e):
+        if self.height > self.canvas.winfo_height():
+            self.canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+            self.draw(force=True)
+        return "break"
+
+    def _row_state(self, t) -> tuple:
+        return (t.id, t.filename, t.status, t.size, t.downloaded, round(t.speed, -3), t.error, t.start_at, t.priority, tuple(t.tags),
+                t.stopping, t.completed_at, t.retry_at is not None, t.active_connections)
+
+    def draw(self, force: bool = False) -> None:
+        cv = self.canvas
+        w, h = cv.winfo_width(), cv.winfo_height()
+        if w < 50:
+            return
+        top = cv.canvasy(0)
+        seen = [r for r in self.rows if r.y + r.h >= top and r.y <= top + h]
+        selection = tuple(self.app.tree.selection())
+        state = (w, h, top, selection, self.app.tree.focus(), self._hover, self._hover_spot, self.focus_get() is cv,
+                 tuple((r.kind, r.key, r.text, r.y, self._row_state(r.task) if r.task else None) for r in seen),
+                 tuple(sorted(self._glows)), self._drag and self._drag.get("before"), self.empty, self.pictures_version())
+        if state == self._drawn and not force:
+            return
+        self._drawn = state
+        cv.delete("all")
+        self._spots = []
+        bar = self.bar_widget.set
+        self.bar_widget.configure(command=self._scroll)
+        first, last = cv.yview()
+        bar(first, last)
+        for r in seen:
+            if r.kind == "head":
+                self._draw_head(r, w)
+            elif r.kind == "note":
+                self._draw_note(r)
+            elif r.kind == "task":
+                self._draw_task(r, w, r.task.id in selection)
+            else:
+                self._draw_empty(r, w)
+        if self._drag and self._drag.get("line") is not None:
+            y = self._drag["line"]
+            cv.create_line(px := self.theme.px(24), y, w - px, y, fill=self.theme.c["accent"], width=self.theme.px(2))
+
+    # ---- drawing
+
+    def box(self, canvas, x, y, w, h, fill, border=None):
+        """A rounded box in the modern look, a square one in the legacy look."""
+        if not self.theme.modern:
+            return canvas.create_rectangle(x, y, x + w, y + h, fill=fill, outline=border or fill)
+        key = (round(w), round(h), fill, border)
+        pic = self._boxes.get(key)
+        if pic is None:
+            pic = self._boxes[key] = fx.rounded_image(canvas, round(w), round(h), self.theme.px(6), fill, border=border)
+        return canvas.create_image(x, y, image=pic, anchor="nw")
+
+    def bar(self, canvas, x, y, w, h, fraction: float) -> None:
+        c = self.theme.c
+        track = c.get("track", c["border"])
+        done = max(0.0, min(1.0, fraction))
+        if self.theme.modern:
+            self.box(canvas, x, y, w, h, track)
+            if done > 0:
+                key = ("bar", round(w * done), round(h))
+                pic = self._boxes.get(key)
+                if pic is None:
+                    pic = self._boxes[key] = fx.rounded_image(canvas, max(h, round(w * done)), round(h), h / 2,
+                                                              fx.Gradient([c["grad_a"], c["grad_b"], c["grad_c"]]))
+                canvas.create_image(x, y, image=pic, anchor="nw")
+        else:
+            canvas.create_rectangle(x, y, x + w, y + h, fill=track, width=0)
+            if done > 0:
+                canvas.create_rectangle(x, y, x + w * done, y + h, fill=c["accent"], width=0)
+
+    def tile(self, t, w: int, h: int) -> tk.PhotoImage:
+        """A download's picture: its category's colour, with its icon and its file's ending."""
+        modern = self.theme.modern
+        colour = tile_colour(t.category)
+        key = (colour, w, h, modern)
+        pic = self._tiles.get(key)
+        if pic is None:
+            fill = fx.Gradient([fx.mix(colour, "#ffffff", 0.18), fx.mix(colour, "#000000", 0.35)]) if modern else colour
+            pic = self._tiles[key] = fx.rounded_image(self.canvas, w, h, self.theme.px(6) if modern else 0.01, fill)
+        return pic
+
+    @staticmethod
+    def connections(t) -> str:
+        """How many connections it has now, as said under its progress bar."""
+        if t.stopping:
+            return ""
+        n = t.active_connections
+        if not n:
+            return tr("Connecting…") if t.status == Status.CONNECTING else ""
+        return ntr("{n} connection", "{n} connections", n)
+
+    def fitted(self, text: str, width: int, font) -> str:
+        if font.measure(text) <= width:
+            return text
+        while text and font.measure(text + "…") > width:
+            text = text[:-1]
+        return text + "…"
+
+    def pictures_version(self) -> int:
+        pictures = getattr(self.app.manager, "pictures", None)
+        return pictures.version if pictures is not None else 0
+
+    def picture(self, t, w: int, h: int) -> tuple[tk.PhotoImage, bool] | None:
+        """Its own picture (see pictures.py), made for Tk, and whether it's an icon; or None (the tile has its category's)."""
+        pictures = getattr(self.app.manager, "pictures", None)
+        if pictures is None:
+            return None
+        r = self.theme.px(6) if self.theme.modern else 0
+        got = pictures.get(t, w, h, r)
+        if got is None:
+            return None
+        data, icon = got
+        key = (t.id, w, h, r, hash(data))
+        pic = self._pictures.get(key)
+        if pic is None:
+            try:
+                pic = tk.PhotoImage(master=self.canvas, data=base64.b64encode(data).decode("ascii"), format="png")
+            except tk.TclError:
+                return None
+            self._pictures[key] = pic
+            while len(self._pictures) > PICTURES_AT_HAND:
+                self._pictures.popitem(last=False)
+        else:
+            self._pictures.move_to_end(key)
+        return pic, icon
+
+    def draw_tile(self, cv, t, x, y, w, h, icon_font=None) -> None:
+        f, px = self.theme.fonts, self.theme.px
+        w, h = round(w), round(h)
+        own = self.picture(t, w, h)
+        ext = split_ext(t.filename)[1].lstrip(".").upper()[:5]
+        if own is not None and not own[1]:  # (a picture of it: its ending on a dark mark in its corner)
+            cv.create_image(x, y, image=own[0], anchor="nw")
+            if ext:
+                tw, th = f["small_bold"].measure(ext) + px(10), f["small_bold"].metrics("linespace") + px(2)
+                key = ("mark", tw, th, self.theme.modern)
+                mark = self._boxes.get(key)
+                if mark is None:
+                    mark = self._boxes[key] = fx.rounded_image(cv, tw, th, px(4) if self.theme.modern else 0.01, "#111418")
+                cv.create_image(x + w - px(4), y + h - px(4), image=mark, anchor="se")
+                cv.create_text(x + w - px(4) - tw / 2, y + h - px(4) - th / 2, text=ext, font=f["small_bold"], fill="#ffffff")
+            return
+        cv.create_image(x, y, image=self.tile(t, w, h), anchor="nw")
+        if own is not None:  # (its icon, in place of its category's)
+            cv.create_image(x, y - px(4), image=own[0], anchor="nw")
+        else:
+            cv.create_text(x + w / 2, y + h / 2 - px(4), text=self.theme.glyph(CATEGORY_GLYPHS.get(t.category, "page")),
+                           font=icon_font or f["icon"], fill="#ffffff")
+        if ext:
+            cv.create_text(x + w - px(6), y + h - px(4), text=ext, font=f["small_bold"], fill="#ffffff", anchor="se")
+
+    def _draw_head(self, r: Row, w: int) -> None:
+        cv, c, f, px = self.canvas, self.theme.c, self.theme.fonts, self.theme.px
+        group = dict(GROUPS)[r.key]
+        title = tr(group)
+        mid = r.y + px(32)
+        item = cv.create_text(px(24), mid, text=title, font=f["heading"], fill=c["text"], anchor="w")
+        x = cv.bbox(item)[2] + px(8)
+        item = cv.create_text(x, mid, text=f"({r.text})", font=f["base"], fill=c["muted"], anchor="w")
+        x = cv.bbox(item)[2] + px(12)
+        right = w - px(24)
+        if r.key == "done":
+            right = self._wide(right, mid, tr("Clear all"), "clear", "", c["surface2"], c["text"])
+        elif r.key == "next":
+            running = self.app.manager.queue_is_running()
+            text = tr("Queue running") if running else tr("Queue stopped · Start it")
+            item = cv.create_text(right, mid, text=text, font=f["small"], fill=c["muted"] if running else c.get("link", c["accent"]),
+                                  anchor="e")
+            x0, y0, x1, y1 = cv.bbox(item)
+            self._spots.append((x0, y0, x1, y1, "queue", ""))
+            right = x0 - px(12)
+        if right > x:
+            cv.create_line(x, mid, right, mid, fill=c["border"])
+
+    def _wide(self, right, mid, text, what, tid, fill, ink) -> int:
+        """A button with words, its right edge at `right`; gives its left edge."""
+        cv, px, f = self.canvas, self.theme.px, self.theme.fonts
+        w = max(px(110), f["bold"].measure(text) + px(32))
+        h = px(34)
+        lit = self._hover_spot == (what, tid)
+        self.box(cv, right - w, mid - h / 2, w, h, fx.mix(fill, "#ffffff", 0.08) if lit else fill)
+        cv.create_text(right - w / 2, mid, text=text, font=f["bold"], fill=ink)
+        self._spots.append((right - w, mid - h / 2, right, mid + h / 2, what, tid))
+        return right - w
+
+    def _draw_note(self, r: Row) -> None:
+        c, f, px = self.theme.c, self.theme.fonts, self.theme.px
+        self.canvas.create_text(px(38), r.y + px(14), text=tr("There's nothing waiting in the queue"), font=f["base"], fill=c["muted"],
+                                anchor="nw")
+
+    def _draw_empty(self, r: Row, w: int) -> None:
+        cv, c, f, px = self.canvas, self.theme.c, self.theme.fonts, self.theme.px
+        title, text, action = self.empty
+        cv.create_text(w / 2, r.y + px(70), text=title, font=f["heading"], fill=c["text"])
+        cv.create_text(w / 2, r.y + px(104), text=text, font=f["base"], fill=c["muted"], width=px(420), justify="center")
+        if action is not None:
+            self._wide(w / 2 + max(px(110), f["bold"].measure(action[0]) + px(32)) / 2, r.y + px(150), action[0], "empty", "",
+                       c["accent"], "#ffffff")
+
+    def _status(self, t, key: str) -> tuple[str, str]:
+        """(what's said at the right, in which colour)"""
+        c = self.theme.c
+        app = self.app
+        if key == "active":
+            if t.stopping:
+                return tr("Pausing…"), c["muted"]
+            parts = [human_speed(t.speed)] if t.speed else []
+            if t.eta is not None:
+                parts.append(tr("{time} left", time=human_duration(t.eta)))
+            if t.retry_at is not None:
+                return i18n.auto(app.status_text(t)), c["warning"]
+            return (" · ".join(parts) or i18n.auto(app.status_text(t))), c["muted"]
+        if key == "scheduled":
+            when = datetime.datetime.fromtimestamp(t.start_at)
+            today = datetime.date.today()
+            day = tr("Today") if when.date() == today else tr("Tomorrow") if when.date() == today + datetime.timedelta(days=1) else \
+                dates.on_day(when.date())
+            hour = app._when(t.start_at).split(" ", 1)[-1] if when.date() == today else f"{when:%H:%M}"
+            return f"{day} {hour}", c["muted"]
+        if key == "next":
+            queue = app.manager.queue_of(t)
+            return (app.manager.queue_name(queue) if app.settings.queues and queue else tr("Queued")), c["muted"]
+        if key == "paused":
+            p = t.progress
+            return (tr("Paused") + (f" · {p:.0%}" if p else "")), c["muted"]
+        if key == "failed":
+            return i18n.auto(t.error or tr("Failed")), c["danger"]
+        return (app._when(t.completed_at) if t.completed_at else tr("Completed")), c["muted"]
+
+    def _draw_task(self, r: Row, w: int, selected: bool) -> None:
+        cv, c, f, px = self.canvas, self.theme.c, self.theme.fonts, self.theme.px
+        t, y, h = r.task, r.y, r.h
+        hovered = self._hover == t.id
+        glow = self._glows.get(t.id)
+        if selected or hovered or glow:
+            fill = c["select"] if selected else c["hover"]
+            if glow:
+                fill = fx.mix(fill if (selected or hovered) else c["surface"], glow[0], glow[1])
+            cv.create_rectangle(px(12), y + px(2), w - px(12), y + h - px(2), fill=fill, width=0)
+        if self.app.tree.focus() == t.id and self.focus_get() is self.canvas:
+            cv.create_rectangle(px(12), y + px(2), w - px(12), y + h - px(2), outline=c["focus"] if "focus" in c else c["accent"],
+                                width=px(3) if self.app.settings.strong_focus else max(1, px(1)))
+        tw, th = px(126), px(60)
+        self.draw_tile(cv, t, px(24), y + (h - th) / 2, tw, th)
+        left = px(24) + tw + px(18)
+        button_w = px(36) if r.key != "done" else max(px(110), f["bold"].measure(tr("Open")) + px(32))
+        status, ink = self._status(t, r.key)
+        status = status.upper() if r.key in ("scheduled", "done", "next", "paused") else status
+        status_w = min(px(380), f["small_bold"].measure(status) + px(4))
+        right = w - px(24) - button_w - px(20)
+        name_w = max(px(80), right - status_w - px(24) - left)
+        cv.create_text(left, y + px(26), text=self.fitted(t.filename, name_w, self.name_font), font=self.name_font, fill=c["text"],
+                       anchor="w")
+        size = human_size(t.size) if t.size else human_size(t.downloaded) if t.downloaded else ""
+        x = left
+        if size:
+            item = cv.create_text(x, y + px(52), text=size, font=f["small_bold"], fill=c["muted"], anchor="w")
+            x = cv.bbox(item)[2] + px(12)
+        if r.key == "active":
+            self.bar(cv, x, y + px(49), min(px(240), max(px(60), name_w - (x - left))), px(6), t.progress or 0.0)
+            cv.create_text(x, y + px(68), text=self.connections(t), font=f["small"], fill=c["muted"], anchor="w")
+        else:
+            link = (tr("Show in folder"), "folder") if r.key == "done" else (tr("Details"), "details") if r.key == "failed" else None
+            for tag in t.tags[:3]:
+                item = cv.create_text(x, y + px(52), text="#" + tag, font=f["small_bold"], fill=c.get("link", c["accent"]), anchor="w")
+                x = cv.bbox(item)[2] + px(10)
+            if link is not None:
+                item = cv.create_text(x, y + px(52), text=link[0].upper(), font=f["small_bold"], fill=c.get("link", c["accent"]), anchor="w")
+                x0, y0, x1, y1 = cv.bbox(item)
+                self._spots.append((x0, y0 - px(4), x1, y1 + px(4), link[1], t.id))
+        cv.create_text(right, y + h / 2, text=self.fitted(status, status_w, f["small_bold"]), font=f["small_bold"], fill=ink, anchor="e")
+        if hovered and r.key == "next" and self.app.sort_key is None:  # (the handle to drag it by)
+            cv.create_text(w / 2, y + h / 2, text="≡", font=f["heading"], fill=c["faint"])
+            self._spots.append((w / 2 - px(16), y, w / 2 + px(16), y + h, "handle", t.id))
+        bx, by = w - px(24) - button_w, y + (h - px(36)) / 2
+        if r.key == "done":
+            there = t.file_complete or t.status == Status.COMPLETED
+            green, ink = c["success"], "#06221a" if self.theme.dark else "#ffffff"
+            self._wide(w - px(24), y + h / 2, tr("Open") if there else tr("Gone"), "open" if there else "", t.id,
+                       green if there else c["surface2"], ink if there else c["muted"])
+            return
+        glyph, what = {"active": ("pause", "pause"), "next": ("download", "start"), "scheduled": ("download", "start"),
+                       "paused": ("play", "resume"), "failed": ("refresh", "resume")}[r.key]
+        lit = self._hover_spot == (what, t.id)
+        self.box(cv, bx, by, button_w, px(36), c["hover"] if lit else c["surface2"], c["border"])
+        cv.create_text(bx + button_w / 2, by + px(18), text=self.theme.glyph(glyph), font=f["icon_small"], fill=c["text"])
+        self._spots.append((bx, by, bx + button_w, by + px(36), what, t.id))
+
+    # ---- the mouse
+
+    def _hit(self, e) -> tuple[Row | None, tuple | None]:
+        x, y = self.canvas.canvasx(e.x), self.canvas.canvasy(e.y)
+        spot = next(((what, tid) for x0, y0, x1, y1, what, tid in self._spots if x0 <= x <= x1 and y0 <= y <= y1 and what), None)
+        row = next((r for r in self.rows if r.kind == "task" and r.y <= y < r.y + r.h), None)
+        return row, spot
+
+    def _motion(self, e):
+        if self._drag is not None:
+            return
+        row, spot = self._hit(e)
+        self._set_hover(row.task.id if row else None, spot)
+
+    def _set_hover(self, tid, spot):
+        if (tid, spot) != (self._hover, self._hover_spot):
+            self._hover, self._hover_spot = tid, spot
+            self.canvas.configure(cursor="hand2" if spot else "")
+            self.draw()
+
+    def _press(self, e):
+        self.canvas.focus_set()
+        row, spot = self._hit(e)
+        if spot is not None and spot[0] == "handle":
+            self._choose(row.task.id, e)
+            self._drag = {"id": spot[1], "y": e.y, "before": None, "line": None}
+            return
+        if spot is not None:
+            self._act(*spot)
+            return
+        if row is None:
+            if not e.state & 0x4:
+                self.app.tree.selection_set(())
+                self._changed()
+            return
+        self._choose(row.task.id, e)
+
+    def _choose(self, tid: str, e=None) -> None:
+        tree = self.app.tree
+        ctrl, shift = bool(e and e.state & 0x4), bool(e and e.state & 0x1)
+        if shift and self._anchor in self.order:
+            a, b = sorted((self.order.index(self._anchor), self.order.index(tid)))
+            tree.selection_set(self.order[a:b + 1])
+        elif ctrl:
+            tree.selection_toggle(tid)
+            self._anchor = tid
+        else:
+            tree.selection_set(tid)
+            self._anchor = tid
+        tree.focus(tid)
+        self._changed()
+
+    def _changed(self):
+        self.draw()
+        self.canvas.event_generate("<<TreeviewSelect>>")
+        self.app.update_details(force=True)
+        self.app._update_toolbar()
+
+    def _dragging(self, e):
+        d = self._drag
+        if d is None:
+            return
+        y = self.canvas.canvasy(e.y)
+        nexts = [r for r in self.rows if r.kind == "task" and r.key == "next"]
+        if not nexts:
+            return
+        target = next((r for r in nexts if y < r.y + r.h / 2), None)
+        d["before"] = target.task.id if target else None
+        d["line"] = target.y if target else nexts[-1].y + nexts[-1].h
+        self.draw()
+
+    def _release(self, e):
+        d, self._drag = self._drag, None
+        if d is None or d.get("line") is None:
+            self.draw()
+            return
+        if d["before"] != d["id"]:
+            self.app._rows_dropped([d["id"]], d["before"])
+        self.draw(force=True)
+
+    def _cancel_drag(self):
+        if self._drag is not None:
+            self._drag = None
+            self.draw(force=True)
+
+    def _double(self, e):
+        row, spot = self._hit(e)
+        if row is not None and spot is None:
+            self._choose(row.task.id)
+            self.app.activate(row.task)
+
+    def _menu(self, e):
+        row, _ = self._hit(e)
+        if row is not None and row.task.id not in self.app.tree.selection():
+            self._choose(row.task.id)
+        self.app.task_menu(e.x_root, e.y_root)
+
+    def _key_menu(self, e):
+        at = self.app.tree.focus()
+        r = next((r for r in self.rows if r.task is not None and r.task.id == at), None)
+        y = (r.y - self.canvas.canvasy(0) + r.h / 2) if r else 20
+        self.app.task_menu(self.canvas.winfo_rootx() + self.theme.px(200), self.canvas.winfo_rooty() + int(y))
+        return "break"
+
+    def _act(self, what: str, tid: str) -> None:
+        app = self.app
+        t = app.manager.get(tid) if tid else None
+        if what == "queue":
+            app.toggle_queue()
+        elif what == "clear":
+            app.clear_completed()
+        elif what == "empty" and self.empty and self.empty[2]:
+            self.empty[2][1]()
+        elif t is not None:
+            self._choose(tid)
+            if what == "pause":
+                app.pause([t])
+            elif what in ("start", "resume"):
+                app.resume_selected()
+            elif what == "open":
+                app.open_selected()
+            elif what == "folder":
+                app.open_folder_selected()
+            elif what == "details":
+                app.properties_selected()
+        app.refresh()
+
+    def _main_action(self):
+        tasks = self.app.selected_tasks()
+        if len(tasks) == 1:
+            row = next((r for r in self.rows if r.task is tasks[0]), None)
+            if row is not None:
+                what = {"active": "pause", "next": "start", "scheduled": "start", "paused": "resume", "failed": "resume",
+                        "done": "open"}[row.key]
+                self._act(what, tasks[0].id)
+        return "break"
+
+    # ---- the keyboard
+
+    def _step(self, by: int, e, extend: bool = False):
+        if not self.order:
+            return "break"
+        tree = self.app.tree
+        at = tree.focus()
+        i = self.order.index(at) if at in self.order else (-1 if by > 0 else len(self.order))
+        tid = self.order[max(0, min(len(self.order) - 1, i + by))]
+        if extend:
+            self._anchor = self._anchor if self._anchor in self.order else at or tid
+            a, b = sorted((self.order.index(self._anchor), self.order.index(tid)))
+            tree.selection_set(self.order[a:b + 1])
+            tree.focus(tid)
+            self._changed()
+        else:
+            self._choose(tid)
+        self.show(tid)
+        return "break"
+
+    def show(self, tid: str) -> None:
+        """Scroll so its row can be seen."""
+        r = next((r for r in self.rows if r.task is not None and r.task.id == tid), None)
+        cv = self.canvas
+        if r is None or self.height <= cv.winfo_height():
+            return
+        top, h = cv.canvasy(0), cv.winfo_height()
+        if r.y < top:
+            cv.yview_moveto(max(0, r.y - self.theme.px(60)) / self.height)
+        elif r.y + r.h > top + h:
+            cv.yview_moveto((r.y + r.h - h + self.theme.px(8)) / self.height)
+        self.draw(force=True)
+
+    def glow(self, tid: str, colour: str) -> None:
+        """Something happened to it: its row lights up for a moment."""
+        clock = self.app.clock
+        key = (self, "glow", tid)
+
+        def step(t):
+            self._glows[tid] = (colour, 0.35 * (1 - t))
+            self.draw()
+
+        def done():
+            self._glows.pop(tid, None)
+            if self.winfo_exists():
+                self.draw()
+
+        if clock.enabled:
+            clock.tween(key, 1100, step, done)
+
+    # ---- what screen readers are told (see reader.py)
+
+    def said_now(self):
+        from . import reader
+
+        tree = self.app.tree
+        at = tree.focus() if tree.focus() in self.order else None
+        if at is None:
+            n = len(self.order)
+            return reader.Said(reader.LIST, tr("Downloads"), ntr("{n} download", "{n} downloads", n) if n else tr("empty"),
+                               reader.FOCUSABLE)
+        t = self.app.manager.get(at)
+        row = next(r for r in self.rows if r.task is t)
+        status, _ = self._status(t, row.key)
+        group = dict(GROUPS)[row.key]
+        name = ", ".join(x for x in (t.filename, tr(group), human_size(t.size) if t.size else "", status) if x)
+        place = tr("{n} of {count}", n=self.order.index(at) + 1, count=len(self.order))
+        return reader.Said(reader.ITEM, name, place, reader.FOCUSABLE | reader.SELECTABLE |
+                           (reader.SELECTED if at in tree.selection() else 0))

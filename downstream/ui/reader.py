@@ -136,6 +136,9 @@ def describe(w: tk.Misc) -> Said | None:
 
 
 def _describe(w) -> Said | None:
+    own = getattr(w, "said_now", None)
+    if callable(own):  # (a view that says what it is itself)
+        return own()
     off = UNAVAILABLE if _disabled(w) else FOCUSABLE
     why = getattr(w, "why", None) if off == UNAVAILABLE else None
     why = i18n.auto(why() if callable(why) else why) if why else ""

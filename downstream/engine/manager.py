@@ -25,6 +25,7 @@ from ..winapi import protect_secret, unprotect_secret
 from .. import power
 from . import extract, http, streams, sums
 from ..history import History
+from ..pictures import Pictures
 from .http import TransportOptions
 from .ratelimit import RateLimiter
 from .task import ACTIVE_STATUSES, WHEN_DONE, DownloadTask, Status
@@ -155,6 +156,7 @@ class DownloadManager:
         self.capped = False  # the data cap is reached: the queue waits for the next day or month
         self.sums = sums.Finder()
         self.history = History(Path(state_path).parent / "history")
+        self.pictures = Pictures(self, Path(state_path).parent / "pictures")
         self.yielding = ""  # why the downloads go slower meanwhile: "screen" or "others"
         self._flow_seen: tuple[float, int, int] | None = None  # (when, bytes by every program, bytes of ours)
         self._others: list[float] = []  # what other programs have received lately, in bytes a second
@@ -253,6 +255,7 @@ class DownloadManager:
         self.save()
         http.POOL.close_all()  # the kept-alive connections
         self.previews.tidy(force=True)
+        self.pictures.close()
 
     # ------------------------------------------------------------------ helpers used by tasks
 
@@ -544,6 +547,9 @@ class DownloadManager:
     def _clear_away(self, gone: "Removal", wait: bool = False) -> None:
         tasks = [t for _, t, _ in gone.tasks]
         self._leftovers += [p for t in tasks for p in (t.part_path, t.pieces_folder)]
+
+        for t in tasks:
+            self.pictures.forget(t.id)
 
         def clear():
             for t in tasks:

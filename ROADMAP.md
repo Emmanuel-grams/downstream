@@ -15,8 +15,6 @@ sites. Rough sizes from the planning list.
   Tk 9 draws and scales differently, so both looks need going over.
 - **Screen readers, further:** since 1.30 the controls are annotated (`ui/reader.py`), which is checked through UI Automation but not
   by someone who uses a screen reader. Reading fields letter by letter, and lists as tables, would need a provider of our own.
-- **A licence:** there's no LICENSE file, so nobody may copy or change the code without asking. winget and Scoop ask for one's name
-  (`tools/packages.py`, LICENSE_NAME).
 - **winget:** `packaging/winget` is ready to propose to microsoft/winget-pkgs.
 - **BitTorrent** and **remote control** (from a phone or another PC) were left out on purpose.
 - **File-host pages** (the "wait 30 seconds, then download" sites): needs trying on real sites, one by one.

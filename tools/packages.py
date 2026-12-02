@@ -7,8 +7,7 @@ Nothing is sent anywhere. Scoop can install straight from the file in this repos
 proposed to microsoft/winget-pkgs (a pull request there, which Microsoft checks), once the release is on GitHub: `winget validate
 --manifest packaging/winget/<version>` first, then `wingetcreate submit` or a pull request by hand.
 
-LICENSE_NAME is what both call Downstream's licence. There's no LICENSE file yet, so nobody may copy or change it without asking:
-change the name here when there is one.
+LICENSE_NAME is what both call Downstream's licence (see LICENSE).
 """
 
 from __future__ import annotations
@@ -27,7 +26,7 @@ from downstream import VERSION  # noqa: E402
 REPO = "Emmanuel-grams/downstream"
 PACKAGE = "Emmanuel-grams.Downstream"
 PAGE = f"https://github.com/{REPO}"
-LICENSE_NAME = "Proprietary (freeware)"
+LICENSE_NAME = "GPL-3.0-only"
 ABOUT = "A download manager with parallel connections, pause and resume, queues with schedules, and signed updates"
 LONG = ("Downstream splits each file across several connections, pauses and resumes (also after a restart), and runs queues on schedules. It "
         "downloads http, https, ftp and sftp files, finished unprotected streams, podcasts and other feeds, checks files with their checksums, "
@@ -91,6 +90,8 @@ PublisherSupportUrl: {PAGE}/issues
 PackageName: Downstream
 PackageUrl: {PAGE}
 License: {LICENSE_NAME}
+LicenseUrl: {PAGE}/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Emmanuel-grams
 ShortDescription: {ABOUT}
 Description: {LONG}
 Tags:
@@ -110,7 +111,7 @@ def scoop(version: str, portable: str) -> dict:
     """Scoop's manifest, of the portable file (Scoop puts programs in its own folder)."""
     return {
         "version": version, "description": ABOUT, "homepage": PAGE,
-        "license": {"identifier": "Freeware" if "freeware" in LICENSE_NAME.lower() else LICENSE_NAME},
+        "license": {"identifier": LICENSE_NAME, "url": f"{PAGE}/blob/main/LICENSE"},
         "architecture": {"64bit": {"url": f"{PAGE}/releases/download/v{version}/Downstream.exe", "hash": portable.lower()}},
         "bin": "Downstream.exe", "shortcuts": [["Downstream.exe", "Downstream"]],
         "notes": "Downstream's own update check works in this copy too; `scoop update downstream` does the same.",

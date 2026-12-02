@@ -233,6 +233,14 @@ switch between them.
   Addresses other than web and FTP ones (such as magnet links) are passed over.
 
 **Organising**
+- **The downloads page** (the usual view since 1.31): what's downloading now is at the top, with a graph of the last minutes' speed,
+  the speed now and at its best, and what's come in today. Below it the downloads are in sections, as game stores' download pages
+  have them: Downloading, Up next, Scheduled, Paused, Failed and Completed. Each row has a picture, its name and size, what it's
+  doing, and a button for what comes next: pause, start now, resume, try again, or open. The picture is the finished file's own
+  (Windows' thumbnail of a picture, video, song or document, or a program's icon), or else the one the page it came from shows when it's
+  shared, or a podcast's artwork; without one, it's a tile in its category's colour. Drag a row in Up next
+  by its handle to put it elsewhere in the queue; right-click a row for everything else, or use the keys as in the list.
+  **View > Show downloads as** switches to the list with columns and the details pane, as before.
 - **Undo a removal** (Ctrl+Z, or Downloads > Undo): what's removed from the list can be put back for 10 minutes, and goes on
   from where it was. Its unfinished part is kept that long, then deleted. Deleted files go to the Recycle Bin (Settings >
   Downloads).
@@ -552,6 +560,13 @@ Unfinished downloads sit next to their final name as `name.ext.dspart`.
 - **Private requests** send no cookies from your browser, saved logins, referring page, or headers that tell one
   browser from another, and give the browser name that every Tor Browser gives. What you type for a download is
   still sent.
+- **Pictures of downloads:** for a download's picture, Downstream reads the start of the page it came from (up to its
+  `<body>`, at most 1.5 MB) and fetches the picture that page names for sharing (at most 6 MB), or a feed's artwork. It
+  goes the same way as the download (Tor, proxy or the one connection), sends no cookies, and never asks local addresses
+  for a site on the internet. It isn't done while requests are private, or at all if you turn it off (Settings >
+  Appearance). A finished file's own picture comes from Windows, with nothing sent. Pictures are read by a second
+  Downstream process, so one that's broken can't take the window with it, and kept encrypted for your Windows account
+  until the download is removed.
 - What this can't hide: that you're signed in, if you type a login; that it's a download manager (the way a secure
   connection is set up differs from a browser's); and anything from whoever runs the VPN or proxy, who sees your
   address and which sites you use.
@@ -652,7 +667,7 @@ python -m tools.testing
 It runs them all, and the ones that fail once more on their own (a few time animations, which a busy PC can't keep up with). GitHub
 runs the same for every push (`.github/workflows/tests.yml`).
 
-There are 801 tests. Most run against a local test server that imitates difficult servers: no
+There are 839 tests. Most run against a local test server that imitates difficult servers: no
 range support (or a wrong idea of it), no length, dropped connections, a cap on connections, throttling,
 connections that go silent, redirects, `Content-Disposition`, files with no name, and files that change
 between pause and resume. The security tests check:
@@ -748,6 +763,15 @@ winget is a pull request to `microsoft/winget-pkgs`, and Scoop can install strai
 `sign` writes `dist\Downstream-update.json` and `dist\Downstream-Setup-update.json` (each file's version, size,
 SHA-256 and signature); `publish` creates the GitHub release `v<VERSION>` with them, the portable .exe and Setup, using
 the GitHub CLI (`gh`).
+
+## Licence
+
+Downstream is free software: you can share it and change it under the terms of the
+[GNU General Public License, version 3](LICENSE). It comes with no warranty. Copyright © 2026 Emmanuel-grams.
+
+`Downstream.exe` and `Downstream-Setup.exe` also carry Python and the libraries it brings (OpenSSL, Tcl/Tk and others), each under
+its own licence: Settings > About > Licence shows them. The name "Downstream" and the key that signs its updates aren't part of the
+licence: a changed copy goes under a name of its own.
 
 ## Limits
 

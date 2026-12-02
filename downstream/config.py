@@ -91,6 +91,7 @@ class Settings:
     feeds: list = field(default_factory=list)  # [{"id", "url", "name", "every": minutes, "match", "folder", "queue", "add", …}]
     watch_folder: bool = False  # links put in a folder go in the queue
     watch_dir: str = ""
+    fetch_pictures: bool = True  # a picture of each download from the page it came from (or its feed: see pictures.py)
     keep_history: bool = True  # what finished is remembered, after it's left the list (see history.py)
     # Updates, from Downstream's GitHub releases (see updates.py)
     check_updates: bool = True  # look for a new version once a day
@@ -165,6 +166,7 @@ class Settings:
     accent_icon: bool = True  # the app's icon in those colours too
     icon_file: str = ""  # the icon its shortcuts have now ("": the program's own)
     density: str = "normal"  # how tall the list's rows are: compact | normal | roomy
+    layout: str = "sections"  # the downloads as a page of sections (ui/shelf.py) | a list with columns
     columns: list = field(default_factory=list)  # the list's, in order (none: the usual ones)
     toolbar: list = field(default_factory=list)  # its buttons (none: the usual ones)
     toolbar_text: bool = True  # with their captions
@@ -396,7 +398,7 @@ CHOICES = {
     "open_other": ("properties", "toggle", "folder"), "tray_click": ("show", "add", "toggle"),
     "start_view": ("all", "active", "queued", "paused", "completed", "failed", "last"),
     "toast_corner": ("br", "bl", "tr", "tl"), "speed_units": ("bytes", "bits"), "size_units": ("1024", "1000"),
-    "folder_by": ("none", "site", "month"), "screen_reader": ("auto", "on", "off"),
+    "folder_by": ("none", "site", "month"), "screen_reader": ("auto", "on", "off"), "layout": ("sections", "list"),
 }
 
 

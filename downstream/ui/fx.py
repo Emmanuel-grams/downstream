@@ -464,6 +464,24 @@ class Clock:
         self._moved = 0.0  # when something else last moved
         self._ticking = False  # a frame is being drawn, and will see to the next one itself
         self._rate = 0  # the screen's (0: not looked up yet)
+        try:
+            widget.bind("<Destroy>", self._gone, add="+")
+        except tk.TclError:
+            pass
+
+    def _gone(self, event) -> None:
+        """Its window is going: no frame is to come (one that was due would run on nothing)."""
+        if event.widget is not self.widget:
+            return
+        if self._after is not None:
+            try:
+                self.widget.after_cancel(self._after)
+            except tk.TclError:
+                pass
+            self._after = None
+        self._tweens.clear()
+        self._loops.clear()
+        self._set_fine(False)
 
     def tween(self, key: object, duration_ms: float, step: Callable[[float], None],
               done: Callable[[], None] | None = None, ease: Callable[[float], float] = ease_out) -> None:

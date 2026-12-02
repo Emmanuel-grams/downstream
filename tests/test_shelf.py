@@ -1,0 +1,251 @@
+"""The downloads as a page of sections (ui/shelf.py): which group each is in, and using it with the mouse and the keyboard."""
+
+import time
+import unittest
+from unittest import mock
+
+from downstream import i18n
+from downstream.engine import Status
+from downstream.engine.task import DownloadTask
+from downstream.ui import reader, shelf, widgets
+
+from . import test_looks
+
+
+def task(name: str, status: Status, **kw) -> DownloadTask:
+    t = DownloadTask(f"https://e.com/{name}", "C:\\x", name)
+    t.status = status
+    for k, v in kw.items():
+        setattr(t, k, v)
+    return t
+
+
+class GroupTests(unittest.TestCase):
+    def test_which_group(self):
+        later, sooner = time.time() + 900, time.time() + 60
+        tasks = [task("a", Status.QUEUED), task("b", Status.DOWNLOADING), task("c", Status.QUEUED, start_at=later),
+                 task("d", Status.PAUSED, start_at=sooner), task("e", Status.PAUSED), task("f", Status.FAILED), task("g", Status.COMPLETED),
+                 task("h", Status.VERIFYING)]
+        got = {key: [t.filename for t in group] for key, group in shelf.sections(tasks)}
+        self.assertEqual(got, {"active": ["b", "h"], "next": ["a"], "scheduled": ["d", "c"], "paused": ["e"], "failed": ["f"],
+                               "done": ["g"]})
+        self.assertEqual([key for key, _ in shelf.sections([task("g", Status.COMPLETED)])], ["next", "done"])  # (where they'd wait)
+
+    def test_tiles(self):
+        self.assertEqual(shelf.tile_colour("Video"), shelf.TILES["Video"])
+        self.assertIn(shelf.tile_colour("3D models"), shelf.SPARE_TILES)
+        self.assertEqual(shelf.tile_colour("3D models"), shelf.tile_colour("3D models"))
+
+
+class WindowTests(test_looks.WindowTests):
+    def make(self, **settings):
+        app = super().make(**{"layout": "sections", **settings})
+        app.root.geometry("1200x800+0+0")
+        app.root.attributes("-alpha", 0.0)
+        app.root.deiconify()
+        self.pump(0.3)
+        return app
+
+    def some(self, app):
+        app.manager.stop_queue()
+        tasks = self.add_tasks(5)
+        tasks[1].status = Status.PAUSED
+        tasks[2].status, tasks[2].completed_at = Status.COMPLETED, time.time()
+        tasks[3].status, tasks[3].error = Status.FAILED, "File not found (404)"
+        tasks[4].start_at = time.time() + 3600
+        app.refresh()
+        self.pump(0.2)
+        return tasks
+
+    def row_of(self, app, t):
+        return next(r for r in app.shelf.rows if r.task is t)
+
+    def at(self, app, t, x=None, **kw):
+        """An event on its row (by default, on its name)."""
+        r = self.row_of(app, t)
+        cv = app.shelf.canvas
+        return mock.Mock(x=x if x is not None else app.theme.px(200), y=int(r.y - cv.canvasy(0) + app.theme.px(26)), state=kw.get("state", 0),
+                         x_root=100, y_root=100, widget=cv)
+
+    def button_of(self, app, t):
+        x0, y0, x1, y1, what, tid = next(s for s in app.shelf._spots if s[5] == t.id and s[4] not in ("folder", "details", "handle"))
+        cv = app.shelf.canvas
+        return mock.Mock(x=int((x0 + x1) / 2), y=int((y0 + y1) / 2 - cv.canvasy(0)), state=0, widget=cv), what
+
+    def test_it_is_the_main_screen(self):
+        for look in ("modern", "legacy"):
+            with self.subTest(look):
+                app = self.make(look=look)
+                self.assertTrue(app.shelf.winfo_ismapped())
+                self.assertFalse(app.tree.winfo_viewable())
+                tasks = self.some(app)
+                kinds = [(r.kind, r.key) for r in app.shelf.rows if r.kind == "head"]
+                self.assertEqual([k for _, k in kinds], ["next", "scheduled", "paused", "failed", "done"])
+                self.assertEqual(len([r for r in app.shelf.rows if r.kind == "task"]), 5)
+                app.search_var.set("file2")
+                self.assertEqual([r.task for r in app.shelf.rows if r.kind == "task"], [tasks[2]])
+                app.search_var.set("nothing like it")
+                self.assertEqual([r.kind for r in app.shelf.rows], ["empty"])
+                self.assertEqual(app.shelf.empty[0], "No downloads match your search")
+                app.search_var.set("")
+                app.set_layout(layout="list")
+                self.assertIsNone(app.shelf)
+                self.assertTrue(app.tree.winfo_viewable())
+                app.set_layout(layout="sections")
+                self.assertTrue(app.shelf.winfo_ismapped())
+                app.manager.tasks.clear()
+                app.quit()
+                self.app = None
+
+    def test_choosing_with_the_mouse_and_the_keyboard(self):
+        app = self.make()
+        a, b, c, d, e = self.some(app)
+        sh = app.shelf
+        sh._press(self.at(app, a))
+        self.assertEqual(app.selected_tasks(), [a])
+        sh._press(self.at(app, d, state=0x4))  # (Ctrl)
+        self.assertEqual(set(app.selected_tasks()), {a, d})
+        sh._press(self.at(app, a))
+        order = [app.manager.get(i) for i in sh.order]
+        sh._press(self.at(app, order[2], state=0x1))  # (Shift)
+        self.assertEqual(set(app.selected_tasks()), set(order[:3]))
+        sh._choose(order[0].id)
+        sh._step(1, None)
+        self.assertEqual(app.selected_tasks(), [order[1]])
+        sh._step(10 ** 6, None)
+        self.assertEqual(app.selected_tasks(), [order[-1]])
+        sh._step(-1, None, extend=True)
+        self.assertEqual(set(app.selected_tasks()), set(order[-2:]))
+        with mock.patch.object(app, "task_menu") as menu:
+            sh._menu(self.at(app, b))
+        self.assertTrue(menu.called)
+        self.assertEqual(app.selected_tasks(), [b])
+        with mock.patch.object(app, "activate") as activate:
+            sh._double(self.at(app, c))
+        self.assertEqual(activate.call_args.args, (c,))
+        sh._press(mock.Mock(x=10, y=sh.canvas.winfo_height() - 2, state=0))  # (where there's no row)
+        self.assertEqual(app.selected_tasks(), [])
+
+    def test_the_buttons(self):
+        app = self.make()
+        a, b, c, d, e = self.some(app)
+        for t, expected in ((a, "start"), (b, "resume"), (c, "open"), (d, "resume"), (e, "start")):
+            app.shelf.show(t.id)
+            event, what = self.button_of(app, t)
+            self.assertEqual(what, expected, t.filename)
+        app.shelf.show(c.id)
+        event, _ = self.button_of(app, c)
+        with mock.patch.object(app, "open_selected") as opened:
+            app.shelf._press(event)
+        self.assertTrue(opened.called)
+        app.shelf.show(b.id)
+        event, _ = self.button_of(app, b)
+        with mock.patch.object(app, "resume_selected") as resumed:
+            app.shelf._press(event)
+        self.assertEqual((resumed.called, app.selected_tasks()), (True, [b]))
+        with mock.patch.object(app, "clear_completed") as cleared:
+            app.shelf._act("clear", "")
+        self.assertTrue(cleared.called)
+        app.shelf._act("queue", "")
+        self.assertTrue(app.manager.queue_running)
+        app.manager.stop_queue()
+        with mock.patch.object(app, "properties_selected") as props:
+            app.shelf._act("details", d.id)
+        self.assertTrue(props.called)
+        app.shelf._choose(b.id)
+        with mock.patch.object(app, "resume_selected") as resumed:
+            app.shelf._main_action()
+        self.assertTrue(resumed.called)
+
+    def test_dragging_up_next(self):
+        app = self.make()
+        app.manager.stop_queue()
+        a, b, c = self.add_tasks(3)
+        app.refresh()
+        self.pump(0.2)
+        sh = app.shelf
+        sh._motion(self.at(app, c, x=sh.canvas.winfo_width() // 2))
+        self.assertIn(("handle", c.id), [(s[4], s[5]) for s in sh._spots])
+        sh._press(self.at(app, c, x=sh.canvas.winfo_width() // 2))
+        top = self.at(app, a, x=sh.canvas.winfo_width() // 2)
+        top.y -= app.theme.px(20)  # (the top half of its row: before it)
+        sh._dragging(top)
+        sh._release(None)
+        self.assertEqual([t.filename for t in app.manager.tasks][:3], [c.filename, a.filename, b.filename])
+        app.sort_by("name")  # (sorted otherwise, there's no handle)
+        sh._motion(self.at(app, a, x=sh.canvas.winfo_width() // 2))
+        self.assertNotIn("handle", [s[4] for s in sh._spots])
+
+    def test_the_banner(self):
+        for look in ("modern", "legacy"):
+            app = self.make(look=look)
+            (t,) = self.add_tasks(1)
+            t.status, t.size, t.downloaded, t.speed = Status.DOWNLOADING, 1000, 400, 50.0
+            t._workers = [mock.Mock(is_alive=lambda: True) for _ in range(8)]  # (connections that are open)
+            for n in range(30):
+                app.speed_history.append(n * 1000.0)
+            app.speed_peak = 29000.0
+            app.refresh()
+            app.shelf.banner.draw(force=True)
+            self.pump(0.1)
+            b = app.shelf.banner
+            words = [b.itemcget(i, "text") for i in b.find_all() if b.type(i) == "text"]
+            self.assertIn(t.filename, words)
+            self.assertTrue(any(w.startswith("40%") for w in words), words)
+            self.assertIn("28.3 KB/s", words)  # (the peak)
+            self.assertIn("8 connections", words)  # (under its bar)
+            cv = app.shelf.canvas
+            self.assertIn("8 connections", [cv.itemcget(i, "text") for i in cv.find_all() if cv.type(i) == "text"])
+            t._workers = t._workers[:1]
+            app.refresh()
+            self.pump(0.1)
+            self.assertIn("1 connection", [cv.itemcget(i, "text") for i in cv.find_all() if cv.type(i) == "text"])
+            t._workers = []
+            self.assertGreater(len([i for i in b.find_all() if b.type(i) == "rectangle"]), 20)  # (the bars)
+            with mock.patch.object(app, "pause") as paused:
+                x0, y0, x1, y1, run, _ = next(s for s in b._spots if s[5] == "pause")
+                b._click(mock.Mock(x=(x0 + x1) / 2, y=(y0 + y1) / 2))
+            self.assertEqual(paused.call_args.args, ([t],))
+            app.quit()
+            self.app = None
+
+    def test_what_screen_readers_hear(self):
+        app = self.make()
+        a, *_ = self.some(app)
+        said = reader.describe(app.shelf.canvas)
+        self.assertEqual((said.role, said.name), (reader.LIST, "Downloads"))
+        app.shelf._choose(a.id)
+        said = reader.describe(app.shelf.canvas)
+        self.assertEqual(said.role, reader.ITEM)
+        self.assertTrue(said.name.startswith(f"{a.filename}, Up next"), said.name)
+        self.assertEqual(said.value, "1 of 5")
+
+    def test_in_spanish(self):
+        from downstream.ui import wording
+
+        wording.install()
+        i18n.set_language("es")
+        self.addCleanup(i18n.set_language, "en")
+        app = self.make(language="es")
+        self.some(app)
+        cv = app.shelf.canvas
+        words = [cv.itemcget(i, "text") for i in cv.find_all() if cv.type(i) == "text"]
+        self.assertIn("A continuación", words)
+        self.assertIn("EN COLA", words)
+
+    def test_it_keeps_up_without_redrawing_for_nothing(self):
+        app = self.make()
+        self.some(app)
+        with mock.patch.object(app.shelf.canvas, "delete", wraps=app.shelf.canvas.delete) as cleared:
+            for _ in range(5):
+                app.refresh()
+        self.assertEqual(cleared.call_count, 0)
+
+
+for name in [n for n in dir(WindowTests) if n.startswith("test_")]:  # (the others run in test_looks)
+    if name not in WindowTests.__dict__:
+        setattr(WindowTests, name, None)
+
+
+if __name__ == "__main__":
+    unittest.main()

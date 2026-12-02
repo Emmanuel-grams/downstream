@@ -60,6 +60,7 @@ class Item:
     title: str
     url: str
     when: float = 0.0
+    image: str = ""  # its picture (an episode's artwork, or else its show's)
 
     def name(self) -> str:
         """A file name made from its title ("" if that says nothing)."""
@@ -125,6 +126,7 @@ def parse(data: bytes, base: str) -> tuple[str, list[Item]]:
     if kind not in ("rss", "rdf", "feed"):
         raise FeedError("It isn't a feed")
     channel = next((c for c in root if _local(c.tag) == "channel"), root)
+    show = _picture(channel, base, deep=False)
     entries = [n for n in root.iter() if _local(n.tag) in ("item", "entry")]
     items: list[Item] = []
     for node in entries[:MOST_ITEMS]:
@@ -145,12 +147,32 @@ def parse(data: bytes, base: str) -> tuple[str, list[Item]]:
         urls = [u for u in dict.fromkeys(urllib.parse.urljoin(base, u.strip()) for u in found if u.strip())
                 if u.lower().startswith(("http://", "https://")) and not any(ord(c) < 33 for c in u)]
         title = _text(node, "title")[:300]
+        image = _picture(node, base) or show
         when = _when(_text(node, "pubdate", "published", "updated", "date"))
         own = _text(node, "guid", "id")
         for n, url in enumerate(urls[:20]):
             key = hashlib.sha256((own + f"#{n}" if own and n else own or url).encode("utf-8", "replace")).hexdigest()[:20]
-            items.append(Item(key, title or url.rsplit("/", 1)[-1], url, when))
+            items.append(Item(key, title or url.rsplit("/", 1)[-1], url, when, image))
     return _text(channel, "title")[:100], items
+
+
+def _picture(node, base: str, deep: bool = True) -> str:
+    """The artwork a feed gives (itunes:image, media:thumbnail, an RSS image or an Atom logo)."""
+    for c in (node.iter() if deep else list(node)):
+        tag = _local(c.tag)
+        url = ""
+        if tag == "image" and c.get("href"):
+            url = c.get("href")
+        elif tag == "thumbnail" and c.get("url"):
+            url = c.get("url")
+        elif tag == "image" and not deep:
+            url = _text(c, "url")
+        elif tag in ("logo", "icon") and not deep:
+            url = (c.text or "").strip()
+        url = urllib.parse.urljoin(base, url.strip()) if url else ""
+        if url.lower().startswith(("http://", "https://")) and len(url) < 4000 and not any(ord(ch) < 33 for ch in url):
+            return url
+    return ""
 
 
 def wanted(title: str, match: str) -> bool:
@@ -284,6 +306,7 @@ class Feeds:
                 continue
             t = m.create_task(i.url, filename=(i.name() or None) if feed["titles"] else None, folder=feed["folder"] or None,
                               queue=feed["queue"] if m.queue_settings(feed["queue"]) else "")
+            t.picture_url = i.image
             m.add(t, "queue")
             tasks.append(t)
         if tasks and tell:

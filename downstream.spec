@@ -5,6 +5,7 @@
 # Build with build_exe.bat (or: python -m PyInstaller --noconfirm --clean downstream.spec).
 import os
 import re
+import sys
 
 ROOT = os.path.abspath(SPECPATH)  # noqa: F821 - provided by PyInstaller
 
@@ -55,7 +56,9 @@ a = Analysis(  # noqa: F821
     pathex=[ROOT],
     datas=[(os.path.join(ROOT, "assets", "downstream.ico"), "assets")]  # the tray icon
     + ([(os.path.join(ROOT, "browser_extension"), "browser_extension")] if BROWSER_EXTENSION else [])
-    + LANGUAGES,
+    + LANGUAGES
+    # Downstream's licence, and Python's with those of the libraries it brings (OpenSSL, Tcl/Tk and others): shown on the About page
+    + [(os.path.join(ROOT, "LICENSE"), "."), (os.path.join(sys.base_prefix, "LICENSE.txt"), "licenses/python")],
     excludes=["tests", "pydoc", "doctest", "lib2to3", "xmlrpc", "pdb"],
 )
 pyz = PYZ(a.pure)  # noqa: F821
