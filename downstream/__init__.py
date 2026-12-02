@@ -5,5 +5,5 @@ with no warranty.
 """
 
 APP_NAME = "Downstream"
-VERSION = "1.30.0"
+VERSION = "1.31.0"
 APP_ID = "Downstream.DownloadManager"
