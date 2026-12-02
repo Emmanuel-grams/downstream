@@ -114,7 +114,7 @@ class LaterTests(Everyday):
         time.sleep(0.4)
         self.assertEqual(t.status, Status.FAILED)
         t.failed_at -= 901
-        self.until(lambda: t.status == Status.COMPLETED)
+        self.until(lambda: t.status == Status.COMPLETED and not t.is_running)  # (its thread has a word to say after that)
         self.assertFalse(self.mgr.queue_running)
         self.assertEqual(t.later_tries, 0)
 
