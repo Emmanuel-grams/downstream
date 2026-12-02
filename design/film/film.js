@@ -205,14 +205,15 @@ const SCENES = [
   [7.15, 15.3, (c, t) => {                               // it downloads
     const a = out(part(t, 0, .55)), z = inn(part(t, 7.75, 8.05));
     const x = Math.max(0, t - .45), moving = near => near > 0 && near < 1;
-    const f = clamp(Math.floor(x * 12.5), 0, 87), over = x >= 4.48;
+    const f = clamp(Math.floor(x * 12.5), 0, 87), over = f >= 55;   // (frame 55: the first is done, and the rows move)
     const near = both(part(t, 1.4, 2.15)) * (1 - both(part(t, 4.95, 5.65)));
     const k = mix(.82, 1.28, near);
-    const tick = Math.round(t * FPS), turn = n => clamp(Math.floor(((tick - n) - ((tick - n) % 4)) / FPS * 12.5 - .45 * 12.5), over ? 56 : 0, over ? 87 : 55);
-    const parts = near > 0 && near < 1 ? null : [[327, 208, 1497, 164, turn(0)], [340, 600, 1490, 262, turn(1)], [1050, 990, 320, 40, turn(2)]];
-    win(c, I['run' + (parts ? (over ? 56 : 0) : f)], {
+    const tick = Math.round(t * FPS), turn = n => clamp(Math.floor(((tick - n) - ((tick - n) % 4)) / FPS * 12.5 - .45 * 12.5), over ? 55 : 0, over ? 87 : 54);
+    // what moves while it runs: the banner, the downloading rows' bars and speeds, the status bar's speed
+    const parts = near > 0 && near < 1 ? null : [[320, 176, 1520, 180, turn(0)], [600, 520, 1220, 170, turn(1)], [1070, 990, 300, 34, turn(2)]];
+    win(c, I['run' + (parts ? (over ? 55 : 0) : f)], {
       parts, main: true, k: k * (1 - .04 * z), alpha: a * (1 - z),
-      x: W / 2, y: mix(424, 470, near) + 90 * (1 - a), fx: mix(620, 720, near), fy: mix(359.5, 548, near),
+      x: W / 2, y: mix(424, 470, near) + 90 * (1 - a), fx: mix(620, 705, near), fy: mix(359.5, 440, near),   // (closer: the downloading rows)
     });
     scrim(c, clamp(near * 2.4) * a * (1 - z));
     caption(c, t, .25, 5.05, 'Several connections at once', 'The best number is found for each site', 1.9);

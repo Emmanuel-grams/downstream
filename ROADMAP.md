@@ -15,7 +15,8 @@ sites. Rough sizes from the planning list.
   Tk 9 draws and scales differently, so both looks need going over.
 - **Screen readers, further:** since 1.30 the controls are annotated (`ui/reader.py`), which is checked through UI Automation but not
   by someone who uses a screen reader. Reading fields letter by letter, and lists as tables, would need a provider of our own.
-- **winget:** `packaging/winget` is ready to propose to microsoft/winget-pkgs.
+- **winget:** 1.31.0 is proposed to microsoft/winget-pkgs (pull request 494958), waiting for its checks, Microsoft's
+  reviewers and the Contributor License Agreement. Later versions are an update to the same package, from `packaging/winget`.
 - **BitTorrent** and **remote control** (from a phone or another PC) were left out on purpose.
 - **File-host pages** (the "wait 30 seconds, then download" sites): needs trying on real sites, one by one.
 

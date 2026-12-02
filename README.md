@@ -7,7 +7,7 @@ your browser's downloads (see [Downloads from your browser](#downloads-from-your
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/film-still.webp">
-    <img src="docs/film.webp" width="880" alt="A half-minute film of Downstream: pasting a link, which is checked before it starts; a file arriving over eight connections, and the next one starting; choosing a stream's quality; hiding your address; and its modern and legacy looks, dark and light.">
+    <img src="docs/film.webp" width="880" alt="A half-minute film of Downstream: pasting a link, which is checked before it starts; the downloads page, with a picture of each download, as a file arrives over eight connections and the next one starts; choosing a stream's quality; hiding your address; and its modern and legacy looks, dark and light.">
   </picture>
   <br>
   <sub>Downstream's own windows, with sample downloads.</sub>

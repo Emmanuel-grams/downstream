@@ -2508,7 +2508,8 @@ class App:
             "selection": tree.selection(),
             "focus": tree.focus(),
             "top": tree.yview()[0],
-            "sash": self.paned.sashpos(0) if self.settings.show_details else None,
+            # (Only while the list is shown: behind the page of sections the divider is at 0, which would leave the list no room.)
+            "sash": self.paned.sashpos(0) if self.settings.show_details and self.paned.winfo_ismapped() else None,
         }
         scale = self.theme.scale
         self._remember_widths()

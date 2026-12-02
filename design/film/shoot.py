@@ -179,6 +179,118 @@ tasks = [
 ]
 tasks[4].checksum_ok = True
 tasks[0].active_seconds = 12.3
+manager.usage.between = lambda first, last: (int(41.7 * GB), 0)  # (what came in today)
+
+
+# Pictures of downloads (see pictures.py), painted here: the page's for the video, the files' own for the others.
+def mountains(u, v, a):
+    sky = ((27, 35, 80), (106, 61, 122), (240, 138, 75))
+    k = min(1.0, v / .62)
+    r, g, b = (sky[0][i] + (sky[1][i] - sky[0][i]) * min(1, k * 1.6) + (sky[2][i] - sky[1][i]) * max(0, k * 1.6 - .6) / 1.0 for i in range(3))
+    d = math.hypot((u - .68) * a, v - .5)
+    glow = max(0.0, 1 - d / .34) ** 2
+    r, g, b = r + (255 - r) * glow * .55, g + (205 - g) * glow * .5, b + (140 - b) * glow * .35
+    if d < .085:
+        r, g, b = 255, 222, 160
+    for top, colour in ((.50 + .08 * math.sin(u * 7 + 1) + .04 * math.sin(u * 17), (92, 58, 110)),
+                        (.63 + .09 * math.sin(u * 5 + 2) + .03 * math.sin(u * 23), (58, 42, 85)),
+                        (.80 + .07 * math.sin(u * 4 + .5) + .02 * math.sin(u * 31), (28, 23, 48))):
+        if v > top:
+            r, g, b = colour
+    return r, g, b
+
+
+def waves(u, v, a):
+    r, g, b = 4 + 10 * v, 47 + 40 * (1 - v), 46 + 50 * (1 - v)
+    bar = int(u * 46)
+    x = bar / 46
+    height = .08 + .3 * abs(math.sin(x * 9.1) * math.sin(x * 3.3 + 1)) + .06 * math.sin(x * 41) ** 2
+    if (u * 46) % 1 < .62 and abs(v - .5) < height:
+        k = 1 - abs(v - .5) / max(height, .01) * .45
+        r, g, b = 110 * k + 60, 240 * k, 200 * k + 20
+    return r, g, b
+
+
+def farmland(u, v, a):
+    x, y = u * a * 9, v * 9
+    cx, cy = int(x + .35 * math.sin(y * .9)), int(y + .3 * math.sin(x * .7))
+    h = (cx * 73856093 ^ cy * 19349663) & 0xFFFF
+    fields = ((122, 143, 60), (156, 138, 74), (92, 127, 53), (179, 164, 103), (70, 104, 48), (138, 150, 82))
+    r, g, b = fields[h % len(fields)]
+    stripe = .06 * math.sin((x if h & 1 else y) * 40)
+    r, g, b = r * (1 + stripe), g * (1 + stripe), b * (1 + stripe)
+    if min((x + .35 * math.sin(y * .9)) % 1, (y + .3 * math.sin(x * .7)) % 1) < .05:
+        r, g, b = 196, 184, 150  # (tracks between the fields)
+    river = abs(v - (.55 + .18 * math.sin(u * 5.5 + .4) + .05 * math.sin(u * 17)))
+    if river < .045:
+        r, g, b = 38, 96, 128
+    elif river < .06:
+        r, g, b = 64, 98, 52
+    return r, g, b
+
+
+def desktop(u, v, a):
+    r, g, b = 18 + 30 * u, 24 + 40 * v, 60 + 70 * (1 - v)  # (a desktop's wallpaper, from its page)
+    for i, (mid, colour) in enumerate(((.42, (64, 196, 214)), (.55, (88, 120, 236)), (.68, (140, 92, 230)))):
+        y = mid + .1 * math.sin(u * (3.2 + i) + i * 1.7) + .03 * math.sin(u * 11 + i)
+        d = abs(v - y)
+        if d < .09:
+            k = (1 - d / .09) ** 1.5 * .85
+            r, g, b = r + (colour[0] - r) * k, g + (colour[1] - g) * k, b + (colour[2] - b) * k
+    return r, g, b
+
+
+def page(u, v, a):
+    left, right = .2, .8  # (its first page, as a thumbnail shows it: the top of it)
+    if not left < u < right:
+        return 58, 62, 74
+    x = (u - left) / (right - left)
+    r = g = b = 248
+    if .1 < v < .2 and .08 < x < .7:
+        r, g, b = 31, 41, 55
+    for line in (.3, .38, .46):
+        if line < v < line + .035 and .08 < x < (.92 if line < .46 else .6):
+            r, g, b = 170, 176, 186
+    for i, tall in enumerate((.18, .3, .24, .38, .44)):
+        x0 = .1 + i * .16
+        if x0 < x < x0 + .1 and .96 - tall < v < .96:
+            r, g, b = (59, 130, 246) if i != 4 else (16, 185, 129)
+    return r, g, b
+
+
+def png(paint, w, h, radius):
+    a, rows = w / h, bytearray()
+    for y in range(h):
+        rows.append(0)
+        for x in range(w):
+            r, g, b = paint((x + .5) / w, (y + .5) / h, a)
+            alpha = 1.0
+            if radius:
+                cx, cy = min(max(x + .5, radius), w - radius), min(max(y + .5, radius), h - radius)
+                alpha = max(0.0, min(1.0, radius - math.hypot(x + .5 - cx, y + .5 - cy) + .5))
+            rows += bytes((int(max(0, min(255, r))), int(max(0, min(255, g))), int(max(0, min(255, b))), int(255 * alpha)))
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + chunk(b"IEND", b""))
+
+
+ART = {"mountain-timelapse.mp4": mountains, "linux-desktop-26.04.iso": desktop, "field-recordings.flac": waves, "satellite-imagery.tif": farmland, "Quarterly report.pdf": page}
+painted: dict[tuple, bytes] = {}
+
+
+def picture(t, w, h, r):
+    paint = ART.get(t.filename)
+    if paint is None:
+        return None
+    if (t.id, w, h, r) not in painted:
+        painted[t.id, w, h, r] = png(paint, w, h, r)
+    return painted[t.id, w, h, r], False
+
+
+manager.pictures.get = picture
 manager.start_queue()
 app = main_window.App(root, settings, HOME / "settings.json", manager)
 app.read_clipboard = lambda: ""
@@ -193,15 +305,31 @@ def pump(s):
         time.sleep(0.004)
 
 
-def graph(seconds):
+def speed_at(x):
+    """The speed x seconds from now, in MB/s: an earlier download, a rest, then these two."""
+    if -600 <= x < -97:
+        return 58 + 7 * math.sin(x / 4.3) + 3 * math.sin(x / 1.7)
+    if x < -74:
+        return 0.0
+    return min(1.0, (x + 74) / 8) * (128 + 9 * math.sin(x / 3.1) + 4 * math.sin(x / 1.3))
+
+
+def graph(seconds, now=None):
+    """The status bar's last minute, and the page's last minutes (a second each)."""
     app.speed_graph.samples.clear()
     for i in range(60):
-        x = seconds - 59 + i
-        app.speed_graph.samples.append(max(0.0, 128 + 9 * math.sin(x / 3.1) + 4 * math.sin(x / 1.3) - 100 * max(0, 1 - (x + 46) / 9)) * MB)
+        app.speed_graph.samples.append(speed_at(seconds - 59 + i) * MB)
+    whole = math.floor(seconds)
+    app.speed_history.clear()
+    app.speed_history.extend(speed_at(s) * MB for s in range(whole - 599, whole + 1))
+    if now is not None:
+        app.speed_history[-1] = now
+    app.speed_peak = max(app.speed_history)
 
 
 pump(.6)
-app.tree.selection_set(tasks[0].id)
+if app.shelf is None:  # (the list shows the first one's details)
+    app.tree.selection_set(tasks[0].id)
 manager.total_speed = lambda: 130 * MB
 graph(0)
 app._speed_at = 0
@@ -229,7 +357,7 @@ for scene in scenes:
                     a.status, a.completed_at, a.file_complete, a.downloaded = Status.COMPLETED, now, True, a.size
                     for seg in a.segments:
                         seg.pos, seg.worker = seg.end + 1, None
-                    app.row_glow.light(a.id, app.theme.c["success"])
+                    app._glow(a, "success")
                     c.status, done_at = Status.DOWNLOADING, x
                 else:
                     spread(a, part)
@@ -239,7 +367,7 @@ for scene in scenes:
             b.speed = (38 + 3 * math.sin(x * 1.3 + 1)) * MB
             spread(b, .24 + 38 * MB * x / b.size)
             manager.total_speed = lambda: sum(t.speed for t in (a, b, c) if t.status == Status.DOWNLOADING)
-            graph(x)
+            graph(x, manager.total_speed())
             app._speed_at = time.monotonic()
             app.speed_graph.draw()
             app.refresh()

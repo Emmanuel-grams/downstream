@@ -33,7 +33,7 @@ LONG = ("Downstream splits each file across several connections, pauses and resu
         "and extracts archives. It can take downloads over from Chromium browsers.")
 TAGS = ("download", "download-manager", "downloader", "ftp", "sftp", "podcast", "queue")
 OUT = ROOT / "packaging"
-SCHEMA = "1.6.0"
+SCHEMA = "1.28.0"
 
 
 def sha256(path: Path) -> str:
