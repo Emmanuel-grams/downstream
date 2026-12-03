@@ -499,12 +499,14 @@ def set_startup(on: bool) -> None:
 
     if on:
         _write(path, **{APP_NAME: f'"{program()}" --minimized'})
-        return
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _path(path), 0, winreg.KEY_SET_VALUE) as key:
-            winreg.DeleteValue(key, APP_NAME)
-    except OSError:
-        pass
+    # Task Manager's Startup apps keeps its own on/off mark beside the entry: chosen here, it goes (on there as well).
+    for key_path in ((r"Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",) if on else
+                     (path, r"Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run")):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _path(key_path), 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, APP_NAME)
+        except OSError:
+            pass
 
 
 def set_shortcut(place_: str, on: bool) -> None:
@@ -523,7 +525,9 @@ def set_shortcut(place_: str, on: bool) -> None:
 
 # --------------------------------------------------------------------------- the whole of it
 
-OPTIONS = {"start_menu": True, "desktop": False, "startup": False, "menu": True, "links": True, "sftp": False}
+# What a new install adds to Windows, unless it's told otherwise. It starts with Windows, waiting in the notification area
+# for the browser and the queue's schedules; Setup's window and Settings can turn that off. (An update keeps what was chosen.)
+OPTIONS = {"start_menu": True, "desktop": False, "startup": True, "menu": True, "links": True, "sftp": False}
 
 
 def install(options: dict[str, bool] | None = None, source: Path | None = None, check: bool = True,

@@ -280,6 +280,44 @@ class WindowsTests(Trial):
         self.assertEqual((now["menu"], now["links"], now["startup"]), (True, True, True))
         self.assertEqual(install._read(r"Microsoft\Windows\CurrentVersion\Run", "Downstream"), f'"{program}" --minimized')
 
+    RUN = r"Microsoft\Windows\CurrentVersion\Run"
+    APPROVED = r"Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"  # (Task Manager's Startup apps)
+
+    def turned_off_in_task_manager(self):
+        import winreg
+
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, install._path(self.APPROVED), 0, winreg.KEY_WRITE) as key:
+            winreg.SetValueEx(key, "Downstream", 0, winreg.REG_BINARY, b"\x03" + bytes(11))
+
+    def test_a_new_install_starts_with_windows_and_an_update_keeps_the_choice(self):
+        program = install.install(None, source=self.carried("1"), check=False)  # (as a quiet Setup, or winget, does)
+        self.assertTrue(install.chosen()["startup"], "on, unless it's unticked")
+        self.assertEqual(install._read(self.RUN, "Downstream"), f'"{program}" --minimized')
+        install.apply({"startup": False})
+        install.install(install.chosen(), source=self.carried("2"), check=False)  # (an update, as __main__ makes it)
+        self.assertFalse(install.chosen()["startup"], "an update keeps it off")
+        self.turned_off_in_task_manager()
+        install.apply({"startup": True})
+        self.assertEqual(install._read(self.APPROVED, "Downstream"), "", "turned on again: on in Task Manager too")
+
+    def test_the_setting_is_what_windows_does(self):
+        from downstream import winapi
+
+        program = install.install(None, source=self.carried("1"), check=False)
+        with mock.patch.object(winapi, "launch_target", lambda: (str(program), [])):
+            self.assertTrue(winapi.launches_at_startup())
+            self.turned_off_in_task_manager()
+            self.assertFalse(winapi.launches_at_startup(), "turned off in Task Manager")
+            winapi.set_launch_at_startup(True)  # (ticked in Settings)
+            self.assertTrue(winapi.launches_at_startup(), "and on there again")
+            self.assertEqual(install._read(self.RUN, "Downstream"), f'"{program}" --minimized')
+            winapi.set_launch_at_startup(False)
+            self.assertFalse(winapi.launches_at_startup())
+            self.assertFalse(install.chosen()["startup"])
+        install.apply({"startup": True})
+        with mock.patch.object(winapi, "launch_target", lambda: (str(self.tmp / "elsewhere" / "Downstream.exe"), [])):
+            self.assertFalse(winapi.launches_at_startup(), "another copy's entry isn't this one's")
+
     def test_turning_options_off_and_uninstalling(self):
         install.install({"menu": True, "links": True, "startup": True}, source=self.carried("1"), check=False)
         install.apply({"menu": False, "startup": False})
@@ -531,7 +569,7 @@ class SetupTests(Trial):
                 with self.subTest(look=look, size=size):
                     def then(d):
                         self.assertEqual(str(d.go.cget("text")), "Install")
-                        self.assertEqual(d.options(), {**install.OPTIONS, "startup": True}, "as the portable copy had it")
+                        self.assertEqual(d.options(), {**install.OPTIONS, "startup": True}, "it starts with Windows, unless unticked")
                         for w in WindowTests.all_widgets(d):
                             self.assertLessEqual(w.winfo_rootx() + w.winfo_width(), d.winfo_rootx() + d.winfo_width() + 1)
                         self.assertLessEqual(d.winfo_reqheight(), 640 * d.theme.scale)

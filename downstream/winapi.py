@@ -565,8 +565,14 @@ def downloads_folder() -> Path:
 
 # --------------------------------------------------------------------------- startup registration
 
-_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_RUN_KEY = r"Microsoft\Windows\CurrentVersion\Run"
+_APPROVED_KEY = r"Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"  # (Task Manager's Startup apps switch)
 _RUN_VALUE = "Downstream"
+
+
+def _user_key(path: str) -> str:
+    """Under HKEY_CURRENT_USER\\Software, or the tests' own key (as install.py's)."""
+    return (os.environ.get("DOWNSTREAM_TEST_REGISTRY") or "Software") + "\\" + path
 
 
 def launch_target() -> tuple[str, list[str]]:
@@ -585,12 +591,34 @@ def launch_command() -> str:
     return " ".join(f'"{part}"' for part in (exe, *args)) + " --minimized"
 
 
+def launches_at_startup() -> bool:
+    """Whether Windows starts this copy when you sign in: its entry is there, for this program, and isn't turned off in
+    Task Manager (which marks it off beside the entry, rather than taking it away)."""
+    if not IS_WINDOWS:
+        return False
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _user_key(_RUN_KEY)) as k:
+            command = str(winreg.QueryValueEx(k, _RUN_VALUE)[0])
+    except OSError:
+        return False
+    if not command.lower().startswith(f'"{launch_target()[0]}"'.lower()):
+        return False  # (another copy's)
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _user_key(_APPROVED_KEY)) as k:
+            mark = winreg.QueryValueEx(k, _RUN_VALUE)[0]
+    except OSError:
+        return True
+    return not (isinstance(mark, bytes) and mark[:1] and mark[0] & 1)  # (an odd first byte: turned off)
+
+
 def set_launch_at_startup(enable: bool) -> None:
     if not IS_WINDOWS:
         return
     import winreg
 
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _user_key(_RUN_KEY), 0, winreg.KEY_SET_VALUE) as k:
         if enable:
             winreg.SetValueEx(k, _RUN_VALUE, 0, winreg.REG_SZ, launch_command())
         else:
@@ -598,6 +626,11 @@ def set_launch_at_startup(enable: bool) -> None:
                 winreg.DeleteValue(k, _RUN_VALUE)
             except FileNotFoundError:
                 pass
+    try:  # Task Manager's mark goes too: turned on here, it's on there as well
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _user_key(_APPROVED_KEY), 0, winreg.KEY_SET_VALUE) as k:
+            winreg.DeleteValue(k, _RUN_VALUE)
+    except OSError:
+        pass
 
 
 # --------------------------------------------------------------------------- who is connecting

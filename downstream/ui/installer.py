@@ -36,7 +36,8 @@ class SetupDialog(Dialog):
             intro += " If you've used the portable copy, your settings, list and downloads stay as they are."
         ttk.Label(b, text=intro, style="Muted.TLabel", wraplength=px(440), justify="left").pack(
             anchor="w", pady=(px(4), px(12)))
-        now = install.chosen() if self.there else {**install.OPTIONS, "startup": settings.launch_at_startup}
+        now = install.chosen() if self.there else {**install.OPTIONS,
+                                                   "startup": install.OPTIONS["startup"] or settings.launch_at_startup}
         self.vars: dict[str, tk.BooleanVar] = {}
         self.folder_var = tk.StringVar(self, value=at or str(install.root()))
         if not self.newer_there:

@@ -36,6 +36,8 @@ Two files are on the releases page. **`Downstream.exe`** is portable: it runs fr
 download, into `%LOCALAPPDATA%\Programs\Downstream` or a folder you choose. Both use the same settings, list and
 downloads, so you can go from one to the other.
 - It starts faster: the portable file unpacks itself at every start.
+- It starts when you sign in to Windows, waiting in the notification area for your browser and the queue's schedules.
+  Untick that in Setup, or later in Settings > General. (The portable copy only does so once it's ticked there.)
 - It's in Settings > Apps, to uninstall, and in the Start menu. Uninstalling keeps your settings and list unless you
   tick the box to delete them, and never touches what you've downloaded.
 - Right-clicking a file offers **Check MD5 / SHA-256**, and a `.url`, `.txt` or Metalink file **Download with
@@ -240,7 +242,8 @@ switch between them.
   (Windows' thumbnail of a picture, video, song or document, or a program's icon), or else the one the page it came from shows when it's
   shared, or a podcast's artwork; without one, it's a tile in its category's colour. Drag a row in Up next
   by its handle to put it elsewhere in the queue; right-click a row for everything else, or use the keys as in the list.
-  **View > Show downloads as** switches to the list with columns and the details pane, as before.
+  The banner and each section stand on the page as panels, with room between them rather than lines; a row you click is
+  highlighted, and the keyboard's outline shows round it once you move with the keys. **View > Show downloads as** switches to the list with columns and the details pane, as before.
 - **Undo a removal** (Ctrl+Z, or Downloads > Undo): what's removed from the list can be put back for 10 minutes, and goes on
   from where it was. Its unfinished part is kept that long, then deleted. Deleted files go to the Recycle Bin (Settings >
   Downloads).
@@ -366,6 +369,9 @@ switch between them.
   - **Modern** (the default):
     - Light in a violet-blue-cyan gradient drifts slowly behind the toolbar, along a bright line
       that flows faster while something is downloading.
+    - On the downloads page the banner and the sections are raised panels. Light in the gradient drifts across
+      the banner, soft, as if out of focus behind the words: slowly while nothing downloads, and faster the faster
+      the downloads go (on a log scale, so going from 100 KB/s to 1 MB/s shows as plainly as 1 MB/s to 10 MB/s).
     - The sidebar's highlight glides to the filter you pick, and its gradient flows slowly.
     - The download list and the details pane stand on the window as raised cards:
       - Each has rounded corners and a soft shadow, and its edge is lit from above.
@@ -667,7 +673,7 @@ python -m tools.testing
 It runs them all, and the ones that fail once more on their own (a few time animations, which a busy PC can't keep up with). GitHub
 runs the same for every push (`.github/workflows/tests.yml`).
 
-There are 839 tests. Most run against a local test server that imitates difficult servers: no
+There are 844 tests. Most run against a local test server that imitates difficult servers: no
 range support (or a wrong idea of it), no length, dropped connections, a cap on connections, throttling,
 connections that go silent, redirects, `Content-Disposition`, files with no name, and files that change
 between pause and resume. The security tests check:

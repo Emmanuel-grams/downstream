@@ -190,6 +190,8 @@ def main(argv: list[str] | None = None) -> int:
 
     settings_path = home / "settings.json"
     settings = Settings.load(settings_path)
+    # Starting with Windows is as Windows has it: Setup may have turned it on, or Task Manager off.
+    settings.launch_at_startup = winapi.launches_at_startup()
     key = load_or_create_key(home)
 
     # Only one copy runs: hand our links (or a "show yourself") to the one already open, once it

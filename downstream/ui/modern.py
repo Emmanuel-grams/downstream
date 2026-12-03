@@ -22,7 +22,7 @@ import tkinter as tk
 from typing import Callable
 
 from .. import APP_NAME, VERSION, i18n, winapi
-from . import fx, logo
+from . import fx, logo, raised
 from .images import _segment_distance, render
 from .theme import Theme
 from .touches import arrive
@@ -1849,43 +1849,11 @@ class Card(tk.Canvas):
         self.bind("<Destroy>", self._destroyed)
 
     def _draw_tile(self, blur: int, drop: int) -> tk.PhotoImage:
-        """The whole card, as small as it can be drawn: shadow, rounded surface, lit edge."""
-        t, c = self.theme, self.theme.c
+        """The whole card, as small as it can be drawn: shadow, rounded surface, lit edge (a raised panel's)."""
         ml, mt, mr, mb = self.margins
-        R = self.radius + 1
-        w, h = ml + 2 * R + 1 + mr, mt + 2 * R + 1 + mb
-        x0, y0, x1, y1 = ml, mt, w - mr, h - mb
-        cx, cy, hw, hh = (x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0) / 2, (y1 - y0) / 2
-        surface, edge = fx.rgb(c["surface"]), c["border"]
-        lit = fx.mix(edge, c["text"], 0.20) if t.dark else fx.mix(edge, "#ffffff", 0.6)
-        shade, strength = ((0, 0, 0), 0.55) if t.dark else (fx.rgb("#1b2140"), 0.11)
-        back = fx.rgb(c["bg"])
-        line = max(1.0, t.scale)
-        rows = []
-        for y in range(h):
-            row = bytearray()
-            py = y + 0.5
-            # the edge is lit along the top, fading to its own colour by the middle of the corners
-            ring = fx.rgb(fx.mix(lit, edge, min(1.0, max(0.0, (py - y0) / R))))
-            for x in range(w):
-                pxl = x + 0.5
-                d = fx._rounded_sdf(pxl, py, cx, cy, hw, hh, self.radius)
-                cover = min(1.0, max(0.0, 0.5 - d))
-                ds = fx._rounded_sdf(pxl, py - drop, cx, cy, hw, hh, self.radius)
-                k = min(1.0, max(0.0, ds / blur))
-                sa = strength * (1 - k) ** 2 if ds > -blur else strength
-                if cover > 0:
-                    m = min(1.0, max(0.0, d + line + 0.5))  # how much of the edge line is in this pixel
-                    col = [surface[i] + (ring[i] - surface[i]) * m for i in range(3)]
-                else:
-                    col = surface
-                # Laid on the backdrop's colour here, so the pictures are solid: Tk draws those far faster.
-                out = [col[i] * cover + shade[i] * sa * (1 - cover) + back[i] * (1 - sa) * (1 - cover)
-                       for i in range(3)]
-                row.extend((int(out[0]), int(out[1]), int(out[2]), 255))
-            rows.append(row)
+        rows = raised.Raised(self, self.theme, top=mt, bottom=mb).tile_rows()
         self._tile_rows = rows  # (the light along the edges is laid on these colours)
-        return fx.photo(self, w, h, rows)
+        return fx.photo(self, len(rows[0]) // 4, len(rows), rows)
 
     def _crop(self, x0: int, y0: int, x1: int, y1: int) -> tk.PhotoImage:
         img = tk.PhotoImage(master=self, width=x1 - x0, height=y1 - y0)

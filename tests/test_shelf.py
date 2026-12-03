@@ -212,6 +212,82 @@ class WindowTests(test_looks.WindowTests):
             app.quit()
             self.app = None
 
+    def test_the_light_in_the_banner(self):
+        """In the modern look it drifts: slowly with nothing downloading, faster the faster the downloads go. It holds still
+        with animations off, and the legacy look has none."""
+        Banner = shelf.Banner
+        rates = [Banner.rate(s) for s in (0, 50e3, 1e6, 20e6, Banner.FAST)]
+        self.assertEqual(rates[0], Banner.RATE[0])
+        self.assertEqual(rates, sorted(set(rates)), "each faster speed, a faster drift")
+        self.assertEqual(Banner.rate(10 * Banner.FAST), Banner.RATE[1])
+        app = self.make()
+        b = app.shelf.banner
+        self.assertTrue(app.clock.running((b, "light")))
+        self.assertEqual((b._view.width(), b._view.height()), b._view_size)
+        at = b._offset
+        self.pump(0.6)
+        idle = (b._offset - at) % b._period
+        self.assertGreater(idle, 0, "it drifts with nothing downloading")
+        with mock.patch.object(app.manager, "total_speed", return_value=50e6):
+            self.pump(1.5)  # (taking up the new speed)
+            at = b._offset
+            self.pump(0.6)
+        self.assertGreater((b._offset - at) % b._period, 3 * idle)
+        app.root.geometry(f"{app.root.winfo_width() - 500}x800")  # (narrower: the light reaches less far, once it's made again)
+        self.pump(0.5)
+        self.assertLess(b._view_size[0], b.winfo_width() * 0.6)
+        self.assertEqual(b._view.width(), b._view_size[0])
+        app.quit()
+        self.app = None
+        for settings in ({"look": "legacy"}, {"animations": False}):
+            with self.subTest(**settings):
+                app = self.make(**settings)
+                b = app.shelf.banner
+                self.pump(0.3)
+                self.assertFalse(app.clock.running((b, "light")))
+                self.assertEqual(b._view is None, settings.get("look") == "legacy", "with animations off the light is there, at rest")
+                app.quit()
+                self.app = None
+
+    def test_sections_stand_on_panels(self):
+        """Each section is a panel on the page, its rows inside: no rules across between them."""
+        for look in ("modern", "legacy"):
+            with self.subTest(look):
+                app = self.make(look=look)
+                self.some(app)
+                sh, cv = app.shelf, app.shelf.canvas
+                heads = [r for r in sh.rows if r.kind == "head"]
+                self.assertEqual([top for top, _ in sh.panels], [r.y for r in heads])
+                for r in sh.rows:
+                    self.assertTrue(any(top <= r.y and r.y + r.h <= bottom for top, bottom in sh.panels), (r.kind, r.key))
+                self.assertTrue(all(a[1] < b[0] for a, b in zip(sh.panels, sh.panels[1:])), "room between them")
+                self.assertEqual(cv.cget("bg"), app.theme.c["bg"], "the page they stand on")
+                self.assertEqual([i for i in cv.find_all() if cv.type(i) == "line"], [])
+                app.quit()
+                self.app = None
+
+    def test_the_outline_is_for_the_keyboard(self):
+        """A row chosen with the mouse is highlighted; one come to with the keys has the keyboard's outline too (always, with
+        the stronger outline asked for)."""
+        for strong in (False, True):
+            with self.subTest(strong=strong):
+                app = self.make(strong_focus=strong)
+                a, *_ = self.some(app)
+                sh = app.shelf
+                with mock.patch.object(sh, "focus_get", return_value=sh.canvas), \
+                        mock.patch.object(sh, "_highlight", wraps=sh._highlight) as drawn:
+                    sh._press(self.at(app, a))
+                    sh.draw(force=True)
+                    rings = [c for c in drawn.call_args_list if c.kwargs.get("ring")]
+                    self.assertEqual(bool(rings), strong)
+                    self.assertTrue([c for c in drawn.call_args_list if c.kwargs.get("fill") == app.theme.c["select"]])
+                    drawn.reset_mock()
+                    sh._step(1, None)
+                    sh.draw(force=True)
+                    self.assertTrue([c for c in drawn.call_args_list if c.kwargs.get("ring")])
+                app.quit()
+                self.app = None
+
     def test_what_screen_readers_hear(self):
         app = self.make()
         a, *_ = self.some(app)

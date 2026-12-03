@@ -426,6 +426,41 @@ def aurora(master, width: int, height: int, period: int, base: str, gradient: Gr
     return small.zoom(sx, sy)
 
 
+def soft_light(master, width: int, height: int, period: int, base: str, gradient: Gradient, strength: float,
+               step: tuple[int, int] = (4, 2), keep: Callable[[str], bool] | None = None) -> tk.PhotoImage:
+    """Light in the gradient's colours as if out of focus behind what's in front: broad soft patches at different heights,
+    laid on `base`. Like aurora(), it repeats every `period` pixels across (a multiple of step[0]) so it can slide without
+    a seam, and is worked out small and enlarged. keep(colour): whether words can still be read on it; where the light
+    would be too strong for that, it's held back (the bright colours more than the deep ones)."""
+    sx, sy = step
+    lw, lh, lp = -(-width // sx), -(-height // sy), max(1, period // sx)
+    b = rgb(base)
+    columns = []
+    for x in range(lw):
+        u = x / lp
+        g = gradient.rgb_at(u)
+        patch = 0.55 + 0.45 * math.sin(2 * math.pi * 2 * u + 0.8)  # two patches a period...
+        middle = 0.4 + 0.24 * math.sin(2 * math.pi * u + 1.3)  # ...whose height drifts
+        d = (g[0] - b[0], g[1] - b[1], g[2] - b[2])
+        most = strength * patch
+        if keep is not None and not keep(to_hex([int(b[i] + d[i] * most) for i in range(3)])):
+            lo, hi = 0.0, most  # (the most it can be: found by halving)
+            for _ in range(12):
+                mid = (lo + hi) / 2
+                lo, hi = (mid, hi) if keep(to_hex([int(b[i] + d[i] * mid) for i in range(3)])) else (lo, mid)
+            most = lo
+        columns.append((*d, most, middle))
+    rows = []
+    for y in range(lh):
+        v = (y + 0.5) / lh
+        row = bytearray()
+        for dr, dg, db, a, middle in columns:
+            a *= 0.45 + 0.55 * math.exp(-((v - middle) / 0.38) ** 2)
+            row.extend((int(b[0] + dr * a), int(b[1] + dg * a), int(b[2] + db * a), 255))
+        rows.append(row)
+    return photo(master, lw, lh, rows).zoom(sx, sy)
+
+
 # --------------------------------------------------------------------------- the clock
 
 

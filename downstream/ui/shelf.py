@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import collections
 import datetime
+import math
 import time
 import tkinter as tk
 from tkinter import font as tkfont
@@ -22,7 +23,7 @@ from ..engine import Status
 from ..engine.task import ACTIVE_STATUSES
 from ..i18n import N_, ntr, tr
 from ..util import human_duration, human_size, human_speed, split_ext
-from . import fx
+from . import accents, fx, raised
 from .theme import CATEGORY_GLYPHS
 
 if TYPE_CHECKING:
@@ -76,20 +77,50 @@ class Row:
 
 
 class Banner(tk.Canvas):
-    """What's downloading now, and the speed of the last minutes, as bars."""
+    """What's downloading now, and the speed of the last minutes as bars, on a panel. In the modern look light in the
+    theme's colours drifts across its left side, out of focus behind the words: slowly while nothing downloads, faster
+    the faster the downloads go.
+
+    The light is a long strip worked out once (fx.soft_light). Each frame a stretch of it is copied into a picture the
+    panel's size, and over that the panel's corners and edge and its surface fading in towards the right (raised.over_rows):
+    two copies Tk makes in C, into one solid picture. With animations off, it rests where it is."""
+
+    TOP, BOTTOM, SIDE = 14, 10, 16  # the panel's margins, px at 100 %
+    HEIGHT = {True: 154, False: 134}  # the banner's, modern and legacy
+    LIGHT = 760  # how far the light reaches into the panel at most (it has faded into the panel's surface by there)
+    PERIOD = 1040  # the light repeats every this many pixels
+    # How fast the light drifts, in pixels a second: with nothing downloading, and at FAST bytes a second or more (and on
+    # a log scale between: each tenfold speed-up is as plain as the last).
+    RATE = (18.0, 260.0)
+    FAST = 100e6
+    SETTLE = 0.7  # seconds it takes, roughly, to take up a new speed
 
     def __init__(self, master, shelf: "Shelf"):
         self.shelf, self.app, self.theme = shelf, shelf.app, shelf.theme
+        self.clock = self.app.clock
         px = self.theme.px
-        super().__init__(master, height=px(150 if self.theme.modern else 128), highlightthickness=0, bd=0, bg=self.theme.c["bg"])
-        self._backdrop: tk.PhotoImage | None = None
+        super().__init__(master, height=px(self.HEIGHT[self.theme.modern]), highlightthickness=0, bd=0, bg=self.theme.c["bg"])
         self._spots: list[tuple[int, int, int, int, Callable, str]] = []  # (x0, y0, x1, y1, what it does, its name)
         self._hover: Callable | None = None
         self._drawn = None
+        self._look = None  # what the panel and its light were made for
+        self._raised: raised.Raised | None = None
+        self._strip: tk.PhotoImage | None = None  # the light, a period and a view long
+        self._mask: tk.PhotoImage | None = None  # what's laid over it
+        self._view: tk.PhotoImage | None = None  # what's shown
+        self._view_size = (0, 0)
+        self._shaping = None  # (an after() id, while it's being resized)
+        self._period = 1
+        self._offset = 0.0
+        self._shown: int | None = None
+        self._rate = self._target = self.RATE[0]
+        self._last: float | None = None
+        self._sampled = 0.0
         self.bind("<Configure>", lambda e: self.draw(force=True))
         self.bind("<Motion>", self._motion)
         self.bind("<Leave>", lambda e: self._set_hover(None))
         self.bind("<Button-1>", self._click)
+        self.bind("<Destroy>", self._destroyed)
 
     # ---- what's in it
 
@@ -111,58 +142,63 @@ class Banner(tk.Canvas):
         self._drawn = state
         self.delete("all")
         self._spots = []
-        theme, c, px, f = self.theme, self.theme.c, self.theme.px, self.theme.fonts
+        c, px = self.theme.c, self.theme.px
         w, h = self.winfo_width(), self.winfo_height()
         if w < 50:
             return
         self.configure(bg=c["bg"])
-        if theme.modern:  # light from the left, as the header's
-            stops = [fx.mix(c["grad_b"], c["bg"], 0.62), fx.mix(c["grad_a"], c["bg"], 0.82), c["bg"]]
-            grad = fx.Gradient(stops)
-            if self._backdrop is None or self._backdrop.width() != w or self._backdrop.height() != h:
-                self._backdrop = fx.photo(self, w, h, [bytes(b for x in range(w) for b in (*map(int, grad.rgb_at(min(1.0, x / (w * 0.55)))), 255))] * h)
-            self.create_image(0, 0, image=self._backdrop, anchor="nw")
-        else:
-            self.create_rectangle(0, 0, w, h, fill=c["surface2"], width=0)
-            self.create_line(0, h - 1, w, h - 1, fill=c["border"])
-        self._graph(w, h)
-        self._stats(w)
-        self._now(first, len(running), h)
+        x0, y0, x1, y1 = px(self.SIDE), px(self.TOP), w - px(self.SIDE), h - px(self.BOTTOM)
+        self._panel(x0, y0, x1, y1)
+        self._graph(x0, y0, x1, y1)
+        # The figures, as many as leave room for what's said on the left (the speed last to go).
+        words = x0 + px(20) + (px(180) if first else 0)
+        shown = 3
+        while shown and x1 - px(94) - shown * px(118) < words + px(240):
+            shown -= 1
+        self._stats(x1, y0, shown)
+        self._now(first, len(running), x0, y0, y1, min(self._graph_left(), x1 - px(94) - shown * px(118)))
 
-    def _graph(self, w: int, h: int) -> None:
+    def _graph_left(self) -> int:
+        return max(self.theme.px(560), int(self.winfo_width() * 0.46))
+
+    def _graph(self, x0: int, y0: int, x1: int, y1: int) -> None:
         """The last minutes' speed, a bar a second, on the right: the newest at its right edge."""
         c, px = self.theme.c, self.theme.px
         history = list(self.app.speed_history)
         bar, gap = px(3), px(1)
-        left, right = max(px(560), int(w * 0.46)), w - px(24)
+        left, right = self._graph_left(), x1 - px(20)
         n = max(0, (right - left) // (bar + gap))
         history = history[-n:] if n else []
         top = max(history, default=0.0) or 1.0
-        base, room = h - px(14), h - px(80)
-        colour = fx.mix(c["grad_c" if self.theme.modern else "accent"], c["bg" if self.theme.modern else "surface2"], 0.5)
+        base = y1 - px(12)
+        room = base - (y0 + px(58))
+        colour = fx.mix(c["grad_c" if self.theme.modern else "accent"], c["surface"], 0.5)
         x = right - len(history) * (bar + gap)
         for v in history:
             if v > 0:
                 self.create_rectangle(x, base - max(px(1), room * v / top), x + bar, base, fill=colour, width=0)
             x += bar + gap
         if n:
-            self.create_line(left, base, right, base, fill=fx.mix(colour, c["bg" if self.theme.modern else "surface2"], 0.5))
+            self.create_line(left, base, right, base, fill=fx.mix(colour, c["surface"], 0.5))
 
-    def _stats(self, w: int) -> None:
+    def _stats(self, x1: int, y0: int, shown: int = 3) -> None:
         c, px, f = self.theme.c, self.theme.px, self.theme.fonts
         running, now, peak, today = self._figures()
-        x = w - px(92)
-        self._button(x + px(48), px(16), px(32), px(32), "settings", "settings", lambda: self.app.settings_dialog())
-        for label, value, colour in ((N_("Today"), human_size(today), c["muted"]), (N_("Peak"), human_speed(peak) or "0 B/s", c["accent"]),
-                                     (N_("Network"), human_speed(now) or "0 B/s", c["grad_c"] if self.theme.modern else c["success"])):
-            x -= px(118)
-            self.create_rectangle(x, px(22), x + px(3), px(36), fill=colour, width=0)
-            self.create_text(x + px(10), px(22), text=i18n.auto(label).upper(), font=f["small_bold"], fill=c["muted"], anchor="nw")
-            self.create_text(x + px(10), px(38), text=value, font=f["bold"], fill=c["text"], anchor="nw")
+        x = x1 - px(94)
+        self._button(x + px(48), y0 + px(10), px(32), px(32), "settings", "settings", lambda: self.app.settings_dialog())
+        figures = ((N_("Network"), human_speed(now) or "0 B/s", c["grad_c"] if self.theme.modern else c["success"]),
+                   (N_("Peak"), human_speed(peak) or "0 B/s", c["accent"]), (N_("Today"), human_size(today), c["muted"]))[:shown]
+        x -= len(figures) * px(118)
+        for label, value, colour in figures:
+            self.create_rectangle(x, y0 + px(16), x + px(3), y0 + px(30), fill=colour, width=0)
+            self.create_text(x + px(10), y0 + px(16), text=i18n.auto(label).upper(), font=f["small_bold"], fill=c["muted"], anchor="nw")
+            self.create_text(x + px(10), y0 + px(32), text=value, font=f["bold"], fill=c["text"], anchor="nw")
+            x += px(118)
 
-    def _now(self, t, count: int, h: int) -> None:
+    def _now(self, t, count: int, x0: int, y0: int, y1: int, limit: int) -> None:
+        """What's downloading, or that nothing is, on the left: what's said of it ending before `limit`."""
         c, px, f = self.theme.c, self.theme.px, self.theme.fonts
-        x, y = px(24), px(22)
+        x, y = x0 + px(20), y0 + max(px(12), (y1 - y0 - px(88)) // 2 + px(2))  # (what's said of a download, in the middle)
         if t is None:
             self.create_text(x, y + px(4), text=tr("Nothing is downloading"), font=f["heading"], fill=c["text"], anchor="nw")
             waiting = [q for q in self.app.manager.tasks if q.status == Status.QUEUED and not q.start_at]
@@ -175,7 +211,7 @@ class Banner(tk.Canvas):
         tw, th = px(160), px(75)
         self.shelf.draw_tile(self, t, x, y + px(4), tw, th, f["icon_big"])
         left = x + tw + px(20)
-        room = max(px(200), max(px(560), int(self.winfo_width() * 0.46)) - left - px(24))
+        room = max(px(120), limit - left - px(24))
         self.create_text(left, y - px(2), text=self.shelf.fitted(t.filename, room, f["heading"]), font=f["heading"], fill=c["text"],
                          anchor="nw")
         p = t.progress or 0.0
@@ -195,8 +231,7 @@ class Banner(tk.Canvas):
     def _button(self, x, y, w, h, glyph, name, run) -> None:
         c, f = self.theme.c, self.theme.fonts
         lit = self._hover == run
-        fill = c["hover"] if lit else (fx.mix(c["surface2"], c["bg"], 0.2) if self.theme.modern else c["surface"])
-        self.shelf.box(self, x, y, w, h, fill, c["border"])
+        self.shelf.box(self, x, y, w, h, c["hover"] if lit else c["surface2"], c["border"])
         self.create_text(x + w / 2, y + h / 2, text=self.theme.glyph(glyph), font=f["icon_small"], fill=c["text"])
         self._spots.append((x, y, x + w, y + h, run, name))
 
@@ -205,6 +240,107 @@ class Banner(tk.Canvas):
         item = self.create_text(x, y, text=text, font=f["bold"], fill=c.get("link", c["accent"]), anchor="nw")
         x0, y0, x1, y1 = self.bbox(item)
         self._spots.append((x0, y0, x1, y1, run, name))
+
+    # ---- the panel, and the light in it
+
+    def _panel(self, x0: int, y0: int, x1: int, y1: int) -> None:
+        theme, c = self.theme, self.theme.c
+        look = (theme.modern, theme.dark, theme.scale, c["bg"], c["surface"], c["border"], c["text"], tuple(theme.flow.stops))
+        if look != self._look:
+            self._look = look
+            self._raised = raised.Raised(self, theme)
+            self._strip = self._mask = self._view = None
+            self._view_size = (0, 0)
+        self._raised.draw(self, x0, y0, x1, y1)
+        if not theme.modern:
+            self.clock.stop((self, "light"))
+            return
+        w, h = max(1, min(theme.px(self.LIGHT), int((x1 - x0) * 0.58))), y1 - y0
+        if self._strip is None or self._strip.height() != h:
+            self._light(h)
+        if self._view is None:
+            self._shape(w, h)
+        elif (w, h) != self._view_size:  # (being resized: made again once that stops, and meanwhile cut short if need be)
+            if self._shaping is not None:
+                self.after_cancel(self._shaping)
+            self._shaping = self.after(120, lambda: self._shape(w, h))
+            if w < self._view.width():
+                self._view.configure(width=w)
+        self.create_image(x0, y0, image=self._view, anchor="nw")
+        if not self.clock.running((self, "light")):
+            self._last = None
+            self.clock.loop((self, "light"), self._frame, fps=60)  # (with animations off it doesn't start: the light rests)
+
+    def _light(self, h: int) -> None:
+        theme, px = self.theme, self.theme.px
+        self._period = -(-px(self.PERIOD) // 4) * 4
+        width = self._period + -(-px(self.LIGHT) // 4) * 4
+        words = (theme.c["text"], theme.c["muted"], theme.c.get("link", theme.c["accent"]))  # (what's said on it: kept readable)
+        self._strip = fx.soft_light(self, width, h, self._period, theme.c["surface"], theme.flow, 0.6 if theme.dark else 0.32,
+                                    keep=lambda colour: all(accents.contrast(w, colour) >= 4.5 for w in words))
+        self._shown = None
+
+    def _shape(self, w: int, h: int) -> None:
+        """The light's picture, w×h, and what's laid over it."""
+        self._shaping = None
+        if self._raised is None or self._strip is None or not self.theme.modern:
+            return
+
+        def fade(x: float) -> float:  # (the panel's surface coming in: none in the first tenth, all by the end)
+            t = min(1.0, max(0.0, (x / w - 0.1) / 0.9))
+            return t * t * (3 - 2 * t)
+
+        self._mask = fx.photo(self, w, h, self._raised.over_rows(w, h, fade))
+        if self._view is None:
+            self._view = tk.PhotoImage(master=self, width=w, height=h)
+        else:
+            self._view.configure(width=w, height=h)
+        self._view_size = (w, h)
+        self._shown = None
+        self._show()
+
+    def _show(self) -> None:
+        """The light, where it has drifted to (only when it has moved a whole pixel)."""
+        view, strip, mask = self._view, self._strip, self._mask
+        if view is None or strip is None or mask is None:
+            return
+        at = int(self._offset) % self._period
+        if at == self._shown:
+            return
+        self._shown = at
+        w, h = self._view_size
+        x = (self._period - at) % self._period  # (it drifts to the right, the way a download bar fills)
+        view.tk.call(view.name, "copy", strip.name, "-from", x, 0, x + w, h, "-to", 0, 0, "-compositingrule", "set")
+        view.tk.call(view.name, "copy", mask.name, "-to", 0, 0, "-compositingrule", "overlay")
+
+    @classmethod
+    def rate(cls, speed: float) -> float:
+        """How fast the light drifts (pixels a second) while the downloads go at `speed` bytes a second."""
+        idle, fast = cls.RATE
+        k = math.log1p(max(0.0, speed) / 32e3) / math.log1p(cls.FAST / 32e3)
+        return idle + (fast - idle) * min(1.0, k)
+
+    def _frame(self, now: float) -> None:
+        last, self._last = self._last, now
+        if last is None or not self.winfo_viewable():
+            return
+        if now - self._sampled >= 0.25:
+            self._sampled = now
+            self._target = self.rate(self.app.manager.total_speed())
+        dt = min(0.1, now - last)
+        self._rate += (self._target - self._rate) * min(1.0, dt / self.SETTLE)
+        self._offset = (self._offset + dt * self.theme.scale * self._rate) % self._period
+        self._show()
+
+    def _destroyed(self, e) -> None:
+        if e.widget is self:
+            self.clock.stop((self, "light"))
+            if self._shaping is not None:
+                try:
+                    self.after_cancel(self._shaping)
+                except tk.TclError:
+                    pass
+                self._shaping = None
 
     # ---- the mouse
 
@@ -228,6 +364,13 @@ class Banner(tk.Canvas):
 
 
 class Shelf(ttk.Frame):
+    """The sections, each on a panel standing on the page (raised, in the modern look), its rows inside."""
+
+    SIDE = 16  # the panels' margin from the page's sides, px at 100 %
+    PAD = 6  # a row's highlight, inside its panel's edge
+    INDENT = 16  # what's on a row, inside its panel's edge
+    GAP = 16  # between panels
+
     def __init__(self, master, app: "App"):
         super().__init__(master)
         self.app, self.theme = app, app.theme
@@ -235,16 +378,21 @@ class Shelf(ttk.Frame):
         self.rowconfigure(1, weight=1)
         self.columnconfigure(0, weight=1)
         self.banner = Banner(self, self)
-        self.banner.grid(row=0, column=0, columnspan=2, sticky="we")
-        self.canvas = tk.Canvas(self, highlightthickness=0, bd=0, bg=c["surface"], takefocus=1, yscrollincrement=px(12))
+        self.banner.grid(row=0, column=0, sticky="we")  # (not over the scroll bar: its panel's right edge lines up with theirs)
+        self.canvas = tk.Canvas(self, highlightthickness=0, bd=0, bg=c["bg"], takefocus=1, yscrollincrement=px(12))
         self.canvas.grid(row=1, column=0, sticky="nsew")
         self.canvas.said_now = self.said_now
         self.bar_widget = ttk.Scrollbar(self, orient="vertical", command=self._scroll)
         self.rows: list[Row] = []
+        self.panels: list[tuple[int, int]] = []  # each section's panel: from, to (down the page)
         self.order: list[str] = []  # the downloads' ids, as shown
         self.height = 0
         self._tiles: dict[tuple, tk.PhotoImage] = {}
         self._boxes: dict[tuple, tk.PhotoImage] = {}
+        self._lights: collections.OrderedDict[tuple, tk.PhotoImage] = collections.OrderedDict()  # rows' highlights
+        self._raised = raised.Raised(self.canvas, self.theme)
+        self._keys = False  # the keyboard was used last (its outline shows), not the mouse
+        self._pressed_at = 0.0
         self._pictures: collections.OrderedDict[tuple, tk.PhotoImage] = collections.OrderedDict()  # (id, w, h, r, png's hash)
         self._spots: list[tuple[int, int, int, int, str, str]] = []  # (x0, y0, x1, y1, what, id)
         self._hover: str | None = None  # a row's id
@@ -260,7 +408,7 @@ class Shelf(ttk.Frame):
         cv.bind("<Configure>", lambda e: self.draw(force=True))
         for sequence, run in (("<MouseWheel>", self._wheel), ("<Motion>", self._motion), ("<Leave>", lambda e: self._set_hover(None, None)),
                               ("<ButtonPress-1>", self._press), ("<B1-Motion>", self._dragging), ("<ButtonRelease-1>", self._release),
-                              ("<Double-Button-1>", self._double), ("<Button-3>", self._menu), ("<FocusIn>", lambda e: self.draw(force=True)),
+                              ("<Double-Button-1>", self._double), ("<Button-3>", self._menu), ("<FocusIn>", self._focus_in),
                               ("<FocusOut>", lambda e: self.draw(force=True)), ("<Up>", lambda e: self._step(-1, e)),
                               ("<Down>", lambda e: self._step(1, e)), ("<Shift-Up>", lambda e: self._step(-1, e, True)),
                               ("<Shift-Down>", lambda e: self._step(1, e, True)), ("<Home>", lambda e: self._step(-10 ** 6, e)),
@@ -276,7 +424,9 @@ class Shelf(ttk.Frame):
     def _recolour(self):
         self._tiles.clear()
         self._boxes.clear()
-        self.canvas.configure(bg=self.theme.c["surface"])
+        self._lights.clear()
+        self._raised = raised.Raised(self.canvas, self.theme)
+        self.canvas.configure(bg=self.theme.c["bg"])
         self.banner.draw(force=True)
         self.draw(force=True)
 
@@ -284,14 +434,15 @@ class Shelf(ttk.Frame):
         """The downloads as the list shows them (already filtered and sorted), and what to say if there are none."""
         px = self.theme.px
         self.empty = empty
-        rows, y, order = [], px(8), []
+        rows, panels, y, order = [], [], px(6), []
         if not tasks and empty is not None:
             rows.append(Row("empty", y, px(220)))
             y += px(220)
         else:
             for key, group in sections(tasks):
-                rows.append(Row("head", y, px(58), key, text=str(len(group))))
-                y += px(58)
+                top = y
+                rows.append(Row("head", y, px(56), key, text=str(len(group))))
+                y += px(56)
                 if not group:
                     rows.append(Row("note", y, px(46), key))
                     y += px(46)
@@ -299,8 +450,10 @@ class Shelf(ttk.Frame):
                     rows.append(Row("task", y, px(84), key, t))
                     order.append(t.id)
                     y += px(84)
-                y += px(14)
-        self.rows, self.order, self.height = rows, order, y + px(24)
+                y += px(8)
+                panels.append((top, y))
+                y += px(self.GAP)
+        self.rows, self.panels, self.order, self.height = rows, panels, order, y + px(4)
         self.canvas.configure(scrollregion=(0, 0, 1, self.height))
         self._scrollbar()
         self.banner.draw()
@@ -335,7 +488,7 @@ class Shelf(ttk.Frame):
         top = cv.canvasy(0)
         seen = [r for r in self.rows if r.y + r.h >= top and r.y <= top + h]
         selection = tuple(self.app.tree.selection())
-        state = (w, h, top, selection, self.app.tree.focus(), self._hover, self._hover_spot, self.focus_get() is cv,
+        state = (w, h, top, selection, self.app.tree.focus(), self._hover, self._hover_spot, self.focus_get() is cv, self._keys,
                  tuple((r.kind, r.key, r.text, r.y, self._row_state(r.task) if r.task else None) for r in seen),
                  tuple(sorted(self._glows)), self._drag and self._drag.get("before"), self.empty, self.pictures_version())
         if state == self._drawn and not force:
@@ -347,6 +500,10 @@ class Shelf(ttk.Frame):
         self.bar_widget.configure(command=self._scroll)
         first, last = cv.yview()
         bar(first, last)
+        px = self.theme.px
+        for a, b in self.panels:
+            if b + self._raised.margins[3] >= top and a - self._raised.margins[1] <= top + h:
+                self._raised.draw(cv, px(self.SIDE), a, w - px(self.SIDE), b)
         for r in seen:
             if r.kind == "head":
                 self._draw_head(r, w)
@@ -358,9 +515,14 @@ class Shelf(ttk.Frame):
                 self._draw_empty(r, w)
         if self._drag and self._drag.get("line") is not None:
             y = self._drag["line"]
-            cv.create_line(px := self.theme.px(24), y, w - px, y, fill=self.theme.c["accent"], width=self.theme.px(2))
+            cv.create_line(self.left, y, w - self.left, y, fill=self.theme.c["accent"], width=px(2))
 
     # ---- drawing
+
+    @property
+    def left(self) -> int:
+        """Where what's on the rows starts (and, from the right, ends)."""
+        return self.theme.px(self.SIDE + self.INDENT)
 
     def box(self, canvas, x, y, w, h, fill, border=None):
         """A rounded box in the modern look, a square one in the legacy look."""
@@ -471,18 +633,42 @@ class Shelf(ttk.Frame):
         if ext:
             cv.create_text(x + w - px(6), y + h - px(4), text=ext, font=f["small_bold"], fill="#ffffff", anchor="se")
 
+    def _highlight(self, x, y, w, h, fill: str | None = None, ring: str | None = None) -> None:
+        """A row's highlight, or (ring) the keyboard's outline round it: rounded in the modern look."""
+        cv, px = self.canvas, self.theme.px
+        strong = self.app.settings.strong_focus
+        if not self.theme.modern:
+            if ring:
+                cv.create_rectangle(x, y, x + w, y + h, outline=ring, width=px(3) if strong else max(1, px(1)))
+            else:
+                cv.create_rectangle(x, y, x + w, y + h, fill=fill, width=0)
+            return
+        key = (w, h, fill, ring, strong)
+        pic = self._lights.get(key)
+        if pic is None:
+            if ring:
+                pic = fx.rounded_image(cv, w, h, px(6), self.theme.c["surface"], fill_alpha=0.0, border=ring,
+                                       border_width=px(3) if strong else self.theme.focus_line)
+            else:
+                pic = fx.rounded_image(cv, w, h, px(6), fill)
+            self._lights[key] = pic
+            while len(self._lights) > 8:  # (those drawn now are the newest)
+                self._lights.popitem(last=False)
+        else:
+            self._lights.move_to_end(key)
+        cv.create_image(x, y, image=pic, anchor="nw")
+
     def _draw_head(self, r: Row, w: int) -> None:
         cv, c, f, px = self.canvas, self.theme.c, self.theme.fonts, self.theme.px
         group = dict(GROUPS)[r.key]
         title = tr(group)
-        mid = r.y + px(32)
-        item = cv.create_text(px(24), mid, text=title, font=f["heading"], fill=c["text"], anchor="w")
+        mid = r.y + px(30)
+        item = cv.create_text(self.left, mid, text=title, font=f["heading"], fill=c["text"], anchor="w")
         x = cv.bbox(item)[2] + px(8)
-        item = cv.create_text(x, mid, text=f"({r.text})", font=f["base"], fill=c["muted"], anchor="w")
-        x = cv.bbox(item)[2] + px(12)
-        right = w - px(24)
+        cv.create_text(x, mid, text=f"({r.text})", font=f["base"], fill=c["muted"], anchor="w")
+        right = w - self.left
         if r.key == "done":
-            right = self._wide(right, mid, tr("Clear all"), "clear", "", c["surface2"], c["text"])
+            self._wide(right, mid, tr("Clear all"), "clear", "", c["surface2"], c["text"])
         elif r.key == "next":
             running = self.app.manager.queue_is_running()
             text = tr("Queue running") if running else tr("Queue stopped · Start it")
@@ -490,9 +676,6 @@ class Shelf(ttk.Frame):
                                   anchor="e")
             x0, y0, x1, y1 = cv.bbox(item)
             self._spots.append((x0, y0, x1, y1, "queue", ""))
-            right = x0 - px(12)
-        if right > x:
-            cv.create_line(x, mid, right, mid, fill=c["border"])
 
     def _wide(self, right, mid, text, what, tid, fill, ink) -> int:
         """A button with words, its right edge at `right`; gives its left edge."""
@@ -507,7 +690,7 @@ class Shelf(ttk.Frame):
 
     def _draw_note(self, r: Row) -> None:
         c, f, px = self.theme.c, self.theme.fonts, self.theme.px
-        self.canvas.create_text(px(38), r.y + px(14), text=tr("There's nothing waiting in the queue"), font=f["base"], fill=c["muted"],
+        self.canvas.create_text(self.left, r.y + px(10), text=tr("There's nothing waiting in the queue"), font=f["base"], fill=c["muted"],
                                 anchor="nw")
 
     def _draw_empty(self, r: Row, w: int) -> None:
@@ -554,22 +737,22 @@ class Shelf(ttk.Frame):
         t, y, h = r.task, r.y, r.h
         hovered = self._hover == t.id
         glow = self._glows.get(t.id)
+        lx, lw = px(self.SIDE + self.PAD), w - 2 * px(self.SIDE + self.PAD)
         if selected or hovered or glow:
             fill = c["select"] if selected else c["hover"]
-            if glow:
-                fill = fx.mix(fill if (selected or hovered) else c["surface"], glow[0], glow[1])
-            cv.create_rectangle(px(12), y + px(2), w - px(12), y + h - px(2), fill=fill, width=0)
-        if self.app.tree.focus() == t.id and self.focus_get() is self.canvas:
-            cv.create_rectangle(px(12), y + px(2), w - px(12), y + h - px(2), outline=c["focus"] if "focus" in c else c["accent"],
-                                width=px(3) if self.app.settings.strong_focus else max(1, px(1)))
+            if glow:  # (in a few steps: each is a picture, in the modern look)
+                fill = fx.mix(fill if (selected or hovered) else c["surface"], glow[0], round(glow[1] * 20) / 20)
+            self._highlight(lx, y + px(2), lw, h - px(4), fill=fill)
+        if self.app.tree.focus() == t.id and self.focus_get() is self.canvas and (self._keys or self.app.settings.strong_focus):
+            self._highlight(lx, y + px(2), lw, h - px(4), ring=c["focus"] if "focus" in c else c["accent"])
         tw, th = px(126), px(60)
-        self.draw_tile(cv, t, px(24), y + (h - th) / 2, tw, th)
-        left = px(24) + tw + px(18)
+        self.draw_tile(cv, t, self.left, y + (h - th) / 2, tw, th)
+        left = self.left + tw + px(18)
         button_w = px(36) if r.key != "done" else max(px(110), f["bold"].measure(tr("Open")) + px(32))
         status, ink = self._status(t, r.key)
         status = status.upper() if r.key in ("scheduled", "done", "next", "paused") else status
         status_w = min(px(380), f["small_bold"].measure(status) + px(4))
-        right = w - px(24) - button_w - px(20)
+        right = w - self.left - button_w - px(20)
         name_w = max(px(80), right - status_w - px(24) - left)
         cv.create_text(left, y + px(26), text=self.fitted(t.filename, name_w, self.name_font), font=self.name_font, fill=c["text"],
                        anchor="w")
@@ -594,11 +777,11 @@ class Shelf(ttk.Frame):
         if hovered and r.key == "next" and self.app.sort_key is None:  # (the handle to drag it by)
             cv.create_text(w / 2, y + h / 2, text="≡", font=f["heading"], fill=c["faint"])
             self._spots.append((w / 2 - px(16), y, w / 2 + px(16), y + h, "handle", t.id))
-        bx, by = w - px(24) - button_w, y + (h - px(36)) / 2
+        bx, by = w - self.left - button_w, y + (h - px(36)) / 2
         if r.key == "done":
             there = t.file_complete or t.status == Status.COMPLETED
             green, ink = c["success"], "#06221a" if self.theme.dark else "#ffffff"
-            self._wide(w - px(24), y + h / 2, tr("Open") if there else tr("Gone"), "open" if there else "", t.id,
+            self._wide(w - self.left, y + h / 2, tr("Open") if there else tr("Gone"), "open" if there else "", t.id,
                        green if there else c["surface2"], ink if there else c["muted"])
             return
         glyph, what = {"active": ("pause", "pause"), "next": ("download", "start"), "scheduled": ("download", "start"),
@@ -628,7 +811,13 @@ class Shelf(ttk.Frame):
             self.canvas.configure(cursor="hand2" if spot else "")
             self.draw()
 
+    def _focus_in(self, e):
+        if time.monotonic() - self._pressed_at > 0.3:  # (come to with the keyboard, not clicked)
+            self._keys = True
+        self.draw(force=True)
+
     def _press(self, e):
+        self._pressed_at, self._keys = time.monotonic(), False
         self.canvas.focus_set()
         row, spot = self._hit(e)
         if spot is not None and spot[0] == "handle":
@@ -706,6 +895,7 @@ class Shelf(ttk.Frame):
         self.app.task_menu(e.x_root, e.y_root)
 
     def _key_menu(self, e):
+        self._keys = True
         at = self.app.tree.focus()
         r = next((r for r in self.rows if r.task is not None and r.task.id == at), None)
         y = (r.y - self.canvas.canvasy(0) + r.h / 2) if r else 20
@@ -736,6 +926,7 @@ class Shelf(ttk.Frame):
         app.refresh()
 
     def _main_action(self):
+        self._keys = True
         tasks = self.app.selected_tasks()
         if len(tasks) == 1:
             row = next((r for r in self.rows if r.task is tasks[0]), None)
@@ -748,6 +939,7 @@ class Shelf(ttk.Frame):
     # ---- the keyboard
 
     def _step(self, by: int, e, extend: bool = False):
+        self._keys = True
         if not self.order:
             return "break"
         tree = self.app.tree
