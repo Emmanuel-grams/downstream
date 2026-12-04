@@ -566,6 +566,7 @@
   "The browser asks before it opens Downstream, the first time at least.": "El navegador pregunta antes de abrir Downstream, al menos la primera vez.",
   "Only the installed copy of Downstream opens such links: get it with Help > Get the installer.": "Solo la copia instalada de Downstream abre esos enlaces: consíguela con Ayuda > Obtener el instalador.",
   "Close": "Cerrar",
+  "Minimize": "Minimizar",
   "Copy its address": "Copiar su dirección",
   "Copied": "Copiado",
   "Usual": "Habitual",

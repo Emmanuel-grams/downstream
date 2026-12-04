@@ -50,7 +50,7 @@ from .dialogs import (
     show_about,
     speed_label,
 )
-from . import access, feeds, fx, library, motion, raised, wording
+from . import access, chrome, feeds, fx, library, motion, raised, wording
 from . import shelf
 from .dropwindow import DropWindow
 from .shelf import Shelf
@@ -181,6 +181,7 @@ class App:
         self.clock.enabled = access.moving(settings)
         self.reveal = Reveal(root, self.theme, self.clock)  # button edges light up near the pointer (modern look)
         self.header: AuroraHeader | None = None  # the modern look's toolbar
+        self.title_bar = chrome.make(root, self.theme)  # the toolbar's row in place of Windows' title bar (Windows 11)
         self.splash: Splash | Opening | None = None
         self._hover_row: str | None = None
         self._rebuilding = False
@@ -243,6 +244,8 @@ class App:
         root.protocol("WM_DELETE_WINDOW", self.close_window)
         self._last_clip = self.read_clipboard()
         root.update_idletasks()
+        if self.title_bar is not None:
+            self.title_bar.install()
         style_window(root, self.theme)
         self._shown = False
         play = ((self.theme.modern or self.theme.modernized) and settings.startup_animation and not start_minimized
@@ -381,6 +384,8 @@ class App:
 
         if theme.modern:
             self._build_header()
+            if self.title_bar is not None:
+                self.title_bar.give_back()  # (its header is made to go under Windows' title bar)
         else:
             self._build_toolbar()
         self.main_menu.button = self.menu_button
@@ -602,12 +607,16 @@ class App:
         self.search_entry.bind("<Escape>", lambda e: (self.search_var.set(""), self.tree.focus_set()))
 
     def _build_toolbar(self):
-        """The legacy look's toolbar: the ☰ menu and the sidebar's button, the buttons with their captions beside their
-        icons, and the search box at the right. (Where there's too little room, the captions go: see _fit_toolbar.)"""
-        root, px, theme = self.root, self.theme.px, self.theme
+        """The toolbar (Modernized's and the legacy look's): the ☰ menu and the sidebar's button, the buttons with their
+        captions beside their icons, and the search box at the right. (Where there's too little room, the captions go:
+        see _fit_toolbar.) On Windows 11 it's the window's title bar too (see chrome.py): the title at its left, and
+        the window's buttons at its right."""
+        root, px, theme, bar = self.root, self.theme.px, self.theme, self.title_bar
         tb = self._toolbar = self._tk(tk.Frame(root))
         tb.grid(row=1, column=0, sticky="we", padx=px(6), pady=px(4))
         self.buttons: dict[str, ToolButton] = {}
+        if bar is not None:
+            bar.make_title(tb).pack(side="left", padx=(px(10), px(14)))
 
         def sep():
             line = self._tk(tk.Frame(tb, width=1), "line")
@@ -627,6 +636,8 @@ class App:
                 b.pack(side="left", padx=px(1))
                 self.buttons[key] = b
 
+        if bar is not None:
+            bar.make_room(tb).pack(side="right")
         search = self._tk(tk.Frame(tb, highlightthickness=1), "surface2")
         self._tk(search, "border", "highlightbackground")
         self._tk(search, "accent", "highlightcolor")
@@ -655,7 +666,10 @@ class App:
         self.search_entry.bind("<Escape>", lambda e: (self.search_var.set(""), self.tree.focus_set()))
         tb.bind("<Configure>", lambda e: self._fit_toolbar(e.width))
 
-        self._tk(tk.Frame(root, height=1), "line").grid(row=2, column=0, sticky="we")
+        line = self._tk(tk.Frame(root, height=1), "line")
+        line.grid(row=2, column=0, sticky="we")
+        if bar is not None:
+            bar.take(tb, line, [self.menu_button, self.fold_button, *self.buttons.values(), search])
 
     def _light_search(self, on: bool) -> None:
         """The search box lights while it's typed in: its edge and its icon fade to the accent colour (and back)."""
@@ -691,6 +705,9 @@ class App:
         fixed = sum(b.winfo_reqwidth() + 2 * px(1) for b in (self.menu_button, self.fold_button))
         fixed += self._search_box.winfo_reqwidth() + px(10) + (sum(1 for i in self._toolbar_items() if i is None) + 1) * (
             1 + 2 * px(6)) + 2 * px(6)
+        bar = self.title_bar
+        if bar is not None and bar.title is not None and bar.room is not None:  # (the title, and the window's buttons)
+            fixed += bar.title.winfo_reqwidth() + px(24) + bar.room.winfo_reqwidth()
 
         def need(level: int) -> int:
             total = fixed
@@ -3202,6 +3219,8 @@ class App:
         self._configure_tags()
         self._row_cache.clear()
         style_window(self.root, self.theme)
+        if self.title_bar is not None:
+            self.title_bar.recolor()
         self.refresh()
 
     # ================================================================== polling

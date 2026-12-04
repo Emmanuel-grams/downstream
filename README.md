@@ -396,6 +396,10 @@ switch between them.
   for a bug report.
 - Settings keeps what you change there until you save it. Close it with its X or Esc after changing something, and it
   asks whether to save first; Cancel leaves without saving.
+- On Windows 11 the toolbar is the window's title bar, in either look: "Downstream" at its left, and the window's
+  minimize, maximize and close buttons in its top right-hand corner. Drag the row to move the window (or snap it),
+  double-click it to maximize, right-click it for the window menu; its top edge resizes the window, and the maximize
+  button opens Windows' snap layouts. Before Windows 11, Windows' own title bar stays.
 - Dark title bars and sharp text on high-DPI screens. The menus are drawn in the theme's colours
   too, and work like Windows menus: submenus on hover, arrow keys, Enter, Esc and first letters.
 

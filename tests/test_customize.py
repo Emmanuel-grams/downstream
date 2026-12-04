@@ -475,7 +475,7 @@ class CustomWindowTests(_WindowTests):
 
         for app in self.both():
             app.root.wm_maxsize(3000, 2000)  # (Tk keeps a window to the screen's size, and GitHub's machines have 1024 x 768)
-            app.root.geometry("1500x700+0+0")
+            app.root.geometry("1800x700+0+0")  # (room for them all, beside the title and the window's buttons)
             self.pump(0.3)
             self.assertEqual(captioned(app), list(app.buttons))
             self.assertLess(last_right(app), search_left(app))
@@ -483,7 +483,7 @@ class CustomWindowTests(_WindowTests):
             self.pump(0.3)
             self.assertLessEqual(set(captioned(app)), {"add"})
             self.assertLess(last_right(app), search_left(app), "nothing under the search box")
-            app.root.geometry("1500x700+0+0")
+            app.root.geometry("1800x700+0+0")
             self.pump(0.3)
             self.assertEqual(captioned(app), list(app.buttons))
 
@@ -887,6 +887,7 @@ class CustomWindowTests(_WindowTests):
             with mock.patch.object(widgets.Dialog, "show", lambda d, focus=None, wait=None: real(d, focus, False)):
                 d = dialogs.SettingsDialog(app, "window")
                 self.pump(0.2)
+                d.build_all()  # (a page filled later, while saving, would start from the settings as they were)
                 for name, label in (("density", "Compact"), ("open_done", "Shows it in its folder"), ("open_other", "Pauses or resumes it"),
                                     ("start_view", "Failed"), ("speed_units", "Bits (Mb/s)"), ("size_units", "By 1000"), ("folder_by", "Site"),
                                     ("tray_click", "Opens Add download")):
