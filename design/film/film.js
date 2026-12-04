@@ -1,6 +1,7 @@
 // The film, frame by frame: draw(ctx, t) gives what's seen at t seconds. Nothing depends on the clock.
 const W = 1280, H = 720, FPS = 24, D = 1.5;              // D: the windows were filmed at 150%
-const FONT = '"Segoe UI", sans-serif';                  // (the EG apps' type: never the Variable one)
+const FONT = '"EG Tessel", sans-serif';                 // the EG apps' type, as Modernized has it (downstream/fonts)
+const WINDOWS = '"Segoe UI", sans-serif';               // Windows' own, in the title bars it draws
 const BG = '#0e0e10', INK = '#e6e6ea', MUTED = '#a0a0aa', ACCENT = '#ff7a3d';   // Modernized's, behind its windows
 const pad = n => String(n).padStart(3, '0');
 const I = {};                                            // the footage
@@ -22,7 +23,9 @@ async function footage() {
     'still-modernized-dark', 'still-modernized-grey', 'still-modernized-light', 'still-legacy-light', 'still-legacy-dark'])
     jobs.push(load(n, `frames/${n}.png`));
   await Promise.all(jobs);
-  await document.fonts.load('600 40px "Segoe UI"').catch(() => 0);
+  for (const [file, weight] of [['EGTessel-Regular', '400'], ['EGTessel-SemiBold', '600'], ['EGTessel-Bold', '700']])
+    document.fonts.add(await new FontFace('EG Tessel', `url(fonts/${file}.ttf)`, { weight }).load());
+  await document.fonts.load('400 12px "Segoe UI"').catch(() => 0);
 }
 
 // ------------------------------------------------------------------ time
@@ -49,9 +52,10 @@ function background(c) {
   }
   c.drawImage(backdrop, 0, 0);
 }
-function text(c, s, x, y, size, { weight = 600, color = INK, alpha = 1, align = 'center', spacing = '-0.01em', base = 'alphabetic' } = {}) {
+function text(c, s, x, y, size, { weight = 600, color = INK, alpha = 1, align = 'center', spacing = '-0.01em', base = 'alphabetic',
+  family = FONT } = {}) {
   if (alpha <= 0) return;
-  c.save(); c.globalAlpha *= alpha; c.font = `${weight} ${size}px ${FONT}`; c.letterSpacing = spacing;
+  c.save(); c.globalAlpha *= alpha; c.font = `${weight} ${size}px ${family}`; c.letterSpacing = spacing;
   c.textAlign = align; c.textBaseline = base; c.fillStyle = color; c.fillText(s, x, y); c.restore();
 }
 // A scene's words: they come up from just below, and go.
@@ -110,7 +114,7 @@ function win(c, im, { x = W / 2, y = H / 2, k = 1, fx, fy, alpha = 1, main = fal
     c.fillStyle = bar; c.fillRect(0, 0, w * k, (BAR + 1) * k);
     if (main) {
       c.drawImage(I.logo, 10 * k, 8 * k, 16 * k, 16 * k);
-      text(c, 'Downstream', 34 * k, 21 * k, 12 * k, { weight: 400, color: ink, align: 'left', spacing: '0' });
+      text(c, 'Downstream', 34 * k, 21 * k, 12 * k, { weight: 400, color: ink, align: 'left', spacing: '0', family: WINDOWS });
     }
     glyphs(c, w * k, ink, k, main);
     c.imageSmoothingQuality = 'high';

@@ -6,6 +6,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+FONTS = HERE.parent.parent / "downstream" / "fonts"  # (EG Tessel, for the film's words: served as /fonts/...)
 frames: list[tuple[int, int, int, int, int, bytes]] = []
 fps = 25.0
 PAGE = b'<!doctype html><meta charset="utf-8"><title>film</title><body style="background:#111;color:#ccc;font:14px sans-serif">Film<script src="film.js"></script>'
@@ -59,6 +60,13 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_header("Content-Length", str(len(PAGE)))
             self.end_headers()
             self.wfile.write(PAGE)
+        elif self.path.startswith("/fonts/") and (FONTS / Path(self.path).name).suffix == ".ttf":
+            data = (FONTS / Path(self.path).name).read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "font/ttf")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
         else:
             super().do_GET()
 

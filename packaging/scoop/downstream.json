@@ -1,5 +1,5 @@
 {
-    "version": "1.32.0",
+    "version": "1.33.0",
     "description": "A download manager with parallel connections, pause and resume, queues with schedules, and signed updates",
     "homepage": "https://github.com/Emmanuel-grams/downstream",
     "license": {
@@ -8,8 +8,8 @@
     },
     "architecture": {
         "64bit": {
-            "url": "https://github.com/Emmanuel-grams/downstream/releases/download/v1.32.0/Downstream.exe",
-            "hash": "149cb6d5d025a955f265a725cb3fa712010723b273a07c9ca7e3c0436426e503"
+            "url": "https://github.com/Emmanuel-grams/downstream/releases/download/v1.33.0/Downstream.exe",
+            "hash": "45316149a902af4581a04246831046a433a5d4b4ef858bcf4721d17f128ed428"
         }
     },
     "bin": "Downstream.exe",
