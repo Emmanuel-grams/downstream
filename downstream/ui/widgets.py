@@ -601,10 +601,15 @@ class SegmentBar(tk.Canvas):
 
 
 class ToastManager:
-    """Small notifications that slide up from the bottom-right corner, above the taskbar.
+    """Small notifications that slide up from the bottom-right corner (or the one chosen), above the taskbar.
 
-    They keep the legacy look's colours in either look.
+    In Modernized they're in the EG apps' style, laid out as Windows 11's own: a panel in the window's colours, rounded by
+    Windows with a hairline round it, Downstream's logo and name at the top, an icon tinted by kind beside the title, and
+    the actions as buttons along the foot. In the legacy look they're as they always were, in its colours and type. In
+    both they come in from the screen's edge, fade quickly away, and those still showing glide into the room one leaves.
     """
+
+    WIDTH = 360  # px at 100 %, in Modernized
 
     def __init__(self, root: tk.Tk, theme: Theme):
         self.root, self.theme = root, theme
@@ -621,7 +626,7 @@ class ToastManager:
              duration: int = 6000):
         if self.quiet and winapi.busy_screen():
             return
-        c, px, f = self.theme.legacy, self.theme.px, self.theme.toast_fonts
+        px = self.theme.px
         win = tk.Toplevel(self.root)
         win.withdraw()
         win.overrideredirect(True)
@@ -630,6 +635,43 @@ class ToastManager:
             win.attributes("-alpha", 0.0)
         except tk.TclError:
             pass
+        win._closing = False
+
+        def act(cb):
+            if not win._closing:  # (once: it's fading away)
+                self._close(win)
+                cb()
+
+        modernized = getattr(self.theme, "modernized", False)
+        (self._eg if modernized else self._legacy)(win, title, message, kind, actions or [], act)
+        win.update_idletasks()
+        width = px(self.WIDTH) if modernized else max(px(340), win.winfo_reqwidth())
+        height = win.winfo_reqheight()
+        win._size = (width, height)
+        win._shown = 1.0 if self.still else 0.0
+        win._hover = False
+        win._timers = []  # cancelled when it closes
+        win.bind("<Enter>", lambda e=None: setattr(win, "_hover", True))
+        win.bind("<Leave>", lambda e=None: setattr(win, "_hover", False))
+        self.toasts.append(win)
+        self._layout()
+        win.deiconify()
+        if modernized and winapi.rounds_windows():
+            winapi.set_round_corners(win)
+            winapi.set_window_colors(win, border=self.theme.c["border"])
+        self._fade(win, 1.0 if self.still else 0.0)
+        if self.seconds > 0:
+            duration = max(duration, self.seconds * 1000)
+        if self.seconds >= 0:
+            win._timers.append(win.after(duration, lambda: self._expire(win)))
+        if self.speak is not None:
+            self.speak(title, message)
+        if self.told is not None:
+            self.told(win, title, message)
+
+    def _legacy(self, win, title: str, message: str, kind: str, actions: list, act: Callable) -> None:
+        """The legacy look's: square, in its own colours and type, the actions as links."""
+        c, px, f = self.theme.legacy, self.theme.px, self.theme.toast_fonts
         frame = tk.Frame(win, bg=c["surface"], highlightthickness=1, highlightbackground=c["border"])
         frame.pack(fill="both", expand=True)
         color = {"success": c["success"], "error": c["danger"], "warning": c["warning"]}.get(kind, c["accent"])
@@ -649,29 +691,61 @@ class ToastManager:
             for text, cb in actions:
                 b = tk.Label(bar, text=text, font=f["bold"], bg=c["surface"], fg=c["accent"], cursor="hand2")
                 b.pack(side="left", padx=(0, px(16)))
-                b.bind("<Button-1>", lambda e=None, cb=cb: (self._close(win), cb()))
+                b.bind("<Button-1>", lambda e=None, cb=cb: act(cb))
         frame.columnconfigure(1, weight=1)
-        win.update_idletasks()
-        width = max(px(340), win.winfo_reqwidth())
-        height = win.winfo_reqheight()
-        win._size = (width, height)
-        win._shown = 1.0 if self.still else 0.0
-        win._hover = False
-        win._timers = []  # cancelled when it closes
-        win.bind("<Enter>", lambda e=None: setattr(win, "_hover", True))
-        win.bind("<Leave>", lambda e=None: setattr(win, "_hover", False))
-        self.toasts.append(win)
-        self._layout()
-        win.deiconify()
-        self._fade(win, 1.0 if self.still else 0.0)
-        if self.seconds > 0:
-            duration = max(duration, self.seconds * 1000)
-        if self.seconds >= 0:
-            win._timers.append(win.after(duration, lambda: self._expire(win)))
-        if self.speak is not None:
-            self.speak(title, message)
-        if self.told is not None:
-            self.told(win, title, message)
+
+    def _eg(self, win, title: str, message: str, kind: str, actions: list, act: Callable) -> None:
+        """Modernized's, in the EG apps' style and Windows 11's layout (see the class)."""
+        theme, c, px, f = self.theme, self.theme.c, self.theme.px, self.theme.fonts
+        bg = c["surface"]
+        edge = 0 if winapi.rounds_windows() else 1  # (Windows 11 draws the hairline, round the rounded corners)
+        frame = tk.Frame(win, bg=bg, highlightthickness=edge, highlightbackground=c["border"],
+                         padx=px(16), pady=0)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(1, weight=1)
+        icon, gap = px(16), px(12)
+        frame.columnconfigure(0, minsize=icon + gap)
+
+        # whose it is, and the way to close it
+        head = tk.Frame(frame, bg=bg)
+        head.grid(row=0, column=0, columnspan=2, sticky="we", pady=(px(10), px(8)))
+        from .modern import logo_image
+
+        logo = logo_image(win, px(16))
+        mark = tk.Label(head, image=logo, bg=bg, bd=0)
+        mark.image = logo
+        mark.pack(side="left")
+        tk.Label(head, text="Downstream", font=f["small"], bg=bg, fg=c["muted"]).pack(side="left", padx=(px(8), 0))
+        # (its glyph in line with the text's right edge, the room round it to click in reaching into the margin)
+        close = tk.Label(frame, text=theme.glyph("clear"), font=f["icon_tiny"], bg=bg, fg=c["faint"], cursor="hand2",
+                         padx=px(8), pady=px(6))
+        close.place(in_=head, relx=1.0, x=px(8), rely=0.5, anchor="e")
+        close.bind("<Button-1>", lambda e=None: self._close(win))
+        close.bind("<Enter>", lambda e=None: close.configure(fg=c["text"]))
+        close.bind("<Leave>", lambda e=None: close.configure(fg=c["faint"]))
+
+        # what happened
+        color = {"success": c["success"], "error": c["danger"], "warning": c["warning"]}.get(kind, c["accent"])
+        glyph = {"success": "check", "error": "error", "warning": "warning"}.get(kind, "info")
+        text = px(self.WIDTH) - 2 * px(16) - icon - gap
+        tk.Label(frame, text=theme.glyph(glyph), font=f["icon_small"], bg=bg, fg=color, anchor="w").grid(
+            row=1, column=0, sticky="nw", pady=(px(1), 0))
+        tk.Label(frame, text=title, font=f["bold"], bg=bg, fg=c["text"], anchor="w", justify="left",
+                 wraplength=text).grid(row=1, column=1, sticky="we")
+        tk.Label(frame, text=message, font=f["base"], bg=bg, fg=c["muted"], anchor="w", justify="left",
+                 wraplength=text).grid(row=2, column=1, sticky="we", pady=(px(2), 0))
+
+        # what to do about it: buttons as wide as each other, across the foot
+        if actions:
+            bar = tk.Frame(frame, bg=bg)
+            bar.grid(row=3, column=0, columnspan=2, sticky="we", pady=(px(14), 0))
+            for i, (label, cb) in enumerate(actions):
+                ttk.Button(bar, text=label, style="Surface.TButton", takefocus=False,
+                           command=lambda cb=cb: act(cb)).grid(row=0, column=2 * i, sticky="we")
+                bar.columnconfigure(2 * i, weight=1, uniform="action")
+                if i:
+                    bar.columnconfigure(2 * i - 1, minsize=px(8))  # (the gap between: a column of its own)
+        tk.Frame(frame, bg=bg, height=px(16)).grid(row=4, column=0, columnspan=2)
 
     def _expire(self, win):
         if not win.winfo_exists():
@@ -703,7 +777,9 @@ class ToastManager:
             return 0
         return round(at[2] * self.theme.px(motion.TOAST_RISE) * (1 - motion.enter(shown)))
 
-    def _close(self, win):
+    def _close(self, win, at_once: bool = False):
+        """It goes: fading quickly away as it drops back towards the screen's edge (motion.FAST), while those still
+        showing glide into the room it leaves. At once with movement kept to a minimum, or when asked."""
         if win in self.toasts:
             self.toasts.remove(win)
         for timer in getattr(win, "_timers", ()):
@@ -711,15 +787,46 @@ class ToastManager:
                 win.after_cancel(timer)
             except tk.TclError:
                 pass
-        try:
-            win.destroy()
-        except tk.TclError:
-            pass
+        win._timers = []
         self._layout()
+        clock = fx.clock_for(self.root)
+        try:
+            shown = win.winfo_exists() and win.winfo_viewable()
+        except tk.TclError:
+            shown = False
+        if at_once or self.still or not clock.enabled or not shown or getattr(win, "_closing", False):
+            clock.stop(("toast-out", str(win)))
+            clock.stop(("toast-glide", str(win)))
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+            return
+        win._closing = True
+        winapi.set_click_through(win)  # (a second click goes to what's under it)
+        clock.stop(("toast-glide", str(win)))
+        start = float(win.attributes("-alpha"))
+        x, y = win.winfo_x(), win.winfo_y()
+        drop = self.theme.px(motion.TOAST_RISE) * (getattr(win, "_at", None) or (0, 0, 1))[2]
 
-    def close_all(self):
+        def step(t):
+            try:
+                win.attributes("-alpha", start * (1 - t))
+                win.geometry(f"+{x}+{y + round(drop * t)}")
+            except tk.TclError:
+                pass
+
+        def gone():
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+        clock.tween(("toast-out", str(win)), motion.FAST, step, gone, ease=lambda t: t * t)
+
+    def close_all(self, at_once: bool = True):
         for win in list(self.toasts):
-            self._close(win)
+            self._close(win, at_once)
 
     def _layout(self):
         px = self.theme.px
@@ -731,11 +838,35 @@ class ToastManager:
             w, h = win._size
             if not down:
                 y -= h
+            was = getattr(win, "_at", None)
             win._at = (left + px(12) if on_left else right - w - px(12), y, -1 if down else 1)
-            win.geometry(f"{w}x{h}+{win._at[0]}+{y + self._rise(win)}")
+            if was is not None and was[:2] != win._at[:2] and getattr(win, "_shown", 0) >= 1:
+                self._glide(win, was)
+            else:
+                win.geometry(f"{w}x{h}+{win._at[0]}+{y + self._rise(win)}")
             y += h + px(8) if down else -px(8)
         for win in self.toasts[:-4]:
             self._close(win)
+
+    def _glide(self, win, was) -> None:
+        """From where it is to its new place (win._at), as the EG apps move things (motion.NORMAL, the move curve)."""
+        clock = fx.clock_for(self.root)
+        now = getattr(win, "_now", None) if clock.running(("toast-glide", str(win))) else None
+        x0, y0 = now or was[:2]
+        w, h = win._size
+
+        def step(t):
+            at = win._at
+            win._now = (round(x0 + (at[0] - x0) * t), round(y0 + (at[1] - y0) * t))
+            try:
+                win.geometry(f"{w}x{h}+{win._now[0]}+{win._now[1]}")
+            except tk.TclError:
+                pass
+
+        if self.still:
+            step(1.0)
+            return
+        clock.tween(("toast-glide", str(win)), motion.NORMAL, step, ease=motion.move)
 
 
 # --------------------------------------------------------------------------- dialogs

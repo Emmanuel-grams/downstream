@@ -257,7 +257,7 @@ class InTheWindowTests(_WindowTests):
                     self.pump(0.4)
                     self.assertEqual(len(app.toasts.toasts), 1, "it stays")
                     self.assertGreater(float(app.toasts.toasts[0].attributes("-alpha")), 0.9, "and appeared at once")
-                    self.assertEqual(app.toasts.toasts[0].winfo_children()[0].cget("bg"), app.theme.legacy["surface"])
+                    self.assertEqual(app.toasts.toasts[0].winfo_children()[0].cget("bg"), app.theme.c["surface"], "in its colours")
                     app.root.event_generate("<Escape>")
                     self.pump(0.05)
                     if app.toasts.toasts:  # (a window that's never been shown gets no keys)

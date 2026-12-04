@@ -2,7 +2,8 @@
 
 Three looks, each dark or light: "modernized" (the one Downstream starts with: the legacy look's stillness, with the
 modern look's layout and rounded controls, in the colours of the EG apps), "legacy" (the original flat look, unchanged)
-and "modern" (gradients, glow and animation). Notifications always use the legacy colours.
+and "modern" (gradients, glow and animation). Notifications follow the look: in the EG style in Modernized, as they
+always were in the others (in the legacy colours and type: self.legacy, self.toast_fonts).
 
 The modern look is deprecated: retired for now (config.MODERN_LOOK), so Downstream offers Modernized and legacy. Its
 styles stay here, kept working by the tests, until it comes back or goes for good. Modernized shares its layout and its
@@ -26,7 +27,7 @@ LOOKS = ("modernized", "modern", "legacy")
 # Modernized's type: EG Tessel, the EG apps' own family, free under the SIL Open Font License 1.1 (downstream/fonts/
 # OFL.txt). Downstream carries its static TTFs (Regular, SemiBold and Bold) and makes them usable to itself alone as it
 # starts: nothing is installed in Windows. As with Segoe UI, its SemiBold is a family of its own. Should they not load,
-# Modernized has Segoe UI, as before; the legacy look and notifications always do.
+# Modernized has Segoe UI, as before; the legacy look always does.
 EG_TYPE = ("EG Tessel", "EG Tessel SemiBold")
 TYPE_FILES = ("EGTessel-Regular.ttf", "EGTessel-SemiBold.ttf", "EGTessel-Bold.ttf")
 _type_loaded: dict[Path, bool] = {}  # (each folder loaded from: whether its fonts could be)
@@ -307,7 +308,7 @@ class Theme:
         self.eg_type = EG_TYPE if all(f in families for f in EG_TYPE) else None
         self.fonts = {name: tkfont.Font(root) for name in LEGACY_TYPE}
         # Notifications keep the legacy look's type in either look, as they keep its colours.
-        self.toast_fonts = {name: tkfont.Font(root) for name in ("base", "bold", "small", "icon")}
+        self.toast_fonts = {name: tkfont.Font(root) for name in ("base", "bold", "small", "icon")}  # (the legacy look's notifications')
         self.link_font = tkfont.Font(root)
         self._set_type()
         # Only the modern look's own pieces (the startup animation, the toolbar) use these.

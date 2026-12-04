@@ -352,6 +352,46 @@ class WindowTests(_WindowTests):
         self.assertEqual(win.winfo_rooty(), y, "then in it")
         app.toasts.close_all()
 
+    def test_notifications_go_quietly_and_make_room(self):
+        for look in ("modernized", "legacy"):
+            app = self.make(look=look, toast_corner="br")
+            toasts = app.toasts
+            toasts.still = False
+            done = []
+            toasts.show("Download complete", "a.zip", duration=60000)
+            toasts.show("Download complete", "b.zip", duration=60000, actions=[("Open", lambda: done.append(1))])
+            older, newer = toasts.toasts
+            self.pump(0.4)
+            place = older.winfo_rooty()
+            self.assertGreater(newer.winfo_rooty(), place, look)  # (the newest nearest the corner)
+            toasts._close(newer)
+            self.assertEqual(toasts.toasts, [older], "it's gone from the list at once")
+            self.pump(0.05)
+            self.assertTrue(newer.winfo_exists(), "but fades away")
+            self.assertLess(float(newer.attributes("-alpha")), 0.97, look)
+            self.assertGreater(older.winfo_rooty(), place, "while the other makes for the room it leaves")
+            self.pump(0.5)
+            self.assertFalse(newer.winfo_exists(), look)
+            self.assertEqual(older.winfo_rooty(), older._at[1], "and is there")
+
+            # an action is done once, however quickly it's clicked again as the notification goes
+            toasts.show("Download complete", "c.zip", duration=60000, actions=[("Open", lambda: done.append(1))])
+            win = toasts.toasts[-1]
+            self.pump(0.3)
+            act = next(w for w in self.all_widgets(win) if isinstance(w, (ttk.Button, tk.Label)) and w.cget("text") == "Open")
+            for _ in range(2):
+                if isinstance(act, ttk.Button):
+                    act.invoke()
+                else:
+                    act.event_generate("<Button-1>")
+            self.assertEqual(done, [1], look)
+
+            # and with movement kept to a minimum, at once
+            toasts.still = True
+            toasts._close(older)
+            self.assertFalse(older.winfo_exists(), look)
+            toasts.close_all()
+
 
 for _name in [n for n in dir(_WindowTests) if n.startswith("test_")]:
     if _name not in WindowTests.__dict__:  # (test_looks runs its own)

@@ -379,7 +379,7 @@ class StyleTests(TkCase):
         theme.switch("dark", "legacy")
         self.assertEqual(theme.fonts["base"].cget("size"), 9, "the legacy look's own sizes")
         self.assertEqual(theme.fonts["title"].cget("weight"), "bold")
-        self.assertEqual(str(theme.toast_fonts["base"].actual()), toast, "notifications look the same in both")
+        self.assertEqual(str(theme.toast_fonts["base"].actual()), toast, "the legacy look's notifications keep their type")
         self.assertEqual(str(theme.fonts["base"].actual()), toast)
         theme.switch("dark", "modernized")
         self.assertEqual(ramp(), {"base": 13, "small": 11, "heading": 15, "title": 20}, "and back again")
@@ -450,7 +450,7 @@ class StyleTests(TkCase):
         self.assertEqual(tkfont.nametofont("TkDefaultFont").cget("family"), "EG Tessel", "for what has no font of its own")
         self.assertEqual(theme.fonts["mono"].cget("family"), theme.mono_family, "logs and addresses stay monospaced")
         windows = theme.windows_type[0]
-        self.assertEqual(theme.toast_fonts["base"].cget("family"), windows, "notifications keep the legacy look's type")
+        self.assertEqual(theme.toast_fonts["base"].cget("family"), windows, "the legacy look's notifications keep Windows' own")
         theme.switch("dark", "legacy")
         self.assertEqual({theme.fonts[name].cget("family") for name in expect}, {windows}, "the legacy look keeps its own")
         self.assertEqual(tkfont.nametofont("TkDefaultFont").cget("family"), windows)
@@ -1248,20 +1248,52 @@ class FeedbackTests(TkCase):
 
 
 class ToastTests(TkCase):
-    def test_notifications_keep_the_legacy_look(self):
+    def test_in_the_legacy_look_as_they_were(self):
         from downstream.ui.widgets import ToastManager
 
-        for look in ("modernized", "legacy"):
-            theme = Theme(self.root, "dark", look)
+        theme = Theme(self.root, "dark", "legacy")
+        toasts = ToastManager(self.root, theme)
+        toasts.show("Download complete", "file.zip", "success", actions=[("Open", lambda: None)])
+        win = toasts.toasts[-1]
+        frame = win.winfo_children()[0]
+        self.assertEqual(frame.cget("bg"), PALETTES["dark"]["surface"])
+        self.assertEqual(frame.cget("highlightbackground"), PALETTES["dark"]["border"])
+        icon = frame.grid_slaves(row=0, column=0)[0]
+        self.assertEqual(icon.cget("fg"), PALETTES["dark"]["success"])
+        self.assertEqual(icon.cget("font"), str(theme.toast_fonts["icon"]))
+        self.assertFalse([w for w in WindowTests.all_widgets(win) if isinstance(w, ttk.Button)], "its actions are links")
+        toasts.close_all()
+
+    def test_in_modernized_in_the_eg_style(self):
+        from downstream import winapi
+        from downstream.ui.widgets import ToastManager
+
+        for name, shade in (("dark", "dark"), ("dark", "grey"), ("light", "dark")):
+            theme = Theme(self.root, name, "modernized", shade=shade)
+            theme.apply()
+            c, px = theme.c, theme.px
+            self.assertEqual(c["surface"], MODERNIZED_PALETTES[shade if name == "dark" else "light"]["surface"])
             toasts = ToastManager(self.root, theme)
-            toasts.show("Download complete", "file.zip", "success")
+            toasts.show("Download complete", "file.zip", "success",
+                        actions=[("Open", lambda: None), ("Show in folder", lambda: None)])
             win = toasts.toasts[-1]
+            self.pump()
             frame = win.winfo_children()[0]
-            self.assertEqual(frame.cget("bg"), PALETTES["dark"]["surface"], look)
-            self.assertEqual(frame.cget("highlightbackground"), PALETTES["dark"]["border"], look)
-            icon = frame.grid_slaves(row=0, column=0)[0]
-            self.assertEqual(icon.cget("fg"), PALETTES["dark"]["success"], look)
-            toasts._close(win)
+            self.assertEqual(frame.cget("bg"), c["surface"], "in the window's colours")
+            self.assertEqual(int(frame.cget("highlightthickness")), 0 if winapi.rounds_windows() else 1,
+                             "Windows 11 draws its edge, round the corners it rounds")
+            self.assertEqual(win.winfo_width(), px(ToastManager.WIDTH))
+            labels = {str(w.cget("text")): w for w in WindowTests.all_widgets(win) if isinstance(w, tk.Label)}
+            self.assertIn("Downstream", labels, "whose it is")
+            self.assertEqual(labels["Download complete"].cget("font"), str(theme.fonts["bold"]))
+            self.assertEqual(labels["file.zip"].cget("fg"), c["muted"])
+            self.assertEqual(labels[theme.glyph("check")].cget("fg"), c["success"])
+            buttons = [w for w in WindowTests.all_widgets(win) if isinstance(w, ttk.Button)]
+            self.assertEqual([str(b.cget("text")) for b in buttons], ["Open", "Show in folder"])
+            self.assertEqual({str(b.cget("style")) for b in buttons}, {"Surface.TButton"}, "rounded, on the panel")
+            self.assertEqual(len({b.winfo_width() for b in buttons}), 1, "as wide as each other")
+            self.assertEqual(sum(b.winfo_width() for b in buttons) + px(8), win.winfo_width() - 2 * px(16), "across the foot")
+            toasts.close_all()
 
 
 def _free_port() -> int:

@@ -1447,7 +1447,7 @@ class App:
                 sequence = keymap.sequence(self.keys[action])
                 r.bind(sequence, (lambda e, run=run: (run(), "break")[1]) if action in keymap.ANYWHERE else guard(run))
                 self._bound.append(sequence)
-        r.bind("<Escape>", lambda e: self.toasts.close_all())
+        r.bind("<Escape>", lambda e: self.toasts.close_all(at_once=False))
 
     def _bind_tree_keys(self):
         """(Open and Properties are the list's own keys.)"""

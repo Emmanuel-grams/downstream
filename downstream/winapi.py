@@ -295,6 +295,11 @@ def fine_timer(on: bool) -> None:
         pass
 
 
+def rounds_windows() -> bool:
+    """Whether Windows rounds a frameless window's corners and colours its edge when asked (Windows 11)."""
+    return IS_WINDOWS and sys.getwindowsversion().build >= 22000
+
+
 def set_round_corners(widget, small: bool = False) -> None:
     """Windows 11: round the corners of a window that has no frame (popups, the startup animation)."""
     if not IS_WINDOWS:

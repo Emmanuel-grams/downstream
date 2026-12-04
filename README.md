@@ -299,9 +299,9 @@ switch between them.
 
 **Making it your own** (in any look)
 - **Colours** (Settings > Appearance): seven sets, Windows' accent colour, or any colour. Text stays readable with every one.
-  Notifications keep theirs. The app's icon takes the colours too (unless you turn that off): in the window and on the taskbar,
-  in the notification area, on its shortcuts and taskbar pin, in Settings > Apps, and inside Downstream. The program files
-  themselves keep the usual icon.
+  Notifications take them in Modernized, and keep theirs in the legacy look. The app's icon takes the colours too (unless
+  you turn that off): in the window and on the taskbar, in the notification area, on its shortcuts and taskbar pin, in
+  Settings > Apps, and inside Downstream. The program files themselves keep the usual icon.
 - **The window** (Settings > Window, and the View menu): how tall the rows are, which columns the list has (also by
   right-clicking its headings; Site, Category, Queue, Folder and Finished are there to add), which buttons the toolbar has and
   whether they have captions, the sidebar, its categories and numbers, the status bar and what's in it, progress in the
@@ -353,7 +353,9 @@ switch between them.
   are in a rar without being compressed can't be checked this way.)
 - Clipboard watching: copy a link to a `.zip`, `.iso`, `.mp4` and so on, and Downstream offers to
   download it. The file types are editable in Settings.
-- Notifications with Open and Show in folder, and an optional sound.
+- Notifications with Open and Show in folder, and an optional sound. In Modernized they're in the EG apps' style, laid out
+  as Windows 11's own: Downstream's name at the top, an icon by kind, the actions as buttons along the foot. They come in
+  from the screen's edge and fade away, and the others glide into the room one leaves.
 - Keeps the PC awake while downloads run.
 - **A drop window** (View > Drop window): small, above the others and wherever you drag it. Drop links on it, see how far the downloads
   are, click it to open Downstream. It hides while something is full screen.
