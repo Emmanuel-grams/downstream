@@ -20,9 +20,16 @@ _IID_ARRAY = "{92CA9DCD-5622-4BBA-A805-5E9F541BD8C9}"  # IObjectArray
 _PKEY_TITLE = ("{F29F85E0-4FF9-1068-AB91-08002B27B3D9}", 2)
 
 
+def _left_alone(app_id: str) -> bool:
+    """Downstream's own list is the real copy's: one tried out away from the real thing (DOWNSTREAM_TEST_REGISTRY, as
+    in install.py) doesn't change it."""
+    return app_id == APP_ID and bool(os.environ.get("DOWNSTREAM_TEST_REGISTRY"))
+
+
 def set_tasks(exe: str, tasks: list[tuple[str, str]], app_id: str = APP_ID) -> bool:
-    """tasks: (what it says, the argument it starts Downstream with). False if Windows wouldn't have it."""
-    if not IS_WINDOWS:
+    """tasks: (what it says, the argument it starts Downstream with). False if Windows wouldn't have it (or it's
+    left alone)."""
+    if not IS_WINDOWS or _left_alone(app_id):
         return False
     from .com import GUID, W, guid
 
@@ -54,7 +61,7 @@ def set_tasks(exe: str, tasks: list[tuple[str, str]], app_id: str = APP_ID) -> b
 
 
 def clear(app_id: str = APP_ID) -> None:
-    if not IS_WINDOWS:
+    if not IS_WINDOWS or _left_alone(app_id):
         return
     from .com import W
 

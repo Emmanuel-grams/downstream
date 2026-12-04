@@ -371,6 +371,15 @@ class WindowsTests(Trial):
                                            "Downstream.Tests"))
         jumplist.clear("Downstream.Tests")
 
+    def test_a_copy_being_tried_out_leaves_the_real_taskbar_list_alone(self):
+        with mock.patch.object(jumplist, "create_instance") as made:
+            self.assertFalse(jumplist.set_tasks(sys.executable, [("Add download", "--add")]))
+            jumplist.clear()
+            made.assert_not_called()
+            with mock.patch.dict(os.environ, {"DOWNSTREAM_TEST_REGISTRY": ""}):
+                jumplist.clear()
+            self.assertEqual(made.called, WINDOWS)  # (the real copy's own)
+
 
 class UpdatingTests(Trial):
     def test_each_kind_has_its_own_signed_file(self):
