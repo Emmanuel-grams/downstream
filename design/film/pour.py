@@ -1,5 +1,5 @@
-"""The logo's pictures for the film (film.js), drawn by the app's own downstream/ui/logo.py: the whole of it, small for
-the title bars and large for the end; and the layers the opening moves, the tile and the arrow, with the water at each
+"""The logo's pictures for the film (film.js), drawn by the app's own downstream/ui/logo.py: the whole of it, large
+for the end; and the layers the opening moves, the tile and the arrow, with the water at each
 step of its pour (ui/opening.py's poured). The opening card is filmed at 1.6 times its size, so these are too.
 
 python pour.py   (from this folder; they go in frames/)
@@ -30,7 +30,6 @@ def write(name: str, rows: list[bytearray]) -> None:
 
 
 OUT.mkdir(exist_ok=True)
-write("logo-24", logo.rgba_rows(24))  # (a title bar's, at 150%)
 write("logo-132", logo.rgba_rows(132, samples=2))
 for part in ("tile", "arrow"):
     write(part, logo.rgba_rows(SIZE, part, samples=2))

@@ -54,7 +54,8 @@ for f, a, r in ((user32.GetAncestor, [wintypes.HWND, wintypes.UINT], wintypes.HW
                 (gdi32.GetDIBits, [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT, ctypes.c_void_p,
                                    ctypes.c_void_p, wintypes.UINT], ctypes.c_int),
                 (user32.ReleaseDC, [wintypes.HWND, wintypes.HDC], ctypes.c_int), (gdi32.DeleteDC, [wintypes.HDC], wintypes.BOOL),
-                (gdi32.DeleteObject, [wintypes.HANDLE], wintypes.BOOL)):
+                (gdi32.DeleteObject, [wintypes.HANDLE], wintypes.BOOL),
+                (user32.SendMessageW, [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM], ctypes.c_ssize_t)):
     f.argtypes, f.restype = a, r
 
 shots: list[tuple[str, int, int, bytes]] = []
@@ -329,7 +330,16 @@ def graph(seconds, now=None):
     app.speed_peak = max(app.speed_history)
 
 
+
+
+def in_front():
+    """Its title and buttons as they are when it's the window in front (the filmed window never takes the focus)."""
+    if app.title_bar is not None:
+        user32.SendMessageW(app.title_bar.frame, 0x0086, 1, 0)  # WM_NCACTIVATE
+
+
 pump(.6)
+in_front()
 if app.shelf is None:  # (the list shows the first one's details)
     app.tree.selection_set(tasks[0].id)
 manager.total_speed = lambda: 130 * MB
@@ -343,10 +353,13 @@ tag = f"{look}-{theme_name}"
 for scene in scenes:
     if scene == "still":
         app.refresh()
+        in_front()
         pump(.8)
         app.speed_graph.draw()
         shoot(root, f"still-{tag}")
     elif scene == "run":  # the first one gets to its end, and the next is looked at
+        in_front()
+        pump(.4)
         n, fps = 88, 12.5
         t0 = time.time()
         for i in range(n):

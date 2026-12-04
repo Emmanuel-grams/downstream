@@ -1,7 +1,6 @@
 // The film, frame by frame: draw(ctx, t) gives what's seen at t seconds. Nothing depends on the clock.
 const W = 1280, H = 720, FPS = 24, D = 1.5;              // D: the windows were filmed at 150%
 const FONT = '"EG Tessel", sans-serif';                 // the EG apps' type, as Modernized has it (downstream/fonts)
-const WINDOWS = '"Segoe UI", sans-serif';               // Windows' own, in the title bars it draws
 const BG = '#0e0e10', INK = '#e6e6ea', MUTED = '#a0a0aa', ACCENT = '#ff7a3d';   // Modernized's, behind its windows
 const pad = n => String(n).padStart(3, '0');
 const I = {};                                            // the footage
@@ -10,12 +9,12 @@ const load = (key, src) => new Promise((ok, no) => {
   const im = new Image(); im.onload = () => { I[key] = im; ok(); }; im.onerror = () => no(src); im.src = src;
 });
 
-// The logo, as the app draws it (pour.py makes these from ui/logo.py): whole, for the title bars and the end; and the
+// The logo, as the app draws it (pour.py makes these from ui/logo.py): whole, for the end; and the
 // layers its opening moves (ui/opening.py), the tile with its ring, the arrow, and the water at each step of its pour.
 const POURS = 40;
 
 async function footage() {
-  const jobs = [load('logo', 'frames/logo-24.png'), load('big', 'frames/logo-132.png'), load('tile', 'frames/tile.png'),
+  const jobs = [load('big', 'frames/logo-132.png'), load('tile', 'frames/tile.png'),
     load('arrow', 'frames/arrow.png')];
   for (let i = 1; i <= POURS; i++) jobs.push(load('water' + i, `frames/water-${String(i).padStart(2, '0')}.png`));
   for (let i = 0; i < 88; i++) jobs.push(load('run' + i, `frames/run-${pad(i)}.png`));
@@ -25,7 +24,6 @@ async function footage() {
   await Promise.all(jobs);
   for (const [file, weight] of [['EGTessel-Regular', '400'], ['EGTessel-SemiBold', '600'], ['EGTessel-Bold', '700']])
     document.fonts.add(await new FontFace('EG Tessel', `url(fonts/${file}.ttf)`, { weight }).load());
-  await document.fonts.load('400 12px "Segoe UI"').catch(() => 0);
 }
 
 // ------------------------------------------------------------------ time
@@ -76,27 +74,24 @@ function scrim(c, alpha) {
   g.addColorStop(0, 'rgba(14,14,16,1)'); g.addColorStop(.66, 'rgba(14,14,16,1)'); g.addColorStop(1, 'rgba(14,14,16,0)');
   c.save(); c.globalAlpha = alpha; c.fillStyle = g; c.fillRect(0, 0, W, 190); c.restore();
 }
-const BAR = 32;                                          // a title bar's height
+const BAR = 32;                                          // the height of the title bar Windows gives a dialog
 const BARS = {                                         // each look's title bar, and the ink on it
   'modernized-dark': ['#151517', '#e6e6ea'], 'modernized-grey': ['#24252a', '#e9e9ee'], 'modernized-light': ['#eeeef1', '#1d1d22'],
   'legacy-dark': ['#202020', '#ffffff'], 'legacy-light': ['#f3f3f3', '#1a1a1a'],
 };
-function glyphs(c, right, color, k, all) {
+function close(c, right, color, k) {
   c.save(); c.strokeStyle = color; c.lineWidth = 1 * k; c.globalAlpha *= .85;
   const y = BAR / 2 * k, s = 5 * k;
-  let x = right - 23 * k;
+  const x = right - 23 * k;
   c.beginPath(); c.moveTo(x - s, y - s); c.lineTo(x + s, y + s); c.moveTo(x + s, y - s); c.lineTo(x - s, y + s); c.stroke();
-  if (all) {
-    x -= 46 * k; c.strokeRect(x - s, y - s, 2 * s, 2 * s);
-    x -= 46 * k; c.beginPath(); c.moveTo(x - s, y); c.lineTo(x + s, y); c.stroke();
-  }
   c.restore();
 }
-// A window: one filmed picture (or two, one wiped over the other), with the frame Windows gives it.
+// A window: one filmed picture (or two, one wiped over the other), in the frame Windows gives it. The main window is its own
+// title bar (its toolbar, with its title and the window's buttons, is in the picture); a dialog has Windows' over it.
 // fx, fy: the point of it (in its own units) that's at x, y on the screen.
 function win(c, im, { x = W / 2, y = H / 2, k = 1, fx, fy, alpha = 1, main = false, look = 'modernized-dark', wipe, parts } = {}) {
   if (alpha <= 0) return null;
-  const w = im.width / D, h = im.height / D + BAR;
+  const bar = main ? 0 : BAR, w = im.width / D, h = im.height / D + bar;
   fx = fx ?? w / 2; fy = fy ?? h / 2;
   const left = x - fx * k, top = y - fy * k, r = 8 * k;
   c.save();
@@ -107,19 +102,14 @@ function win(c, im, { x = W / 2, y = H / 2, k = 1, fx, fy, alpha = 1, main = fal
   c.fillStyle = BARS[look][0]; c.beginPath(); c.roundRect(0, 0, w * k, h * k, r); c.fill();
   c.restore();
   const paint = (picture, skin, x0, x1) => {
-    const [bar, ink] = BARS[skin];
+    const [fill, ink] = BARS[skin];
     c.save();
     c.beginPath(); c.rect(x0, 0, x1 - x0, h * k); c.clip();
     c.beginPath(); c.roundRect(0, 0, w * k, h * k, r); c.clip();
-    c.fillStyle = bar; c.fillRect(0, 0, w * k, (BAR + 1) * k);
-    if (main) {
-      c.drawImage(I.logo, 10 * k, 8 * k, 16 * k, 16 * k);
-      text(c, 'Downstream', 34 * k, 21 * k, 12 * k, { weight: 400, color: ink, align: 'left', spacing: '0', family: WINDOWS });
-    }
-    glyphs(c, w * k, ink, k, main);
+    if (bar) { c.fillStyle = fill; c.fillRect(0, 0, w * k, (bar + 1) * k); close(c, w * k, ink, k); }
     c.imageSmoothingQuality = 'high';
-    c.drawImage(picture, 0, BAR * k, w * k, (h - BAR) * k);
-    for (const [px, py, pw, ph, f] of parts || []) c.drawImage(I['run' + f], px, py, pw, ph, px / D * k, (BAR + py / D) * k, pw / D * k, ph / D * k);
+    c.drawImage(picture, 0, bar * k, w * k, (h - bar) * k);
+    for (const [px, py, pw, ph, f] of parts || []) c.drawImage(I['run' + f], px, py, pw, ph, px / D * k, (bar + py / D) * k, pw / D * k, ph / D * k);
     c.restore();
   };
   paint(im, look, 0, w * k);
@@ -136,7 +126,7 @@ function win(c, im, { x = W / 2, y = H / 2, k = 1, fx, fy, alpha = 1, main = fal
   }
   c.strokeStyle = 'rgba(255,255,255,.12)'; c.lineWidth = 1; c.beginPath(); c.roundRect(.5, .5, w * k - 1, h * k - 1, r); c.stroke();
   c.restore();
-  return { at: (px, py) => [left + px / D * k, top + (BAR + py / D) * k], k };
+  return { at: (px, py) => [left + px / D * k, top + (bar + py / D) * k], k };
 }
 const CURSOR = new Path2D('M0 0 L0 17.2 L4.1 13.4 L6.9 19.6 L9.6 18.4 L6.8 12.3 L12.3 12.3 Z');
 function cursor(c, x, y, press = 0, alpha = 1) {
@@ -217,16 +207,23 @@ const SCENES = [
     const parts = near > 0 && near < 1 ? null : [[334, 84, 1486, 198, turn(0)], [560, 445, 1170, 185, turn(1)], [1120, 992, 290, 36, turn(2)]];
     win(c, I['run' + (parts ? (over ? 55 : 0) : f)], {
       parts, main: true, k: k * (1 - .04 * z), alpha: a * (1 - z),
-      x: W / 2, y: mix(424, 470, near) + 90 * (1 - a), fx: mix(620, 717, near), fy: mix(359.5, 375, near),   // (closer: the downloading rows)
+      x: W / 2, y: mix(424, 470, near) + 90 * (1 - a), fx: mix(620, 717, near), fy: mix(327.5, 343, near),   // (closer: the downloading rows)
     });
     scrim(c, clamp(near * 2.4) * a * (1 - z));
     caption(c, t, .25, 5.05, 'Several connections at once', 'The best number is found for each site', 1.9);
     caption(c, t, 5.35, 8.0, 'Then the next one starts', 'Queues, a scheduler, and pausing whenever you like', .5);
-    const n = out(part(t, 5.2, 5.65)) * (1 - inn(part(t, 7.25, 7.6)));
+    // The notification, as Modernized has it: in from the screen's edge, and fading as it drops back. Windows 11 rounds
+    // it and draws its hairline (the border colour), which a picture of it hasn't.
+    const come = out(part(t, 5.2, 5.65)), go = inn(part(t, 7.25, 7.6)), n = come * (1 - go);
     if (n > 0) {
-      const tw = I.toast.width / D, th = I.toast.height / D;
-      c.save(); c.globalAlpha = n; c.shadowColor = 'rgba(0,0,0,.6)'; c.shadowBlur = 34; c.shadowOffsetY = 10;
-      c.drawImage(I.toast, W - tw - 26, H - th - 22 + 24 * (1 - n), tw, th); c.restore();
+      const tw = I.toast.width / D, th = I.toast.height / D, tx = W - tw - 26, ty = H - th - 22 + 24 * (1 - come) + 16 * go;
+      c.save(); c.globalAlpha = n;
+      c.save(); c.shadowColor = 'rgba(0,0,0,.6)'; c.shadowBlur = 34; c.shadowOffsetY = 10;
+      c.fillStyle = BARS['modernized-dark'][0]; c.beginPath(); c.roundRect(tx, ty, tw, th, 8); c.fill(); c.restore();
+      c.save(); c.beginPath(); c.roundRect(tx, ty, tw, th, 8); c.clip(); c.imageSmoothingQuality = 'high';
+      c.drawImage(I.toast, tx, ty, tw, th); c.restore();
+      c.strokeStyle = '#35353b'; c.lineWidth = 1; c.beginPath(); c.roundRect(tx + .5, ty + .5, tw - 1, th - 1, 8); c.stroke();
+      c.restore();
     }
   }],
   [15.1, 18.75, (c, t) => {                              // a stream
