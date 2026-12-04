@@ -12,14 +12,37 @@ controls (self.modern_layout); self.modern is the modern look's own style.
 from __future__ import annotations
 
 import tkinter as tk
+from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import ttk
 
-from .. import winapi
+from .. import config, winapi
 from . import accents, fx, motion
 from .access import Access, colors
 
 LOOKS = ("modernized", "modern", "legacy")
+
+# Modernized's type: EG Tessel, the EG apps' own family, where it's on the PC; otherwise Segoe UI, as before. It's a
+# private build, not Downstream's to share: it's neither in the repository nor in what's built from it. It's used when
+# it's installed in Windows, or when its files (the static TTFs, EGTessel-Regular.ttf, -SemiBold.ttf and -Bold.ttf) are
+# in a "fonts" folder in Downstream's own (config.data_dir), whence Downstream makes them usable to itself alone as it
+# starts. As with Segoe UI, its SemiBold is a family of its own. The legacy look and notifications keep Segoe UI.
+EG_TYPE = ("EG Tessel", "EG Tessel SemiBold")
+_type_loaded: dict[Path, bool] = {}  # (each folder looked in: whether its fonts could be loaded)
+
+
+def type_folder() -> Path:
+    """Where Downstream looks for EG Tessel's files."""
+    return config.data_dir() / "fonts"
+
+
+def load_type() -> bool:
+    """Make the EG type in Downstream's folder usable by Downstream (once; after that, say whether it was)."""
+    folder = type_folder()
+    if folder not in _type_loaded:
+        files = sorted(folder.glob("EGTessel-*.ttf")) if folder.is_dir() else []
+        _type_loaded[folder] = bool(files) and all([winapi.add_private_font(f) for f in files])
+    return _type_loaded[folder]
 
 # The legacy look's colours. Notifications use these in both looks.
 PALETTES: dict[str, dict[str, str]] = {
@@ -271,11 +294,14 @@ class Theme:
         self._set_colors()
         self.dpi_scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
         self._first_zoom = access.zoom
+        load_type()
         families = set(tkfont.families(root))
         self.icon_family = next((f for f in ("Segoe Fluent Icons", "Segoe MDL2 Assets") if f in families), None)
-        self.ui_family = "Segoe UI" if "Segoe UI" in families else tkfont.nametofont("TkDefaultFont").actual("family")
         self.mono_family = "Cascadia Mono" if "Cascadia Mono" in families else "Consolas"
-        self.semibold_family = "Segoe UI Semibold" if "Segoe UI Semibold" in families else None
+        # (the type: its family, and its SemiBold's if it has one) Windows' own, and the EG apps' if it could be loaded
+        self.windows_type = ("Segoe UI" if "Segoe UI" in families else tkfont.nametofont("TkDefaultFont").actual("family"),
+                             "Segoe UI Semibold" if "Segoe UI Semibold" in families else None)
+        self.eg_type = EG_TYPE if all(f in families for f in EG_TYPE) else None
         self.fonts = {name: tkfont.Font(root) for name in LEGACY_TYPE}
         # Notifications keep the legacy look's type in either look, as they keep its colours.
         self.toast_fonts = {name: tkfont.Font(root) for name in ("base", "bold", "small", "icon")}
@@ -294,22 +320,35 @@ class Theme:
         """A font size in points: in pixels (as Tk takes them, below 0) when everything's size has been changed."""
         return size if self.access.zoom == 1.0 else -round(size * 96 / 72 * self.scale)
 
+    @property
+    def type(self) -> tuple[str, str | None]:
+        """The look's type: EG Tessel in Modernized, Segoe UI in the others (its family, and its SemiBold's)."""
+        return self.eg_type if self.modernized and self.eg_type else self.windows_type
+
+    @property
+    def ui_family(self) -> str:
+        return self.type[0]
+
+    @property
+    def semibold_family(self) -> str | None:
+        return self.type[1]
+
     def _set_type(self) -> None:
         """The look's type ramp, put on the fonts everything already uses."""
-        def put(font, name, spec, modern):
+        def put(font, name, spec, modern, type_):
             size, weight = spec if isinstance(spec, tuple) else (spec, "normal")
-            family = (self.icon_family or self.ui_family) if name.startswith("icon") else \
-                self.mono_family if name == "mono" else self.ui_family
+            ui, semibold = type_
+            family = (self.icon_family or ui) if name.startswith("icon") else self.mono_family if name == "mono" else ui
             if weight == "semibold":
-                family, weight = (self.semibold_family, "normal") if self.semibold_family else (family, "bold")
+                family, weight = (semibold, "normal") if semibold else (family, "bold")
             font.configure(family=family, size=-self.px(size) if modern else self._points(size), weight=weight)
 
         ramp = MODERNIZED_TYPE if self.modernized else MODERN_TYPE if self.modern else LEGACY_TYPE
         for name, spec in ramp.items():
-            put(self.fonts[name], name, spec, self.modern_layout)
+            put(self.fonts[name], name, spec, self.modern_layout, self.type)
         for name, font in self.toast_fonts.items():
-            put(font, name, LEGACY_TYPE[name], False)
-        put(self.link_font, "base", ramp["base"], self.modern_layout)
+            put(font, name, LEGACY_TYPE[name], False, self.windows_type)
+        put(self.link_font, "base", ramp["base"], self.modern_layout, self.type)
         self.link_font.configure(underline=self.access.underline)
         if "display" in self.fonts:
             self.fonts["display"].configure(size=self._points(22))

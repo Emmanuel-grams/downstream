@@ -63,6 +63,17 @@ def enable_dpi_awareness() -> None:
             pass
 
 
+def add_private_font(path: str | Path) -> bool:
+    """A font file made usable by this process alone, until it ends (FR_PRIVATE): nothing is installed, and no other
+    program sees it."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        return ctypes.WinDLL("gdi32").AddFontResourceExW(ctypes.c_wchar_p(str(path)), 0x10, None) > 0
+    except (AttributeError, OSError):
+        return False
+
+
 def set_app_user_model_id(app_id: str) -> None:
     """Lets the taskbar show our own icon instead of grouping us under python.exe."""
     if not IS_WINDOWS:

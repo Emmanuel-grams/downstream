@@ -385,6 +385,68 @@ class StyleTests(TkCase):
         self.assertEqual(ramp(), {"base": 13, "small": 11, "heading": 15, "title": 20}, "and back again")
         self.assertEqual(theme.fonts["bold"].actual("family"), theme.semibold_family or theme.ui_family)
 
+    def test_modernized_takes_eg_tessel_where_it_is_on_the_pc(self):
+        import shutil
+        from tkinter import font as tkfont
+
+        from downstream.ui import theme as themes
+
+        def home(*names):
+            folder = Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, folder, True)
+            if names:
+                (folder / "fonts").mkdir()
+                for name in names:
+                    (folder / "fonts" / name).write_bytes(b"")
+            return str(folder)
+
+        # its files, put in Downstream's own folder, are made usable by Downstream alone; it never carries them itself
+        files = ("EGTessel-Bold.ttf", "EGTessel-Regular.ttf", "EGTessel-SemiBold.ttf")
+        loaded = []
+        with mock.patch.object(themes.winapi, "add_private_font", lambda path: (loaded.append(Path(path).name), True)[1]):
+            with mock.patch.dict(os.environ, {"DOWNSTREAM_HOME": home()}):
+                self.assertFalse(themes.load_type(), "none there")
+            with mock.patch.dict(os.environ, {"DOWNSTREAM_HOME": home(*files, "Other.ttf")}):
+                self.assertTrue(themes.load_type())
+                self.assertEqual(sorted(loaded), list(files), "its own, and nothing else")
+                self.assertTrue(themes.load_type())
+                self.assertEqual(len(loaded), 3, "once")
+        with mock.patch.object(themes.winapi, "add_private_font", lambda path: False), \
+                mock.patch.dict(os.environ, {"DOWNSTREAM_HOME": home(*files)}):
+            self.assertFalse(themes.load_type(), "files that won't load")
+        repo = Path(themes.__file__).resolve().parents[2]
+        self.assertEqual([p for p in (repo / "downstream").rglob("*") if p.suffix.lower() in (".ttf", ".otf", ".woff2")], [],
+                         "not in Downstream: it isn't Downstream's to share")
+        self.assertNotIn(".ttf", (repo / "downstream.spec").read_text(encoding="utf-8"))
+
+        # where it is: Modernized in it, the legacy look and notifications in Windows' own
+        real = tkfont.families
+        with mock.patch.object(themes.tkfont, "families", lambda root=None, displayof=None: (*real(root), *themes.EG_TYPE)):
+            theme = Theme(self.root, "dark", "modernized")
+        theme.apply()
+        self.assertEqual(theme.eg_type, ("EG Tessel", "EG Tessel SemiBold"))
+        expect = {"base": "EG Tessel", "small": "EG Tessel", "bold": "EG Tessel SemiBold", "heading": "EG Tessel SemiBold",
+                  "title": "EG Tessel SemiBold"}
+        self.assertEqual({name: theme.fonts[name].cget("family") for name in expect}, expect)
+        self.assertEqual(theme.link_font.cget("family"), "EG Tessel")
+        self.assertEqual(tkfont.nametofont("TkDefaultFont").cget("family"), "EG Tessel", "for what has no font of its own")
+        self.assertEqual(theme.fonts["mono"].cget("family"), theme.mono_family, "logs and addresses stay monospaced")
+        windows = theme.windows_type[0]
+        self.assertEqual(theme.toast_fonts["base"].cget("family"), windows, "notifications keep the legacy look's type")
+        theme.switch("dark", "legacy")
+        self.assertEqual({theme.fonts[name].cget("family") for name in expect}, {windows}, "the legacy look keeps its own")
+        self.assertEqual(tkfont.nametofont("TkDefaultFont").cget("family"), windows)
+        theme.switch("dark", "modernized")
+        self.assertEqual(theme.fonts["heading"].cget("family"), "EG Tessel SemiBold", "and back again")
+        # and where it isn't, Windows' own there too
+        with mock.patch.object(themes.tkfont, "families",
+                               lambda root=None, displayof=None: [f for f in real(root) if f not in themes.EG_TYPE]):
+            plain = Theme(self.root, "dark", "modernized")
+        plain.apply()
+        self.assertIsNone(plain.eg_type)
+        self.assertEqual(plain.fonts["base"].cget("family"), windows)
+        self.assertEqual(plain.fonts["bold"].cget("family"), plain.windows_type[1] or windows)
+
     def test_palettes(self):
         theme = Theme(self.root, "dark", "modernized")
         self.assertEqual(theme.c["bg"], MODERNIZED_PALETTES["dark"]["bg"])
@@ -2501,6 +2563,8 @@ class RetiredTests(WindowTests):
         opening.clock.stop(opening)  # (its moments, one at a time)
         opening._t0, opening._skip, opening._poured = None, 0.0, None
         cv = opening.canvas
+        for item in (opening.tile, opening.water, opening.arrow):  # (a busy machine may have got some way in already)
+            cv.itemconfigure(item, state="hidden")
         drawn = []
         real = logo.rgba_rows
         with mock.patch.object(logo, "rgba_rows", lambda *a, **k: (drawn.append(k), real(*a, **k))[1]):

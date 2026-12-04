@@ -474,6 +474,7 @@ class CustomWindowTests(_WindowTests):
             return b.box[2] if app.header is not None else b.winfo_x() + b.winfo_width()
 
         for app in self.both():
+            app.root.wm_maxsize(3000, 2000)  # (Tk keeps a window to the screen's size, and GitHub's machines have 1024 x 768)
             app.root.geometry("1500x700+0+0")
             self.pump(0.3)
             self.assertEqual(captioned(app), list(app.buttons))
