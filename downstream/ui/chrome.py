@@ -120,6 +120,7 @@ if IS_WINDOWS:
                 (user, "IsIconic", wintypes.BOOL, [H]),
                 (user, "ScreenToClient", wintypes.BOOL, [H, ctypes.POINTER(wintypes.POINT)]),
                 (user, "GetClientRect", wintypes.BOOL, [H, ctypes.POINTER(wintypes.RECT)]),
+                (user, "GetWindowRect", wintypes.BOOL, [H, ctypes.POINTER(wintypes.RECT)]),
                 (user, "GetSystemMetrics", ctypes.c_int, [ctypes.c_int]),
                 (user, "TrackMouseEvent", wintypes.BOOL, [ctypes.POINTER(_TRACKMOUSEEVENT)]),
                 (user, "MonitorFromWindow", wintypes.HMONITOR, [H, wintypes.DWORD]),
@@ -361,11 +362,31 @@ class TitleBar:
             button.show_glyph()
 
     def _frame_changed(self) -> None:
-        """Have Windows measure the frame again (with or without its title bar)."""
-        if self.frame:
-            SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE, SWP_FRAMECHANGED = 0x1, 0x2, 0x4, 0x10, 0x20
-            _user.SetWindowPos(self.frame, None, 0, 0, 0, 0,
-                               SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+        """Have Windows measure the frame again (with or without its title bar), and keep what's in it the size it was:
+        the window is that much shorter or taller instead. (Tk's size is its contents', which is what's kept between
+        runs: otherwise it would grow by a title bar each time Downstream opens.)"""
+        if not self.frame:
+            return
+        SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE, SWP_FRAMECHANGED = 0x1, 0x2, 0x4, 0x10, 0x20
+        flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+        before, after, outer = wintypes.RECT(), wintypes.RECT(), wintypes.RECT()
+        _user.GetClientRect(self.frame, ctypes.byref(before))
+        _user.SetWindowPos(self.frame, None, 0, 0, 0, 0, flags | SWP_NOSIZE | SWP_FRAMECHANGED)
+        if _user.IsZoomed(self.frame) or _user.IsIconic(self.frame):
+            return  # (its size is the screen's, or none)
+        _user.GetClientRect(self.frame, ctypes.byref(after))
+        wider, taller = after.right - before.right, after.bottom - before.bottom
+        if not (wider or taller) or not _user.GetWindowRect(self.frame, ctypes.byref(outer)):
+            return
+        # (Tk's smallest size for the window may still count the title bar it had (as it does while the window is
+        # hidden, when Downstream opens): not while it's put back to its size.)
+        smallest = self.root.wm_minsize()
+        self.root.wm_minsize(1, 1)
+        try:
+            width, height = outer.right - outer.left - wider, outer.bottom - outer.top - taller
+            _user.SetWindowPos(self.frame, None, 0, 0, width, height, flags)
+        finally:
+            self.root.wm_minsize(*smallest)
 
     def _told(self) -> None:
         """Windows said something the title bar shows (queued by a window procedure)."""

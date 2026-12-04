@@ -275,6 +275,26 @@ class TitleBarTests(_WindowTests):
             self.assertTrue(bar.on)
             self.assertEqual(self.client_top(app), 0)
 
+    def test_the_window_keeps_the_size_it_was_given(self):
+        """What's in it stays the size that was kept, not that and the title bar Windows had (or Downstream would grow by
+        a title bar each time it opens); and there and back again through the retired look."""
+        px = self.make(look="modernized").theme.px
+        w, h = px(880), px(540)  # (just above its smallest, within GitHub's smaller screen)
+        app = self.make(look="modernized", geometry=f"{w}x{h}+40+40")
+        self.pump(0.2)
+        root = app.root
+        self.assertEqual(self.client_top(app), 0)
+        self.assertEqual(root.winfo_geometry(), f"{w}x{h}+40+40")
+        with mock.patch.object(config, "MODERN_LOOK", True):
+            app.set_look("modern")
+            self.pump(0.3)
+            self.assertGreater(self.client_top(app), 0)
+            self.assertEqual(root.winfo_geometry(), f"{w}x{h}+40+40", "under Windows' title bar, the same inside")
+            app.set_look("modernized")
+            self.pump(0.3)
+        self.assertEqual(self.client_top(app), 0)
+        self.assertEqual(root.winfo_geometry(), f"{w}x{h}+40+40")
+
     def test_the_toolbar_still_fits(self):
         app = self.make(look="modernized")
         self.pump(0.2)
