@@ -373,11 +373,12 @@ switch between them.
   native speaker's check: corrections are welcome. A language is one file in `downstream/locales`; `python -m tools.strings` lists
   every text and checks a table, and `DOWNSTREAM_LANGUAGE=pseudo` shows the windows in a made-up language. (The log stays English.)
 - Two looks, each in dark or light (or as Windows is), chosen under **View > Theme** or in Settings > Appearance:
-  - **Modernized**, the usual one, in the style of the EG apps: near-black panels, one orange accent with dark ink on it, Segoe
-    UI at 13 px, rounded controls and cards, roomier rows, each group of settings on a card of its own, and the dialogs' buttons
-    on a band at their foot. Its dark windows come in three shades, chosen beside the theme: near-black, black (for OLED
-    screens) or soft grey. The other colour sets replace the orange. It opens with a startup animation of under a second,
-    water pouring into the logo (untick "Play the startup animation" in Settings > General to go without).
+  - **Modernized**, the usual one, in the style of the EG apps: near-black panels, one orange accent with dark ink on it, EG
+    Tessel (the EG apps' own typeface, which Downstream carries) at 13 px, rounded controls and cards, roomier rows, each group
+    of settings on a card of its own, and the dialogs' buttons on a band at their foot. Its dark windows come in three
+    shades, chosen beside the theme: near-black, black (for OLED screens) or soft grey. The other colour sets replace the
+    orange. It opens with a startup animation of under a second, water pouring into the logo (untick "Play the startup
+    animation" in Settings > General to go without).
   - **Legacy**, the original flat look: square, quiet and still, in its own colours and type.
   - In both, Settings lists its pages down the side, with a search over them, and every window fits a 1366 x 768 screen.
   - Small touches: colours fade, dialogs arrive, rows light up when something happens to them, and the last minute's speed
@@ -735,8 +736,9 @@ Downstream is free software: you can share it and change it under the terms of t
 [GNU General Public License, version 3](LICENSE). It comes with no warranty. Copyright © 2026 Emmanuel-grams.
 
 `Downstream.exe` and `Downstream-Setup.exe` also carry Python and the libraries it brings (OpenSSL, Tcl/Tk and others), each under
-its own licence: Settings > About > Licence shows them. The name "Downstream" and the key that signs its updates aren't part of the
-licence: a changed copy goes under a name of its own.
+its own licence, and the EG Tessel typeface, free under the [SIL Open Font License 1.1](downstream/fonts/OFL.txt) with "EG Tessel"
+as its Reserved Font Name: Settings > About > Licence shows them. The name "Downstream" and the key that signs its updates
+aren't part of the licence: a changed copy goes under a name of its own.
 
 ## Limits
 

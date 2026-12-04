@@ -11,37 +11,40 @@ controls (self.modern_layout); self.modern is the modern look's own style.
 
 from __future__ import annotations
 
+import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import ttk
 
-from .. import config, winapi
+from .. import winapi
 from . import accents, fx, motion
 from .access import Access, colors
 
 LOOKS = ("modernized", "modern", "legacy")
 
-# Modernized's type: EG Tessel, the EG apps' own family, where it's on the PC; otherwise Segoe UI, as before. It's a
-# private build, not Downstream's to share: it's neither in the repository nor in what's built from it. It's used when
-# it's installed in Windows, or when its files (the static TTFs, EGTessel-Regular.ttf, -SemiBold.ttf and -Bold.ttf) are
-# in a "fonts" folder in Downstream's own (config.data_dir), whence Downstream makes them usable to itself alone as it
-# starts. As with Segoe UI, its SemiBold is a family of its own. The legacy look and notifications keep Segoe UI.
+# Modernized's type: EG Tessel, the EG apps' own family, free under the SIL Open Font License 1.1 (downstream/fonts/
+# OFL.txt). Downstream carries its static TTFs (Regular, SemiBold and Bold) and makes them usable to itself alone as it
+# starts: nothing is installed in Windows. As with Segoe UI, its SemiBold is a family of its own. Should they not load,
+# Modernized has Segoe UI, as before; the legacy look and notifications always do.
 EG_TYPE = ("EG Tessel", "EG Tessel SemiBold")
-_type_loaded: dict[Path, bool] = {}  # (each folder looked in: whether its fonts could be loaded)
+TYPE_FILES = ("EGTessel-Regular.ttf", "EGTessel-SemiBold.ttf", "EGTessel-Bold.ttf")
+_type_loaded: dict[Path, bool] = {}  # (each folder loaded from: whether its fonts could be)
 
 
 def type_folder() -> Path:
-    """Where Downstream looks for EG Tessel's files."""
-    return config.data_dir() / "fonts"
+    """Where Downstream keeps EG Tessel's files (and its licence): in the program files, or beside the source."""
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", "")) / "downstream" / "fonts"
+    return Path(__file__).resolve().parent.parent / "fonts"
 
 
 def load_type() -> bool:
-    """Make the EG type in Downstream's folder usable by Downstream (once; after that, say whether it was)."""
+    """Make EG Tessel usable by Downstream (once; after that, say whether it was)."""
     folder = type_folder()
     if folder not in _type_loaded:
-        files = sorted(folder.glob("EGTessel-*.ttf")) if folder.is_dir() else []
-        _type_loaded[folder] = bool(files) and all([winapi.add_private_font(f) for f in files])
+        files = [folder / name for name in TYPE_FILES]
+        _type_loaded[folder] = all(f.is_file() for f in files) and all([winapi.add_private_font(f) for f in files])
     return _type_loaded[folder]
 
 # The legacy look's colours. Notifications use these in both looks.

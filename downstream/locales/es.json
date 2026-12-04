@@ -1437,7 +1437,7 @@
   "Licence": "Licencia",
   "Licence…": "Licencia…",
   "Python and its libraries": "Python y sus bibliotecas",
-  "{0}. Downstream is free software: you can share it and change it under the terms of the {1}. It comes with no warranty. The program files also carry Python and the libraries in it, each under its own licence.": "{0}. Downstream es software libre: puedes compartirlo y modificarlo según los términos de la {1}. No tiene ninguna garantía. Los archivos del programa llevan además Python y sus bibliotecas, cada uno con su propia licencia.",
+  "{0}. Downstream is free software: you can share it and change it under the terms of the {1}. It comes with no warranty. The program files also carry Python and the libraries in it, each under its own licence, and the EG Tessel typeface, under the SIL Open Font License 1.1.": "{0}. Downstream es software libre: puedes compartirlo y modificarlo según los términos de la {1}. No tiene ninguna garantía. Los archivos del programa llevan además Python y sus bibliotecas, cada uno con su propia licencia, y la tipografía EG Tessel, con la SIL Open Font License 1.1.",
   "{0}. Free software under the GNU GPL, version 3, with no warranty.": "{0}. Software libre según la GNU GPL, versión 3, sin ninguna garantía.",
   "Sections": "Secciones",
   "A list with columns": "Una lista con columnas",

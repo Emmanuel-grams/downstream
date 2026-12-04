@@ -385,44 +385,62 @@ class StyleTests(TkCase):
         self.assertEqual(ramp(), {"base": 13, "small": 11, "heading": 15, "title": 20}, "and back again")
         self.assertEqual(theme.fonts["bold"].actual("family"), theme.semibold_family or theme.ui_family)
 
-    def test_modernized_takes_eg_tessel_where_it_is_on_the_pc(self):
+    def test_modernized_takes_eg_tessel_which_downstream_carries(self):
+        import hashlib
         import shutil
+        import sys
         from tkinter import font as tkfont
 
         from downstream.ui import theme as themes
 
-        def home(*names):
-            folder = Path(tempfile.mkdtemp())
-            self.addCleanup(shutil.rmtree, folder, True)
-            if names:
-                (folder / "fonts").mkdir()
-                for name in names:
-                    (folder / "fonts" / name).write_bytes(b"")
-            return str(folder)
-
-        # its files, put in Downstream's own folder, are made usable by Downstream alone; it never carries them itself
-        files = ("EGTessel-Bold.ttf", "EGTessel-Regular.ttf", "EGTessel-SemiBold.ttf")
-        loaded = []
-        with mock.patch.object(themes.winapi, "add_private_font", lambda path: (loaded.append(Path(path).name), True)[1]):
-            with mock.patch.dict(os.environ, {"DOWNSTREAM_HOME": home()}):
-                self.assertFalse(themes.load_type(), "none there")
-            with mock.patch.dict(os.environ, {"DOWNSTREAM_HOME": home(*files, "Other.ttf")}):
-                self.assertTrue(themes.load_type())
-                self.assertEqual(sorted(loaded), list(files), "its own, and nothing else")
-                self.assertTrue(themes.load_type())
-                self.assertEqual(len(loaded), 3, "once")
-        with mock.patch.object(themes.winapi, "add_private_font", lambda path: False), \
-                mock.patch.dict(os.environ, {"DOWNSTREAM_HOME": home(*files)}):
-            self.assertFalse(themes.load_type(), "files that won't load")
+        # Downstream carries it, with its licence, the SIL Open Font License 1.1, as the licence asks
         repo = Path(themes.__file__).resolve().parents[2]
-        self.assertEqual([p for p in (repo / "downstream").rglob("*") if p.suffix.lower() in (".ttf", ".otf", ".woff2")], [],
-                         "not in Downstream: it isn't Downstream's to share")
-        self.assertNotIn(".ttf", (repo / "downstream.spec").read_text(encoding="utf-8"))
+        folder = themes.type_folder()
+        self.assertEqual(folder, repo / "downstream" / "fonts")
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), sorted((*themes.TYPE_FILES, "OFL.txt")))
+        licence = (folder / "OFL.txt").read_bytes()
+        self.assertTrue(licence.startswith(b'Copyright (c) 2026 EG,\nwith Reserved Font Name "EG Tessel".\n'))
+        self.assertEqual(hashlib.sha256(licence).hexdigest(),
+                         "01dcc699e1b9f3c410dc3f2205c726367e6dd2a19c3892b26dce7538ec38a194", "SIL's words, word for word")
+        for name in themes.TYPE_FILES:
+            data = (folder / name).read_bytes()
+            for said in ("This Font Software is licensed under the SIL Open Font License, Version 1.1.",
+                         'Copyright (c) 2026 EG, with Reserved Font Name "EG Tessel".'):
+                self.assertIn(said.encode("utf-16-be"), data, f"{name} says so itself")
+        spec = (repo / "downstream.spec").read_text(encoding="utf-8")
+        for name in (*themes.TYPE_FILES, "OFL.txt"):
+            self.assertIn(f'"{name}"', spec, "and the program files carry them")
+        with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(sys, "_MEIPASS", "X:\\program", create=True):
+            self.assertEqual(themes.type_folder(), Path("X:\\program") / "downstream" / "fonts")
 
-        # where it is: Modernized in it, the legacy look and notifications in Windows' own
+        # made usable by Downstream alone, as it starts: once, and nothing else
+        spare = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, spare, True)
+        loaded = []
+        with mock.patch.object(themes, "type_folder", lambda: spare), \
+                mock.patch.object(themes.winapi, "add_private_font", lambda path: (loaded.append(Path(path).name), True)[1]):
+            self.assertFalse(themes.load_type(), "not there")
+            themes._type_loaded.clear()
+            for name in (*themes.TYPE_FILES, "Other.ttf"):
+                shutil.copy(folder / name if name in themes.TYPE_FILES else folder / "OFL.txt", spare / name)
+            self.assertTrue(themes.load_type())
+            self.assertEqual(sorted(loaded), sorted(themes.TYPE_FILES), "its own, and nothing else")
+            self.assertTrue(themes.load_type())
+            self.assertEqual(len(loaded), 3, "once")
+        with mock.patch.object(themes, "type_folder", lambda: spare / "won't"), \
+                mock.patch.object(themes.winapi, "add_private_font", lambda path: False):
+            (spare / "won't").mkdir()
+            for name in themes.TYPE_FILES:
+                (spare / "won't" / name).write_bytes(b"")
+            self.assertFalse(themes.load_type(), "files that won't load")
+        themes._type_loaded.clear()
+        self.assertTrue(themes.load_type(), "its own do")
+        if os.name == "nt":
+            self.assertLessEqual(set(themes.EG_TYPE), set(tkfont.families(self.root)), "for Tk to use")
+
+        # Modernized in it, the legacy look and notifications in Windows' own
         real = tkfont.families
-        with mock.patch.object(themes.tkfont, "families", lambda root=None, displayof=None: (*real(root), *themes.EG_TYPE)):
-            theme = Theme(self.root, "dark", "modernized")
+        theme = Theme(self.root, "dark", "modernized")
         theme.apply()
         self.assertEqual(theme.eg_type, ("EG Tessel", "EG Tessel SemiBold"))
         expect = {"base": "EG Tessel", "small": "EG Tessel", "bold": "EG Tessel SemiBold", "heading": "EG Tessel SemiBold",

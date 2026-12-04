@@ -1210,10 +1210,12 @@ class LicenceDialog(Dialog):
         ttk.Label(b, style="Muted.TLabel", justify="left", wraplength=px(560),
                   text=f"{licences.COPYRIGHT}. Downstream is free software: you can share it and change it under the terms of the "
                        f"{licences.NAME}. It comes with no warranty. The program files also carry Python and the libraries in it, "
-                       "each under its own licence.").pack(anchor="w", pady=(px(2), px(12)))
+                       "each under its own licence, and the EG Tessel typeface, under the SIL Open Font License 1.1.").pack(
+            anchor="w", pady=(px(2), px(12)))
         nb = make_notebook(b)
         nb.pack(fill="both", expand=True)
-        for title, text in (("Downstream", licences.own()), ("Python and its libraries", licences.python())):
+        for title, text in (("Downstream", licences.own()), ("Python and its libraries", licences.python()),
+                            ("EG Tessel", licences.typeface())):
             page = ttk.Frame(nb, padding=px(8))
             nb.add(page, text=title)
             box = _ScrolledText(page, theme, height=16, width=78, mono=True, readonly=True)

@@ -27,8 +27,10 @@ def self_check() -> int:
     ctypes.c_int()
     tkinter.Tcl().eval("info patchlevel")
     from . import ui  # noqa: F401
+    from .ui import theme
 
-    return 0
+    # Modernized's type and its licence, which has to go wherever the type does
+    return 0 if all((theme.type_folder() / name).is_file() for name in (*theme.TYPE_FILES, "OFL.txt")) else 1
 
 
 def _command(args) -> dict | None:

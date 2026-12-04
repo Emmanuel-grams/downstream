@@ -57,6 +57,9 @@ a = Analysis(  # noqa: F821
     datas=[(os.path.join(ROOT, "assets", "downstream.ico"), "assets")]  # the tray icon
     + ([(os.path.join(ROOT, "browser_extension"), "browser_extension")] if BROWSER_EXTENSION else [])
     + LANGUAGES
+    # Modernized's type, EG Tessel, with its licence, the SIL Open Font License 1.1 (see downstream/ui/theme.py)
+    + [(os.path.join(ROOT, "downstream", "fonts", name), "downstream/fonts")
+       for name in ("EGTessel-Regular.ttf", "EGTessel-SemiBold.ttf", "EGTessel-Bold.ttf", "OFL.txt")]
     # Downstream's licence, and Python's with those of the libraries it brings (OpenSSL, Tcl/Tk and others): shown on the About page
     + [(os.path.join(ROOT, "LICENSE"), "."), (os.path.join(sys.base_prefix, "LICENSE.txt"), "licenses/python")],
     excludes=["tests", "pydoc", "doctest", "lib2to3", "xmlrpc", "pdb"],

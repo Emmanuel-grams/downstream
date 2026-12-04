@@ -15,10 +15,6 @@ __pycache__/
 *.py[cod]
 
 # Local to this PC
-# (fonts too: EG Tessel isn't Downstream's to share, so it's only ever on the PC: see downstream/ui/theme.py)
-*.ttf
-*.otf
-*.woff2
 *.lnk
 .claude/
 *.key

@@ -1,7 +1,9 @@
-"""Downstream's licence, and the notices of what the program files carry with them (Python and the libraries in it).
+"""Downstream's licence, and the notices of what the program files carry with them (Python and the libraries in it, and
+the EG Tessel typeface).
 
 Downstream is free software: you can share it and change it under the terms of the GNU General Public License, version 3, as
 published by the Free Software Foundation. It comes with no warranty. The licence is in the LICENSE file, and on the About page.
+EG Tessel, Modernized's type, is free under the SIL Open Font License 1.1 (downstream/fonts/OFL.txt).
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ SPDX = "GPL-3.0-only"
 NAME = "GNU General Public License, version 3"
 COPYRIGHT = "Copyright © 2026 Emmanuel-grams"
 URL = "https://github.com/Emmanuel-grams/downstream/blob/main/LICENSE"
+OFL_URL = "https://openfontlicense.org"
 
 
 def _bundled() -> Path | None:
@@ -32,8 +35,18 @@ def python() -> str:
     return _read(bundled / "licenses" / "python" / "LICENSE.txt" if bundled else Path(sys.base_prefix) / "LICENSE.txt")
 
 
+def typeface() -> str:
+    """EG Tessel's copyright and licence, the SIL Open Font License 1.1."""
+    bundled = _bundled()
+    return _read((bundled / "downstream" if bundled else Path(__file__).resolve().parent) / "fonts" / "OFL.txt")
+
+
 def _read(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return f"It isn't in this copy. It's at {URL}" if path.name == "LICENSE" else "It isn't in this copy."
+        if path.name == "LICENSE":
+            return f"It isn't in this copy. It's at {URL}"
+        if path.name == "OFL.txt":
+            return f"It isn't in this copy. It's at {OFL_URL}"
+        return "It isn't in this copy."

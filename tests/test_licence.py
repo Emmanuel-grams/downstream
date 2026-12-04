@@ -24,16 +24,20 @@ class TextTests(unittest.TestCase):
                          "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986")  # (the FSF's gpl-3.0.txt)
         self.assertTrue(licences.own().lstrip().startswith("GNU GENERAL PUBLIC LICENSE"))
         self.assertIn("Apache License", licences.python())  # (OpenSSL's, with libffi's, bzip2's, Tcl/Tk's and others)
+        self.assertIn("SIL OPEN FONT LICENSE\n\nVersion 1.1", licences.typeface())  # (EG Tessel's)
 
     def test_in_the_program_files(self):
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "licenses" / "python").mkdir(parents=True)
             (Path(folder) / "LICENSE").write_text("the GPL")
             (Path(folder) / "licenses" / "python" / "LICENSE.txt").write_text("Python's")
+            (Path(folder) / "downstream" / "fonts").mkdir(parents=True)
+            (Path(folder) / "downstream" / "fonts" / "OFL.txt").write_text("the OFL")
             with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(sys, "_MEIPASS", folder, create=True):
-                self.assertEqual((licences.own(), licences.python()), ("the GPL", "Python's"))
+                self.assertEqual((licences.own(), licences.python(), licences.typeface()), ("the GPL", "Python's", "the OFL"))
             with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(sys, "_MEIPASS", folder + "x", create=True):
                 self.assertIn(licences.URL, licences.own())
+                self.assertIn(licences.OFL_URL, licences.typeface())
         self.assertIn("LICENSE", (ROOT / "downstream.spec").read_text(encoding="utf-8"))
 
     def test_what_winget_and_scoop_are_told(self):
@@ -62,6 +66,8 @@ class WindowTests(test_looks.WindowTests):
                 boxes = [w for w in self.all_widgets(shown) if w.winfo_class() == "Text"]
                 self.assertTrue(boxes[0].get("1.0", "end").lstrip().startswith("GNU GENERAL PUBLIC LICENSE"))
                 self.assertIn("Apache License", boxes[1].get("1.0", "end"))
+                self.assertTrue(boxes[2].get("1.0", "end").startswith("Copyright (c) 2026 EG,"))
+                self.assertIn("SIL OPEN FONT LICENSE", boxes[2].get("1.0", "end"))
                 self.assertEqual(str(boxes[0].cget("state")), "disabled")
                 shown.destroy()
                 d.destroy()
