@@ -47,7 +47,7 @@ class TextTests(unittest.TestCase):
 
 class WindowTests(test_looks.WindowTests):
     def test_the_about_page_says_so(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app = self.make(look=look)
             real = widgets.Dialog.show
             with mock.patch.object(widgets.Dialog, "show", lambda d, focus=None, wait=None: real(d, focus, False)):

@@ -25,6 +25,17 @@ PRIVATE_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/
 DEFAULT_PORT = 7311
 SETTINGS_VERSION = 2  # (1: a file from before this was saved in it)
 
+# The modern look (gradients and glow, the light drifting behind the downloads page, the startup animation) is retired
+# for now: Downstream has Modernized (its layout, without the effects, in the EG apps' colours) and the legacy look, and
+# a saved "modern" becomes Modernized. Its code is kept, and kept working (the tests have it on: tests/__init__.py), so
+# that it can come back by setting this to True.
+MODERN_LOOK = False
+
+
+def looks() -> tuple[str, ...]:
+    """The looks Downstream can have, the one it starts with first."""
+    return ("modernized", "modern", "legacy") if MODERN_LOOK else ("modernized", "legacy")
+
 
 def data_dir() -> Path:
     base = os.environ.get("DOWNSTREAM_HOME")
@@ -51,7 +62,8 @@ class Settings:
     category_subfolders: bool = True
     on_exists: str = "rename"  # rename | overwrite
     theme: str = "dark"  # dark | light | system (as Windows' own apps)
-    look: str = "modern"  # modern (gradients and animation) | legacy (the original flat look)
+    look: str = field(default_factory=lambda: looks()[0])  # modernized | legacy (the original flat look) | modern (retired: MODERN_LOOK)
+    dark_shade: str = "dark"  # Modernized's dark windows: dark (near-black) | black | grey (soft grey)
     animations: bool = True  # the modern look's moving gradients and effects
     # Accessibility (see ui/access.py)
     text_size: int = 100  # percent: everything's size
@@ -65,6 +77,7 @@ class Settings:
     read_focus: bool = False  # and what the keyboard is on
     screen_reader: str = "auto"  # tell screen readers of the controls: auto (while one runs) | on | off
     startup_animation: bool = True  # the modern look's animation when Downstream opens
+    page_light: bool = True  # the modern look's light drifting behind the downloads page
     language: str = "auto"  # "auto" (Windows' own, if there's a table for it) or a code such as "de" (see i18n)
     confirm_exit: bool = True
     confirm_delete: bool = True
@@ -171,6 +184,7 @@ class Settings:
     toolbar: list = field(default_factory=list)  # its buttons (none: the usual ones)
     toolbar_text: bool = True  # with their captions
     show_sidebar: bool = True
+    sidebar_folded: bool = False  # collapsed to a strip of its icons
     sidebar_categories: bool = True
     sidebar_counts: bool = True
     show_statusbar: bool = True
@@ -266,8 +280,10 @@ class Settings:
             self.notify_seconds = min(max(0, self.notify_seconds), 600)
         if not re.fullmatch(r"[0-9a-f]{32}", self.aria2_salt):
             self.aria2_salt = ""
-        if self.look not in ("modern", "legacy"):
-            self.look = "modern"
+        if self.look not in looks():
+            self.look = looks()[0]
+        if self.dark_shade not in ("dark", "black", "grey"):
+            self.dark_shade = "dark"
         if self.clock not in ("system", "12", "24"):
             self.clock = "system"
         if not re.fullmatch(r"auto|pseudo|[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*", self.language):

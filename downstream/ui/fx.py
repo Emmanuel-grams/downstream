@@ -474,6 +474,11 @@ class Clock:
     anything moves it's asked for fine ticks (winapi.fine_timer), and given them back when it's done. Movements go
     at the screen's own pace, up to FASTEST; loops, which go on and on, at LOOPING. Where frames take long to draw, or
     the window isn't the one in use, loops go slower; where it can't be seen, they stop.
+
+    What was just done comes first: while a movement runs (a press's ripple, a menu opening, a highlight fading), the loops
+    (the light going round the panels, say) give way, going at BUSY at most and taking turns, a few to a frame, so every
+    frame of the movement is quick to draw. And when the app has been busy (a window being built, a list filled), a movement
+    carries on from where it was, rather than jumping ahead to where it would have been, or to its end.
     """
 
     FASTEST = 120  # frames a second, at most
@@ -484,6 +489,9 @@ class Clock:
     SHARE = 0.22  # of the time, at most, that loops may take up (if they needn't go slower than SLOWEST for it)
     SLOWEST = 15
     HIDDEN = 250  # ms between looks at whether the window can be seen again
+    BUSY = 24  # frames a second, at most, for loops while a movement runs
+    BUDGET = (0.006, 0.002)  # seconds a frame may give loops (the most overdue first; the rest go in the next): calm, busy
+    STALL = 0.05  # a frame this much later than the last means the app was busy: movements don't jump
 
     def __init__(self, widget: tk.Misc, enabled: bool = True):
         self.widget = widget
@@ -499,6 +507,9 @@ class Clock:
         self._moved = 0.0  # when something else last moved
         self._ticking = False  # a frame is being drawn, and will see to the next one itself
         self._rate = 0  # the screen's (0: not looked up yet)
+        self._last_frame = 0.0  # when the last frame was drawn
+        self._once: dict[object, Callable[[], None]] = {}  # things to draw in the next frame, once
+        self._behind = False  # loops that were due had to wait for the next frame
         try:
             widget.bind("<Destroy>", self._gone, add="+")
         except tk.TclError:
@@ -516,6 +527,7 @@ class Clock:
             self._after = None
         self._tweens.clear()
         self._loops.clear()
+        self._once.clear()
         self._set_fine(False)
 
     def tween(self, key: object, duration_ms: float, step: Callable[[float], None],
@@ -532,19 +544,53 @@ class Clock:
         self._tweens[key] = [None, duration_ms / 1000.0, step, done, ease]
         self._kick(soon=not moving)
 
-    def loop(self, key: object, fn: Callable[[float], None], fps: int = 30, show: bool = False) -> bool:
+    def loop(self, key: object, fn: Callable[[float], None], fps: int = 30, show: bool = False,
+             widget: tk.Misc | None = None) -> bool:
         """fn(now) every frame. Returns False (and does nothing) when animations are off. `show`: it's the thing to
-        look at (the startup animation), so it keeps its pace whatever else is going on."""
+        look at (the startup animation), so it keeps its pace whatever else is going on. `widget`: what it draws on; while
+        another of the app's windows is the one in use (a dialog, a menu), it goes at AWAY."""
         if not self.enabled:
             return False
         if key not in self._loops:
-            self._loops[key] = [fn, 1.0 / fps, 0.0, show]
+            top = None
+            if widget is not None:
+                try:
+                    top = str(widget.winfo_toplevel())
+                except tk.TclError:
+                    return False
+            self._loops[key] = [fn, 1.0 / fps, 0.0, show, top]
         self._kick()
         return True
+
+    def soon(self, key: object, fn: Callable[[], None]) -> None:
+        """fn() once, in the next frame: for drawing what follows the pointer, which moves far more often than a screen
+        shows, in step with whatever else moves. (At once, with animations off.)"""
+        if not self.enabled:
+            self._call(fn)
+            return
+        self._once[key] = fn
+        if self._ticking:
+            return  # (the frame being drawn sees to the next)
+        now = time.perf_counter()
+        when = max(now + 0.001, self._last_frame + self.frame)
+        if self._after is not None:
+            if self._due <= when + 0.002:
+                return
+            try:
+                self.widget.after_cancel(self._after)
+            except tk.TclError:
+                pass
+            self._after = None
+        try:
+            self._after = self.widget.after(max(1, int((when - now) * 1000 + 0.3)), self._tick)
+            self._due = when
+        except tk.TclError:
+            pass
 
     def stop(self, key: object) -> None:
         self._tweens.pop(key, None)
         self._loops.pop(key, None)
+        self._once.pop(key, None)
 
     def running(self, key: object) -> bool:
         return key in self._tweens or key in self._loops
@@ -558,6 +604,9 @@ class Clock:
                 if job[3] is not None:
                     self._call(job[3])
         self._loops.clear()
+        for fn in list(self._once.values()):
+            self._call(fn)
+        self._once.clear()
 
     def _kick(self, soon: bool = False) -> None:
         """Make sure a frame is coming; `soon`, in the next few ms (a new movement starts at once, rather than
@@ -648,11 +697,54 @@ class Clock:
             self._after = None
             self._set_fine(False)
 
+    def _focused(self) -> str | None:
+        """The window in use, if it's one of the app's (its path), or None."""
+        try:
+            focus = self.widget.tk.call("focus")
+            return str(self.widget.tk.call("winfo", "toplevel", focus)) if focus else None
+        except tk.TclError:
+            return None
+
+    def _run_loops(self, now: float, pace: float, busy: bool) -> None:
+        """The loops that are due, the most overdue first, as many as the frame has time for."""
+        focused = self._focused() if any(job[4:5] and job[4] for job in self._loops.values()) else None
+        due = []
+        for key, job in self._loops.items():
+            interval = job[1]
+            if len(job) > 4 and job[4] is not None and job[4] != focused and not job[3]:
+                interval = max(interval, 1.0 / self.AWAY)  # (in a window that isn't the one in use)
+            if now - job[2] >= interval * 0.8:
+                due.append(((now - job[2]) / interval if not job[3] else 1e9, key, job))
+        due.sort(key=lambda d: -d[0])
+        budget = self.BUDGET[1 if busy else 0]
+        start = time.perf_counter()
+        ran = False
+        self._behind = False
+        for _, key, job in due:
+            if ran and not job[3] and time.perf_counter() - start > budget:
+                self._behind = True  # (the rest in the next frame)
+                break
+            ran = True
+            job[2] = now
+            if not self._call(job[0], now) and self._loops.get(key) is job:
+                del self._loops[key]
+        if not self._behind:
+            self._looped = now
+
     def _frame_step(self) -> float | None:
         """Draw a frame. Seconds until the next is due, or None when nothing moves any more."""
         now = self._began = time.perf_counter()
+        gap, self._last_frame = now - self._last_frame, now
         if self._tweens:
             self._moved = now
+            if self.STALL < gap < 30:  # busy meanwhile: what moves carries on from where it was
+                for job in self._tweens.values():
+                    if job[0] is not None:
+                        job[0] += gap - self.frame
+        if self._once:
+            once, self._once = self._once, {}
+            for fn in once.values():
+                self._call(fn)
         for key, job in list(self._tweens.items()):
             if self._tweens.get(key) is not job:
                 continue
@@ -667,20 +759,20 @@ class Clock:
                 if ok and done is not None:
                     self._call(done)
         pace = self._loop_frame() if self._loops else None
-        if pace is not None and now - self._looped >= pace * 0.8:
-            self._looped = now
-            for key, job in list(self._loops.items()):
-                fn, interval, last, _ = job
-                if now - last >= interval * 0.8:
-                    job[2] = now
-                    if not self._call(fn, now) and self._loops.get(key) is job:
-                        del self._loops[key]
-        if self._tweens:
+        if pace is not None:
+            busy = bool(self._tweens)
+            if busy and not any(job[3] for job in self._loops.values()):
+                pace = max(pace, 1.0 / self.BUSY)  # (what moves now comes first)
+            if self._behind or now - self._looped >= pace * 0.8:
+                self._run_loops(now, pace, busy)
+        if self._tweens or self._once:
             return self.frame
         if not self._loops:
             return None
         if pace is None:
             return self.HIDDEN / 1000
+        if self._behind:
+            return self.frame
         return max(pace, min(j[1] for j in self._loops.values()))
 
 

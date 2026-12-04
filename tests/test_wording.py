@@ -102,7 +102,7 @@ class WindowTests(test_looks.WindowTests):
         return [t for t in out if t]
 
     def test_windows_are_in_it(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app = self.make(look=look, language="es")
                 (t, u) = self.add_tasks(2)
@@ -143,6 +143,7 @@ class WindowTests(test_looks.WindowTests):
         d.theme_var.set("Dark")
         # one that can be typed in: what isn't a choice stays as it is
         d.notebook.select(6)
+        self.pump(0.05)  # (the page is filled as it's shown: <<NotebookTabChanged>> comes as an event)
         limit = next(w for w in self.all_widgets(d) if isinstance(w, ttk.Combobox) and w._own is d.limit_var)
         self.assertEqual(limit.tk.call(limit._w, "get"), "Sin límite")
         limit.delete(0, "end")
@@ -160,10 +161,11 @@ class WindowTests(test_looks.WindowTests):
             self.assertTrue(any("total" in i.text.casefold() for i in d.search.results), words)
 
     def test_the_pages_fit(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app = self.make(look=look, language="es")
             with mock.patch.object(dialogs.access, "sizes_that_fit", return_value=[100, 110]):  # (a small screen, which is said)
                 d = dialogs.SettingsDialog(app, "general")
+            d.build_all()  # (every page, to measure: those after the one opened are filled a moment later)
             self.pump(0.2)
             room = d.notebook.winfo_height(), d.notebook.winfo_width()
             for tab in d.notebook.tabs():
@@ -181,7 +183,7 @@ class WindowTests(test_looks.WindowTests):
 
     def test_changing_it(self):
         i18n.set_language("en")
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app = self.make(look=look, language="en")
             new = app.settings.copy()
             new.language = "es"

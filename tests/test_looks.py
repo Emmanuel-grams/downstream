@@ -1,6 +1,8 @@
-"""The modern and legacy looks: drawing helpers, the animation clock, the style sheet, and the main window
-switching between looks."""
+"""Modernized and the legacy look: drawing helpers, the animation clock, the style sheet, and the main window switching
+between looks. The tests that still build the retired modern look ("modern") are of its own effects (its gradient toolbar,
+lit edges, ripples, drawn menus and cards), kept working with its code."""
 
+import collections
 import gc
 import json
 import os
@@ -13,9 +15,10 @@ from pathlib import Path
 from tkinter import ttk
 from unittest import mock
 
+from downstream import config
 from downstream.config import Settings
 from downstream.ui import fx
-from downstream.ui.theme import MODERN_PALETTES, PALETTES, Theme
+from downstream.ui.theme import MODERN_PALETTES, MODERNIZED_PALETTES, PALETTES, Theme
 
 
 class Ev:
@@ -221,6 +224,70 @@ class ClockTests(TkCase):
             self.root.withdraw()
             self.root.attributes("-alpha", 1.0)
 
+    def test_a_busy_moment_doesnt_make_a_movement_jump(self):
+        clock = fx.Clock(self.root)
+        seen = []
+        clock.tween("ripple", 300, seen.append, ease=fx.linear)
+        self.pump(0.08)
+        before = seen[-1]
+        time.sleep(0.25)  # (a window being built, say)
+        self.pump(0.03)
+        self.assertLess(seen[-1] - before, 0.2, "it carries on from where it was, rather than jumping to its end")
+        self.pump(0.45)
+        self.assertEqual(seen[-1], 1.0, "and still gets there")
+
+    def test_loops_take_turns_while_something_moves(self):
+        clock = fx.Clock(self.root)
+        runs = collections.Counter()
+        for i in range(6):  # (each as slow to draw as a panel's light)
+            clock.loop(("light", i), lambda now, i=i: (runs.update([i]), time.sleep(0.003)), fps=60)
+        frames = []
+        with mock.patch.object(clock, "_loop_frame", lambda: 1 / 60):
+            clock.tween("press", 400, lambda t: frames.append(time.perf_counter()))
+            self.pump(0.45)
+        gaps = sorted(b - a for a, b in zip(frames, frames[1:]))
+        self.assertLess(gaps[len(gaps) * 8 // 10], clock.frame + 0.008, "the movement's frames stay quick: not six loops in one")
+        self.assertTrue(all(runs[i] for i in range(6)), "but every loop still moves")
+        self.assertLessEqual(max(runs.values()), 0.45 * clock.BUSY + 2, "at BUSY at most")
+
+    def test_a_loop_in_a_window_not_in_use_goes_slower(self):
+        clock = fx.Clock(self.root)
+        top = tk.Toplevel(self.root)
+        top.withdraw()
+        self.addCleanup(top.destroy)
+        runs = []
+        clock.loop("light", runs.append, fps=60, widget=top)
+        counts = []
+        for focused in (str(top), str(self.root)):
+            runs.clear()
+            with mock.patch.object(clock, "_loop_frame", lambda: 1 / 60), mock.patch.object(clock, "_focused", lambda: focused):
+                self.pump(0.5)
+            counts.append(len(runs))
+        self.assertLess(counts[1], counts[0] * 0.6, counts)
+        self.assertLessEqual(counts[1], 0.5 * clock.AWAY + 2)
+
+    def test_soon_draws_once_a_frame(self):
+        clock = fx.Clock(self.root)
+        seen = []
+        for _ in range(40):  # (the pointer moving)
+            clock.soon("light", lambda: seen.append(time.perf_counter()))
+        self.pump(0.1)
+        self.assertEqual(len(seen), 1, "once, however often it was asked for before the frame")
+        seen.clear()
+        end = time.perf_counter() + 0.3
+
+        def ask():
+            clock.soon("light", lambda: seen.append(time.perf_counter()))
+            if time.perf_counter() < end:
+                self.root.after(1, ask)
+
+        ask()
+        self.pump(0.4)
+        self.assertLessEqual(len(seen), 0.3 / clock.frame + 3, "no more often than the screen shows")
+        clock.enabled = False
+        clock.soon("now", lambda: seen.append("now"))
+        self.assertEqual(seen[-1], "now", "with animations off, at once")
+
     def test_flat_shapes_are_drawn_the_same_the_quick_way(self):
         def seen(rows):  # (what's under nothing doesn't matter)
             return [[bytes(r[i:i + 4]) if r[i + 3] else b"" for i in range(0, len(r), 4)] for r in rows]
@@ -278,9 +345,9 @@ class StyleTests(TkCase):
             high, low = sorted((luminance(a), luminance(b)), reverse=True)
             return (high + 0.05) / (low + 0.05)
 
-        for name, c in MODERN_PALETTES.items():
+        for name, c in [*MODERN_PALETTES.items(), *(("modernized " + k, v) for k, v in MODERNIZED_PALETTES.items())]:
             for text in ("text", "muted", "link", "success", "warning", "danger"):
-                for on in ("bg", "surface"):
+                for on in ("bg", "surface", "surface2", "field") if name.startswith("modernized") else ("bg", "surface"):
                     with self.subTest(theme=name, text=text, on=on):
                         self.assertGreaterEqual(contrast(c[text], c[on]), 4.5)
             for on in ("accent", "accent_hover"):
@@ -289,32 +356,52 @@ class StyleTests(TkCase):
             for on in ("bg", "surface", "field"):
                 with self.subTest(theme=name, outline=on):
                     self.assertGreaterEqual(contrast(c["outline"], c[on]), 3.0)
+            for on in ("select", "select_side") if name.startswith("modernized") else ():  # (the accent at a fifth)
+                with self.subTest(theme=name, chosen=on):
+                    self.assertGreaterEqual(contrast(c["text"], c[on]), 7)
+                    self.assertGreaterEqual(contrast(c["muted"], c[on]), 4.5)
+            if name.startswith("modernized"):
+                self.assertGreaterEqual(contrast(c["bar_done"], c["bar_bg"]), 3, name)
+                self.assertGreaterEqual(contrast("#ffffff", c["danger_fill"]), 4.5, name)
+                self.assertEqual(set(c), set(MODERNIZED_PALETTES["dark"]), "every shade has every colour")
 
     def test_type(self):
-        theme = Theme(self.root, "dark", "modern")
+        theme = Theme(self.root, "dark", "modernized")
         theme.apply()
-        size = {name: -font.cget("size") / theme.scale for name, font in theme.fonts.items()}
-        self.assertAlmostEqual(size["base"], 14, delta=0.6, msg="body")
-        self.assertAlmostEqual(size["small"], 12, delta=0.6, msg="nothing smaller than 12")
-        self.assertAlmostEqual(size["title"], 20, delta=0.6)
+
+        def ramp():  # (the EG apps')
+            size = {name: -font.cget("size") / theme.scale for name, font in theme.fonts.items()
+                    if name in ("base", "small", "heading", "title")}
+            return {k: round(v) for k, v in size.items()}
+
+        self.assertEqual(ramp(), {"base": 13, "small": 11, "heading": 15, "title": 20})
         toast = str(theme.toast_fonts["base"].actual())
         theme.switch("dark", "legacy")
         self.assertEqual(theme.fonts["base"].cget("size"), 9, "the legacy look's own sizes")
         self.assertEqual(theme.fonts["title"].cget("weight"), "bold")
         self.assertEqual(str(theme.toast_fonts["base"].actual()), toast, "notifications look the same in both")
         self.assertEqual(str(theme.fonts["base"].actual()), toast)
-        theme.switch("dark", "modern")
-        self.assertAlmostEqual(-theme.fonts["base"].cget("size") / theme.scale, 14, delta=0.6)
+        theme.switch("dark", "modernized")
+        self.assertEqual(ramp(), {"base": 13, "small": 11, "heading": 15, "title": 20}, "and back again")
+        self.assertEqual(theme.fonts["bold"].actual("family"), theme.semibold_family or theme.ui_family)
 
     def test_palettes(self):
-        theme = Theme(self.root, "dark", "modern")
-        self.assertEqual(theme.c["bg"], MODERN_PALETTES["dark"]["bg"])
+        theme = Theme(self.root, "dark", "modernized")
+        self.assertEqual(theme.c["bg"], MODERNIZED_PALETTES["dark"]["bg"])
         self.assertEqual(theme.legacy, PALETTES["dark"], "notifications keep the legacy colours")
-        self.assertEqual(set(PALETTES["dark"]) - set(theme.c), set(), "every legacy colour has a modern one")
+        self.assertEqual(set(PALETTES["dark"]) - set(theme.c), set(), "every legacy colour has a Modernized one")
         theme.switch("light", "legacy")
         self.assertEqual(theme.c, PALETTES["light"])
         self.assertFalse(theme.modern)
-        self.assertEqual(Theme(self.root, "dark", "nonsense").look, "modern")
+        self.assertEqual(Theme(self.root, "dark", "nonsense").look, "modernized")
+        theme = Theme(self.root, "dark", "modernized", shade="grey")
+        self.assertEqual(theme.c, MODERNIZED_PALETTES["grey"])
+        self.assertEqual((theme.modern, theme.modernized, theme.modern_layout), (False, True, True))
+        theme.switch("light")
+        self.assertEqual(theme.c, MODERNIZED_PALETTES["light"], "a light window has one shade")
+        theme.switch("dark", shade="black")
+        self.assertEqual(theme.c, MODERNIZED_PALETTES["black"])
+        self.assertEqual(Theme(self.root, "dark", "modernized", shade="purple").shade, "dark")
 
     def test_legacy_is_unchanged_after_a_round_trip(self):
         fresh = Theme(self.root, "dark", "legacy")
@@ -323,25 +410,26 @@ class StyleTests(TkCase):
         style = ttk.Style(self.root)
         self.assertEqual(style.lookup("TButton", "foreground", ["disabled"]), PALETTES["dark"]["faint"],
                          "disabled buttons have faint text, as they always had")
-        fresh.switch(look="modern")
+        fresh.switch(look="modernized")
         modern = self.snapshot()
-        self.assertNotEqual(modern[1]["TButton"], before[1]["TButton"], "the modern look has rounded buttons")
+        self.assertNotEqual(modern[1]["TButton"], before[1]["TButton"], "Modernized has rounded buttons")
         self.assertIn("Modern.Treeheading.cell", str(modern[1]["Treeview.Heading"]), "and raised list headings")
         fresh.switch(look="legacy")
         self.assertEqual(self.snapshot(), before)
 
-    def test_light_and_dark_modern(self):
-        theme = Theme(self.root, "light", "modern")
+    def test_light_and_dark_modernized(self):
+        theme = Theme(self.root, "light", "modernized")
         theme.apply()
         style = ttk.Style(self.root)
         self.assertIn("Modern.Button.border", style.element_names())
         theme.switch("dark")
-        self.assertEqual(style.lookup("TButton", "background"), MODERN_PALETTES["dark"]["bg"],
+        self.assertEqual(style.lookup("TButton", "background"), MODERNIZED_PALETTES["dark"]["bg"],
                          "the button's own background shows at its rounded corners, so it's the window colour")
 
 
 class TransitionTests(TkCase):
-    """The modern look's menus and buttons move; the legacy look's don't."""
+    """Menus pop in and fade out in every look; Modernized's buttons fade their hover (the retired modern look's menus,
+    drawn on a canvas, have more of their own)."""
 
     def setUp(self):
         self.root.deiconify()
@@ -437,18 +525,35 @@ class TransitionTests(TkCase):
         self.assertEqual(level.canvas.itemcget(light.ripple_item, "state"), "normal", "and a press ripples")
         m.unpost()
 
-    def test_legacy_menus_do_not_move(self):
-        m = self.menu("legacy")
-        m.popup(200, 200)
-        level = m._session.levels[0]
-        self.assertEqual(float(level.win.attributes("-alpha")), 1.0)
-        m._session._set_active(level, 1)
-        self.assertEqual(level.rows[1][1].cget("bg"), m.theme.c["hover"], "lit at once")
-        m.unpost()
-        self.assertFalse(level.win.winfo_exists(), "gone at once")
+    def test_menus_pop_in_and_fade_out(self):
+        """The EG apps' pop-in: fading in as it drops the last few pixels into place; then gone in a moment."""
+        for look in ("modernized", "legacy"):
+            with self.subTest(look):
+                m = self.menu(look)
+                m.popup(200, 200)
+                level = m._session.levels[0]
+                win = level.win
+                self.assertEqual(float(win.attributes("-alpha")), 0.0, "it starts unseen")
+                self.assertLess(win.winfo_rooty(), level.y, "a little above where it goes")
+                self.pump(0.4)
+                self.assertEqual(float(win.attributes("-alpha")), 1.0)
+                self.assertEqual((win.winfo_rootx(), win.winfo_rooty()), (level.x, level.y), "and in place")
+                m._session._set_active(level, 1)
+                self.assertEqual(level.rows[1][1].cget("bg"), m.theme.c["hover"], "an item lights at once")
+                m.unpost()
+                self.assertFalse(m.posted, "closed at once, as far as anything else can tell")
+                self.pump(0.3)
+                self.assertFalse(win.winfo_exists(), "and gone from the screen a moment later")
+                fx.clock_for(self.root).enabled = False
+                m.popup(200, 200)
+                win = m._session.levels[0].win
+                self.assertEqual(float(win.attributes("-alpha")), 1.0, "with movement kept to a minimum: there at once")
+                m.unpost()
+                self.assertFalse(win.winfo_exists(), "and gone at once")
+                fx.clock_for(self.root).enabled = True
 
     def test_buttons_fade_their_hover(self):
-        theme = Theme(self.root, "dark", "modern")
+        theme = Theme(self.root, "dark", "modernized")
         theme.apply()
         plain = ttk.Button(self.root, text="Cancel")
         accent = ttk.Button(self.root, text="Save", style="Accent.TButton")
@@ -483,7 +588,7 @@ class TransitionTests(TkCase):
         watch(0.4)
         went = [n for n in dict.fromkeys(steps[plain]) if n is not None]
         self.assertEqual(went, sorted(went), "it steps towards the hovered look")
-        self.assertGreaterEqual(len({1, 2, 3} & set(went)), 2, "through the in-between looks (a busy moment can skip one)")
+        self.assertTrue({1, 2, 3} & set(went), "through the in-between looks (83 ms: a busy moment can skip some)")
         self.assertIn(2, steps[accent])
         self.assertEqual(set(steps[link]), {None}, "link buttons don't fade")
         self.assertEqual((steps[plain][-1], steps[accent][-1]), (None, None), "and end on their own look")
@@ -536,6 +641,25 @@ class TransitionTests(TkCase):
         self.pump(0.5)
         self.assertEqual(bar._sel_y, bar.items["done"].y)
         bar.destroy()
+
+
+class RaisedTests(TkCase):
+    """Panels standing on the backdrop (raised.py)."""
+
+    def test_a_panel_partly_out_of_the_picture(self):
+        """Laid into a picture, clear: what falls outside it is left out, and what's inside is as it would be whole."""
+        from downstream.ui import raised
+
+        theme = Theme(self.root, "dark", "modernized")
+        panel = raised.Raised(self.root, theme, clear=True)
+        whole, cut = (tk.PhotoImage(master=self.root, width=220, height=160) for _ in range(2))
+        panel.paint(whole, 30, 60, 190, 140)
+        panel.paint(cut, -20, -30, 140, 50)  # (the same, 50 to the left and 90 up)
+        for x in range(0, 150, 7):
+            for y in range(0, 60, 3):
+                self.assertEqual(cut.get(x, y), whole.get(x + 50, y + 90), (x, y))
+                self.assertEqual(cut.transparency_get(x, y), whole.transparency_get(x + 50, y + 90), (x, y))
+        panel.paint(cut, -400, -400, -300, -300)  # (wholly out of it: nothing)
 
 
 class RevealTests(TkCase):
@@ -999,7 +1123,7 @@ class FeedbackTests(TkCase):
         box = ttk.Checkbutton(self.root, text="Play a sound", variable=var)
         box.pack()
         self.pump(0.6)  # (its pictures are drawn soon after the look is applied)
-        self.assertEqual(self.theme._ticks_for, (self.theme.name, self.theme.access))
+        self.assertEqual(self.theme._ticks_for, (self.theme.name, self.theme.look, self.theme.shade, self.theme.access))
         layout = str(ttk.Style(self.root).layout("TCheckbutton"))
         self.assertIn("DSM.Checkbutton.indicator", layout)
         self.theme._ticked(box, "press")
@@ -1047,7 +1171,7 @@ class ToastTests(TkCase):
     def test_notifications_keep_the_legacy_look(self):
         from downstream.ui.widgets import ToastManager
 
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             theme = Theme(self.root, "dark", look)
             toasts = ToastManager(self.root, theme)
             toasts.show("Download complete", "file.zip", "success")
@@ -1148,21 +1272,14 @@ class WindowTests(unittest.TestCase):
         return tasks
 
     def test_switching_looks_keeps_the_view(self):
-        from downstream.ui.modern import AuroraHeader, GradientBar, ModernSidebar
         from downstream.ui.widgets import SidebarItem
 
-        app = self.make()
-        self.assertIsInstance(app.header, AuroraHeader)
-        self.assertIsInstance(app.d_progress, GradientBar)
+        app = self.make(look="modernized")
         tasks = self.add_tasks()
         app.set_filter("queued")
         app.tree.selection_set(tasks[1].id)
         app.search_var.set("file")
         self.pump(0.1)
-
-        from downstream.ui.modern import RevealButton
-
-        self.assertIsInstance(app.d_folder, RevealButton)
         app.set_look("legacy")
         self.pump(0.1)
         self.assertIsNone(app.header)
@@ -1181,16 +1298,14 @@ class WindowTests(unittest.TestCase):
         self.pump(0.05)
         self.assertEqual(app.theme.c, PALETTES["light"])
 
-        app.set_look("modern")
+        app.set_look("modernized")
         self.pump(0.1)
-        self.assertIsInstance(app.header, AuroraHeader)
-        self.assertIsInstance(app.side_items["all"].bar, ModernSidebar)
-        self.assertEqual(app.side_items["all"].bar.current, "queued")
+        self.assertTrue(app.side_items["queued"].selected)
         self.assertEqual(app.tree.selection(), (tasks[1].id,))
-        self.assertEqual(app.theme.c["bg"], MODERN_PALETTES["light"]["bg"])
+        self.assertEqual(app.theme.c["bg"], MODERNIZED_PALETTES["light"]["bg"])
 
     def test_search_box_edge_reveals_too(self):
-        app = self.make()
+        app = self.make(look="modern")
         app.root.geometry("1100x640+80+60")
         self.pump(0.3)
         light = app.header.search_light
@@ -1210,14 +1325,14 @@ class WindowTests(unittest.TestCase):
     def test_menu_bar_keys_survive_a_rebuild(self):
         app = self.make()
         app.set_look("legacy")
-        app.set_look("modern")
+        app.set_look("modernized")
         self.pump(0.05)
         bound = app.root.bind("<Alt-f>")
         self.assertTrue(bound)
         self.assertEqual(bound.count("<lambda>"), 1, "one binding, for the live menu bar")
 
     def test_animations_off(self):
-        app = self.make(animations=False)
+        app = self.make(animations=False, look="modern")
         self.assertFalse(app.clock.enabled)
         self.assertFalse(app.clock.running(app.header), "the header holds still")
         card = app.details
@@ -1237,7 +1352,7 @@ class WindowTests(unittest.TestCase):
     def test_details_progress_states(self):
         from downstream.engine import Status
 
-        app = self.make()
+        app = self.make(look="modern")
         tasks = self.add_tasks(1)
         t = tasks[0]
         app.tree.selection_set(t.id)
@@ -1257,7 +1372,7 @@ class WindowTests(unittest.TestCase):
         from downstream.ui.modern import Splash
 
         with mock.patch.object(Splash, "DURATION", 0.25), mock.patch.object(Splash, "FADE", 0.1):
-            app = self.make(startup_animation=True)
+            app = self.make(startup_animation=True, look="modern")
             self.assertIsNotNone(app.splash)
             self.assertEqual(float(app.root.attributes("-alpha")), 0.0, "the window waits, unseen")
             self.pump(1.2)
@@ -1265,7 +1380,7 @@ class WindowTests(unittest.TestCase):
             self.assertEqual(float(app.root.attributes("-alpha")), 1.0)
 
     def test_anything_that_needs_the_window_ends_the_animation(self):
-        app = self.make(startup_animation=True)
+        app = self.make(startup_animation=True, look="modern")
         splash = app.splash
         self.assertIsNotNone(splash)
         app.bring_to_front()
@@ -1286,7 +1401,7 @@ class WindowTests(unittest.TestCase):
             shown.append(dialog)
             return real_show(dialog, focus, wait=False)
 
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app.set_look(look)
             self.assertIn(VERSION, app.status_version.cget("text"), look)
             with mock.patch.object(widgets.Dialog, "show", show):
@@ -1372,7 +1487,7 @@ class WindowTests(unittest.TestCase):
 
     def test_the_sidebar_scrolls_when_it_doesnt_fit(self):
         queues = [{"id": f"q{i}", "name": f"Queue {i}"} for i in range(4)]
-        app = self.make(queues=queues)
+        app = self.make(queues=queues, look="modern")
         app.root.geometry("1100x560+80+60")
         self.pump(0.4)
         bar = app.side_items["all"].bar
@@ -1639,24 +1754,19 @@ class WindowTests(unittest.TestCase):
         def translated(text):
             return text.startswith("[") and text.endswith("]")
 
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 i18n.set_language("pseudo")
                 self.addCleanup(i18n.set_language, "en")
                 app = self.make(look=look)
                 task = self.add_tasks(1)[0]
-                titles = [item.cget("text") for item, _ in app.menubar._items]
+                titles = app.main_menu.titles
                 self.assertTrue(all(translated(t) for t in titles), titles)
-                self.assertIn("<Alt-f>", app.menubar._keys, "Alt+F still opens the File menu")
+                self.assertIn("<Alt-f>", app.main_menu._keys, "Alt+F still opens the File menu")
                 heads = [app.tree.heading(c, "text").strip() for c in ("#0", "size", "progress", "status", "added")]
                 self.assertTrue(all(translated(h) for h in heads), heads)
-                if look == "modern":
-                    bar = app.side_items["all"].bar
-                    side = [bar.itemcget(e.label, "text") for e in app.side_items.values()]
-                    captions = [app.header.itemcget(b.caption, "text") for b in app.buttons.values()]
-                else:
-                    side = [e.label.cget("text") for e in app.side_items.values()]
-                    captions = [b.caption.cget("text") for b in app.buttons.values()]
+                side = [e.label.cget("text") for e in app.side_items.values()]
+                captions = [b.caption.cget("text") for b in app.buttons.values()]
                 self.assertTrue(all(translated(t) for t in side + captions), side + captions)
                 self.assertTrue(translated(app.status_text(task)))
                 self.assertTrue(translated(app.status_left.cget("text").split("·")[0].strip()))
@@ -1671,7 +1781,7 @@ class WindowTests(unittest.TestCase):
                 self.app = None
                 i18n.set_language("en")
         app = self.make()
-        self.assertEqual(app.menubar._items[0][0].cget("text"), "File")
+        self.assertEqual(app.main_menu.titles[0], "File")
         self.assertEqual(app.tree.heading("size", "text"), "Size")
 
     def test_choosing_a_language(self):
@@ -1733,7 +1843,7 @@ class WindowTests(unittest.TestCase):
             d.update_button.invoke()
             settle(d, lambda: d._update_state == "idle")
         self.assertEqual(d.update_status.cget("text"), "Couldn't reach GitHub: offline")
-        self.assertEqual(str(d.update_status.cget("style")), "Warning.TLabel")
+        self.assertTrue(str(d.update_status.cget("style")).endswith("Warning.TLabel"), "(on its card, in Modernized)")
         self.assertTrue(d.v["check_updates"].get(), "on by default")
         d.v["check_updates"].set(False)
         d._save()
@@ -1802,7 +1912,7 @@ class WindowTests(unittest.TestCase):
 
     def test_settings_pages(self):
         """The same pages, in the same places, in both looks."""
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app = self.make(look=look)
                 d = self.open_settings(app, "general")
@@ -1846,8 +1956,8 @@ class WindowTests(unittest.TestCase):
                 self.app = None
 
     def test_the_looks_share_their_layouts(self):
-        """The words of each window, in reading order: the legacy look's are the modern look's (the two differ in style,
-        not in what's where)."""
+        """The words of each window, in reading order: the legacy look's are Modernized's (the two differ in style, not
+        in what's where)."""
         from downstream.ui import dialogs, stats, widgets
 
         app = self.make()
@@ -1873,7 +1983,7 @@ class WindowTests(unittest.TestCase):
             "settings": lambda: dialogs.SettingsDialog(app, "downloads"),
         }
         seen = {}
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app.set_look(look)
             with mock.patch.object(widgets.Dialog, "show", lambda d, focus=None, wait=None: real_show(d, focus, False)):
                 for name, make in makers.items():
@@ -1896,14 +2006,14 @@ class WindowTests(unittest.TestCase):
         own = {"Moving gradients and effects"}
         for name in (*makers, "main", "row"):
             with self.subTest(name):
-                modern, legacy = seen["modern", name], seen["legacy", name]
-                self.assertEqual([t for t in modern[0] if t not in own], [t for t in legacy[0] if t not in own])
-                self.assertEqual(modern[1], legacy[1], "its buttons in the same order")
+                modernized, legacy = seen["modernized", name], seen["legacy", name]
+                self.assertEqual([t for t in modernized[0] if t not in own], [t for t in legacy[0] if t not in own])
+                self.assertEqual(modernized[1], legacy[1], "its buttons in the same order")
 
     def test_read_only_fields_have_no_pale_corners(self):
         app = self.make()
         style = ttk.Style(app.root)
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             for theme in ("dark", "light"):
                 app.set_look(look)
                 app.set_theme(theme)
@@ -1971,7 +2081,7 @@ class WindowTests(unittest.TestCase):
     def test_the_browser_page(self):
         from downstream.ui import dialogs
 
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app = self.make(look=look)
                 d = self.open_settings(app, "browser")
@@ -2028,12 +2138,12 @@ class WindowTests(unittest.TestCase):
 
     def test_the_order_of_buttons(self):
         app = self.make()
-        for look, order in (("modern", ["Save", "Cancel"]), ("legacy", ["Save", "Cancel"])):
+        for look, order in (("modernized", ["Save", "Cancel"]), ("legacy", ["Save", "Cancel"])):
             app.set_look(look)
             d = self.open_settings(app, "general")
             row = next(w for w in self.all_widgets(d) if getattr(w, "cget", None) and w.winfo_class() in (
                 "Canvas", "TButton") and _text(w) == "Save").master
-            shown = sorted(row.pack_slaves(), key=lambda w: w.winfo_x())
+            shown = sorted((w for w in row.pack_slaves() if _text(w)), key=lambda w: w.winfo_x())
             with self.subTest(look):
                 self.assertEqual([_text(w) for w in shown], order)
             d.destroy()
@@ -2058,11 +2168,11 @@ class WindowTests(unittest.TestCase):
 
     def test_each_look_keeps_its_column_widths(self):
         app = self.make(column_widths={"size": 133})
-        self.assertNotEqual(app.tree.column("size", "width"), 133, "the modern look has its own")
+        self.assertNotEqual(app.tree.column("size", "width"), 133, "Modernized has its own")
         app.tree.column("size", width=177)
         app.set_look("legacy")
         self.assertEqual(app.tree.column("size", "width"), 133)
-        app.set_look("modern")
+        app.set_look("modernized")
         self.assertEqual(app.tree.column("size", "width"), 177)
 
     def test_empty_lists_say_what_to_do(self):
@@ -2132,8 +2242,9 @@ class WindowTests(unittest.TestCase):
     def test_dialog_buttons_reveal_in_the_modern_look_only(self):
         from downstream.ui.modern import RevealButton
 
-        app = self.make()
+        app = self.make(look="modern")
         d = self.open_settings(app, "general")
+        d.build_all()  # (Browse… is on Downloads: the pages after the one opened are filled a moment later)
         buttons = [w for w in self.all_widgets(d) if isinstance(w, RevealButton)]
         self.assertTrue({"Save", "Cancel", "Browse…"} <= {b.cget("text") for b in buttons})
         self.assertTrue(all(b.light in d.reveal.lights for b in buttons), "each lights up near the pointer")
@@ -2157,7 +2268,7 @@ class WindowTests(unittest.TestCase):
     def test_the_list_stands_on_cards(self):
         from downstream.ui.modern import Card
 
-        app = self.make()
+        app = self.make(look="modern")
         app.root.geometry("1100x700+80+60")
         self.pump(0.3)
         self.assertIsInstance(app.details, Card, "the details pane is a card")
@@ -2202,7 +2313,7 @@ class WindowTests(unittest.TestCase):
     def test_the_cards_light_goes_round_and_lights_up(self):
         from downstream.engine import Status
 
-        app = self.make()
+        app = self.make(look="modern")
         app.root.geometry("1100x700+80+60")
         self.pump(0.3)
         lst, card = app.cards
@@ -2259,7 +2370,7 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(bar.winfo_ismapped(), "now there is")
 
     def test_shortcuts_show_on_the_toolbar(self):
-        app = self.make()
+        app = self.make(look="modern")
         tasks = self.add_tasks(2)
         app.tree.selection_set(())
         self.pump(0.05)
@@ -2322,15 +2433,227 @@ class WindowTests(unittest.TestCase):
 class SettingsTests(unittest.TestCase):
     def test_look_is_validated(self):
         s = Settings()
-        self.assertEqual(s.look, "modern")
-        s.look = "fancy"
+        self.assertEqual((s.look, s.dark_shade), ("modernized", "dark"))
+        s.look, s.dark_shade = "fancy", "purple"
         s.validate()
-        self.assertEqual(s.look, "modern")
+        self.assertEqual((s.look, s.dark_shade), ("modernized", "dark"))
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "s.json"
             path.write_text(json.dumps({"look": "legacy", "animations": False}))
             loaded = Settings.load(path)
             self.assertEqual((loaded.look, loaded.animations, loaded.startup_animation), ("legacy", False, True))
+
+
+
+class RetiredTests(WindowTests):
+    """Downstream as it ships for now: Modernized and the legacy look, without the modern look (config.MODERN_LOOK off).
+    (With WindowTests' ways of opening a window; its own tests aren't run again here.)"""
+
+    def setUp(self):
+        super().setUp()
+        retired = mock.patch.object(config, "MODERN_LOOK", False)
+        retired.start()
+        self.addCleanup(retired.stop)
+
+    def test_modernized_opens_with_its_own_animation(self):
+        from downstream.ui.opening import Opening
+
+        with mock.patch.object(Opening, "DURATION", 0.25), mock.patch.object(Opening, "FADE", 0.1):
+            app = self.make(startup_animation=True)
+            opening = app.splash
+            self.assertIsInstance(opening, Opening)
+            self.assertEqual(float(app.root.attributes("-alpha")), 0.0, "the window waits, unseen")
+            self.pump(1.2)
+            self.assertIsNone(app.splash)
+            self.assertTrue(opening.finished and opening.revealed)
+            self.assertFalse(opening.win.winfo_exists())
+            self.assertEqual(float(app.root.attributes("-alpha")), 1.0)
+        app = self.make(startup_animation=True)
+        opening = app.splash
+        self.pump(0.05)
+        opening.skip()  # (a click or a key)
+        self.pump(0.6)
+        self.assertIsNone(app.splash, "skipped to the hand-over")
+        self.assertEqual(float(app.root.attributes("-alpha")), 1.0)
+        app = self.make(startup_animation=True, reduce_motion="on")
+        self.assertIsNone(app.splash, "none while movement is kept to a minimum")
+        self.assertEqual(float(app.root.attributes("-alpha")), 1.0)
+        app = self.make(startup_animation=True, look="legacy")
+        self.assertIsNone(app.splash, "none in the legacy look")
+        # its switch is on General, and has a say only where there's one to play
+        d = self.open_settings(app, "general")
+        box = d._startup_box
+        self.assertEqual(str(box.cget("text")), "Play the startup animation")
+        self.assertTrue(box.instate(["disabled"]), "legacy has none")
+        d.look_var.set("Modernized")
+        self.assertFalse(box.instate(["disabled"]))
+        d.motion_var.set("Yes")  # (Reduce movement)
+        self.assertTrue(box.instate(["disabled"]), "nor while movement is kept to a minimum")
+        d.motion_var.set("No")
+        self.assertFalse(box.instate(["disabled"]))
+        d.destroy()
+
+    def test_the_water_pours_into_the_logo(self):
+        from downstream.ui import logo
+
+        app = self.make(startup_animation=True)
+        opening = app.splash
+        opening.clock.stop(opening)  # (its moments, one at a time)
+        opening._t0, opening._skip, opening._poured = None, 0.0, None
+        cv = opening.canvas
+        drawn = []
+        real = logo.rgba_rows
+        with mock.patch.object(logo, "rgba_rows", lambda *a, **k: (drawn.append(k), real(*a, **k))[1]):
+            opening._frame(100.0)
+            for t in (0.1, 0.2):
+                opening._frame(100 + t)
+            self.assertEqual(cv.itemcget(opening.water, "state"), "hidden", "the tile and its arrow first")
+            self.assertEqual(drawn, [])
+            self.assertEqual(cv.itemcget(opening.tile, "state"), "normal")
+            for t in (0.3, 0.4, 0.5, 0.6, 0.7, 0.8):
+                opening._frame(100 + t)
+            self.assertEqual(cv.itemcget(opening.water, "state"), "normal")
+            levels = [k["level"] for k in drawn]
+            self.assertEqual(levels, sorted(levels), "rising")
+            self.assertLess(levels[0], 0.05, "from empty, as it begins to pour")
+            self.assertGreater(drawn[0]["stream"], 0, "from the arrow's point")
+            self.assertLess(drawn[-1]["stream"], drawn[0]["stream"], "the stream thinning")
+            self.assertLess(abs(drawn[-1]["wave"]), abs(drawn[0]["wave"]), "and the wave calming")
+            opening._frame(100.9)
+            self.assertNotIn("level", drawn[-1], "at the end, the logo's own water")
+            count = len(drawn)
+            opening._frame(100.92)
+            self.assertEqual(len(drawn), count, "and then not drawn again")
+            self.assertEqual(drawn[-1].get("stops"), app.theme.logo_stops)
+        opening.finish()
+
+    def test_a_saved_modern_look_becomes_modernized(self):
+        self.assertEqual(config.looks(), ("modernized", "legacy"))
+        self.assertEqual(Settings().look, "modernized", "from the start")
+        path = self.home / "settings.json"
+        path.write_text(json.dumps({"look": "modern", "theme": "light"}))
+        loaded = Settings.load(path)
+        self.assertEqual((loaded.look, loaded.theme), ("modernized", "light"), "the rest as it was")
+        path.write_text(json.dumps({"look": "legacy"}))
+        self.assertEqual(Settings.load(path).look, "legacy", "the legacy look stays")
+        s = Settings(look="modern")
+        s.validate()
+        self.assertEqual(s.look, "modernized")
+
+    def test_the_window_offers_modernized_and_legacy(self):
+        from downstream.ui.modern import RevealButton
+        from downstream.ui.opening import Opening
+
+        app = self.make(look="modern", startup_animation=True)
+        self.assertFalse(app.theme.modern)
+        self.assertTrue(app.theme.modernized)
+        self.assertIsInstance(app.splash, Opening, "Modernized's own startup animation, not the modern look's")
+        app.splash.finish()
+        self.assertEqual(app.settings.look, "modernized")
+        app.set_look("modern")
+        self.pump(0.1)
+        self.assertFalse(app.theme.modern, "not even when asked")
+        self.assertEqual(app.settings.look, "modernized")
+        m = app.theme.make_menu(app.root)
+        app._menu_view(m)
+        theme = next(e["menu"] for e in m.entries if e.get("label") == "Theme")
+        self.assertEqual([e["label"] for e in theme.entries if e["type"] != "separator"],
+                         ["Modernized", "Legacy (the original look)", "Dark", "Light", "Same as Windows"])
+        d = self.open_settings(app, "appearance")
+        page = d.nametowidget(d.notebook.select())
+        shown = {str(w.cget("text")) for w in self.all_widgets(page) if isinstance(w, (ttk.Label, ttk.Checkbutton))}
+        for gone in ("Motion", "Moving gradients and effects", "Play the startup animation"):
+            self.assertNotIn(gone, shown)
+        self.assertTrue({"Look", "Theme", "Look and theme"} <= shown)
+        shade = next(w for w in self.all_widgets(page) if isinstance(w, ttk.Combobox) and str(w.cget("textvariable")) == str(d.shade_var))
+        self.assertEqual(list(shade.cget("values")), ["Near-black", "Black", "Soft grey"])
+        self.assertEqual((shade.said_as, str(shade.cget("state"))), ("Dark background", "readonly"), "beside the theme")
+        looks = [w for w in self.all_widgets(page) if isinstance(w, ttk.Combobox) and str(w.cget("textvariable")) == str(d.look_var)]
+        self.assertEqual(list(looks[0].cget("values")), ["Modernized", "Legacy (the original look)"])
+        self.assertFalse(any(isinstance(w, RevealButton) for w in self.all_widgets(d)))
+        self.assertLessEqual(page.winfo_reqheight(), d.notebook.winfo_height())
+        d.shade_var.set("Soft grey")
+        d.look_var.set("Legacy (the original look)")
+        self.assertEqual(str(shade.cget("state")), "disabled", "a dark window's shade is Modernized's own")
+        d._save()
+        self.pump(0.2)
+        self.assertEqual((app.settings.look, app.settings.dark_shade), ("legacy", "grey"))
+        saved = json.loads((self.home / "settings.json").read_text())
+        self.assertEqual((saved["look"], saved["dark_shade"]), ("legacy", "grey"), "and saved so")
+
+    def test_modernized_in_each_shade(self):
+        from downstream.ui import raised
+        from downstream.ui.theme import MODERNIZED_PALETTES
+
+        app = self.make(theme="dark", dark_shade="black")
+        self.assertEqual(app.theme.c["bg"], MODERNIZED_PALETTES["black"]["bg"])
+        self.assertIsInstance(app.details, raised.Card, "the list and details stand as flat cards")
+        self.assertEqual(app.cards, [], "with no light going round them")
+        self.assertEqual(int(app.details.inner.cget("height")), app.theme.px(250))
+        self.assertEqual(int(ttk.Style(app.root).lookup("Treeview", "rowheight")), app.theme.px(36), "the modern look's rows")
+        app.set_layout(dark_shade="grey")
+        self.pump(0.1)
+        self.assertEqual(app.theme.c["bg"], MODERNIZED_PALETTES["grey"]["bg"])
+        app.set_theme("light")
+        self.pump(0.1)
+        self.assertEqual(app.theme.c["bg"], MODERNIZED_PALETTES["light"]["bg"])
+
+    def test_modernized_puts_settings_on_cards_and_buttons_on_a_band(self):
+        from downstream.ui import cards, dialogs, widgets
+
+        real_show = widgets.Dialog.show
+
+        def foot(window, w):
+            return (w.winfo_rootx() + w.winfo_width(), w.winfo_rooty() + w.winfo_height()), \
+                (window.winfo_rootx() + window.winfo_width(), window.winfo_rooty() + window.winfo_height())
+
+        app = self.make()
+        d = self.open_settings(app, "general")
+        page = d.nametowidget(d.notebook.select())
+        on = [w for w in page.winfo_children() if isinstance(w, cards._Card)]
+        heads = [w for w in self.all_widgets(page) if isinstance(w, ttk.Label) and str(w.cget("style")) == "SurfaceBold.TLabel"]
+        self.assertGreaterEqual(len(on), 3)
+        self.assertEqual(len(on), len(heads), "a card for each group")
+        for head in heads:
+            x, y = head.winfo_rootx() + 2, head.winfo_rooty() + 2
+            self.assertTrue(any(c.winfo_rootx() < x < c.winfo_rootx() + c.winfo_width()
+                                and c.winfo_rooty() < y < c.winfo_rooty() + c.winfo_height() for c in on),
+                            f"{head.cget('text')!r} is inside its card")
+        self.assertFalse([w for w in self.all_widgets(page) if isinstance(w, ttk.Separator) and w.winfo_ismapped()],
+                         "the cards part the groups")
+        self.assertLessEqual(page.winfo_reqheight(), d.notebook.winfo_height())
+        band = d._footer
+        self.assertEqual(band.winfo_manager(), "place")
+        (right, bottom), (edge, end) = foot(d, band)
+        self.assertLessEqual(abs(right - edge) + abs(bottom - end), 2, "across the foot, to the window's edge")
+        self.assertIn("Surface.Accent.TButton", {str(b.cget("style")) for b in band.winfo_children() if isinstance(b, ttk.Button)})
+        d.destroy()
+        with mock.patch.object(widgets.Dialog, "show", lambda d, focus=None, wait=None: real_show(d, focus, False)):
+            add = dialogs.AddDialog(app, url="http://127.0.0.1:9/a.zip")
+        self.pump(0.2)
+        bands = [w for w in self.all_widgets(add) if getattr(w, "_ds_band", False)]
+        self.assertEqual(len(bands), 1, "Add download's buttons on a band")
+        (right, bottom), (edge, end) = foot(add, bands[0])
+        self.assertLessEqual(abs(right - edge) + abs(bottom - end), 2)
+        add.destroy()
+
+        app.set_look("legacy")
+        self.pump(0.1)
+        d = self.open_settings(app, "general")
+        page = d.nametowidget(d.notebook.select())
+        self.assertFalse([w for w in page.winfo_children() if isinstance(w, cards._Card)], "legacy's pages as they were")
+        self.assertEqual(d._footer.winfo_manager(), "grid")
+        d.destroy()
+        with mock.patch.object(widgets.Dialog, "show", lambda d, focus=None, wait=None: real_show(d, focus, False)):
+            add = dialogs.AddDialog(app, url="http://127.0.0.1:9/a.zip")
+        self.pump(0.1)
+        self.assertFalse([w for w in self.all_widgets(add) if getattr(w, "_ds_band", False)])
+        add.destroy()
+
+
+for _name in [n for n in dir(WindowTests) if n.startswith("test_")]:  # (the tests above only)
+    if _name not in RetiredTests.__dict__:
+        setattr(RetiredTests, _name, None)
 
 
 if __name__ == "__main__":

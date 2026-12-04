@@ -25,7 +25,7 @@ FUNCTIONS = {"tr": 1, "N_": 1, "ntr": 2}  # how many leading arguments are text
 # Where the windows' other texts are, written out in plain English (see ui/wording.py): all of these files' that read like
 # something said, and what the others' errors say.
 WINDOWS = ("ui",)
-NOT_SAID = ("keys.py", "mp4.py", "ed25519.py", "settings_search.py", "wording.py", "theme.py", "fx.py", "touches.py", "logo.py", "accents.py", "drops.py")
+NOT_SAID = ("keys.py", "mp4.py", "ed25519.py", "settings_search.py", "wording.py", "theme.py", "fx.py", "touches.py", "logo.py", "accents.py", "drops.py", "cards.py")
 ERRORS = ("engine", "metalink.py", "install.py", "updates.py", "backup.py", "privacy.py", "quarantine.py", "incoming.py",
           "commands.py", "__main__.py")
 NAMES_OF_THINGS = {"str | None", "tree headings", "Escape", "Return", "Prior", "Accent", "Danger", "Small", "Link", "Control", "Software", "Segoe UI", "Downstream", "Consolas", "Cascadia Mono", "Sam", "SHA256SUMS"}

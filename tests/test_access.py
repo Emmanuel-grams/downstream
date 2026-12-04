@@ -10,7 +10,7 @@ from downstream import speech, winapi
 from downstream.config import Settings
 from downstream.ui import access
 from downstream.ui.access import Access, colors
-from downstream.ui.theme import MODERN_PALETTES, PALETTES, Theme
+from downstream.ui.theme import MODERN_PALETTES, MODERNIZED_PALETTES, PALETTES, Theme
 
 from .test_looks import TkCase
 from .test_looks import WindowTests as _WindowTests
@@ -40,7 +40,8 @@ def seen_as(color, kind):
 
 class ColourTests(unittest.TestCase):
     ALL = [(look, name, palettes[name]) for look, palettes in (("modern", MODERN_PALETTES), ("legacy", PALETTES))
-           for name in ("dark", "light")]
+           for name in ("dark", "light")] + [  # (Modernized's dark shades are all its "dark")
+        ("modernized", "light" if shade == "light" else "dark", palette) for shade, palette in MODERNIZED_PALETTES.items()]
 
     def test_nothing_changes_unless_asked(self):
         for look, name, palette in self.ALL:
@@ -62,8 +63,9 @@ class ColourTests(unittest.TestCase):
                     for edge in ("border", "outline"):
                         for on in ("bg", "surface", "field"):
                             self.assertGreaterEqual(contrast(c[edge], c[on]), 4.5, f"{edge} on {on}")
-                    for fill in ("accent", "accent_hover", "danger_fill"):
-                        self.assertGreaterEqual(contrast("#ffffff", c[fill]), 4.5, f"white words on {fill}")
+                    for fill in ("accent", "accent_hover"):
+                        self.assertGreaterEqual(contrast(c["accent_text"], c[fill]), 4.5, f"words on {fill}")
+                    self.assertGreaterEqual(contrast("#ffffff", c["danger_fill"]), 4.5, "white words on danger_fill")
                     self.assertGreaterEqual(contrast(c["accent"], c["bg"]), 3, "buttons stand out")
                     for state in ("success", "danger"):
                         self.assertGreaterEqual(contrast(c["mark"], c[state]), 4.5, f"the mark on {state}")
@@ -131,10 +133,10 @@ class SettingsTests(unittest.TestCase):
 
 class ThemeTests(TkCase):
     def test_bigger_and_back(self):
-        theme = Theme(self.root, "dark", "modern")
+        theme = Theme(self.root, "dark", "modernized")
         theme.apply()
         style = ttk.Style(self.root)
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             theme.switch(look=look)
             before = {name: abs(f.cget("size")) for name, f in theme.fonts.items()}
             line, sizes = theme.fonts["base"].metrics("linespace"), (theme.px(100), theme.scale)
@@ -159,11 +161,11 @@ class ThemeTests(TkCase):
             button.destroy()
 
     def test_links_and_focus(self):
-        theme = Theme(self.root, "dark", "modern")
+        theme = Theme(self.root, "dark", "modernized")
         theme.apply()
         style = ttk.Style(self.root)
         thin = theme.focus_line
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             theme.switch(look=look, access=Access())
             self.assertFalse(theme.link_font.cget("underline"))
             self.assertNotIn("focus", str(style.layout("TCheckbutton")))
@@ -218,7 +220,7 @@ class InTheWindowTests(_WindowTests):
         room = mock.patch.object(winapi, "work_area", lambda: (0, 0, 2560, 1400))
         room.start()
         self.addCleanup(room.stop)
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app = self.make(look=look, contrast="normal", reduce_motion="off")
                 scale, bg = app.theme.scale, app.theme.c["bg"]
@@ -265,6 +267,8 @@ class InTheWindowTests(_WindowTests):
                 d = self.open_page(app)
                 self.assertEqual((d.size_var.get(), d.contrast_var.get(), d.motion_var.get(), d.hold_var.get()),
                                  ("125%", "Higher", "Yes", "Until I close them"))
+                d.build_all()  # (the pages after the one opened are filled a moment later: all of them, to measure)
+                d.update_idletasks()
                 for i, tab in enumerate(d.notebook.tabs()):
                     p = d.nametowidget(tab)
                     self.assertLessEqual(p.winfo_reqheight(), d.notebook.winfo_height(), d.notebook.tab(tab, "text"))
@@ -273,7 +277,7 @@ class InTheWindowTests(_WindowTests):
                           and w.cget("text") == "Moving gradients and effects"]
                 self.assertTrue(motion[0].instate(["disabled"]), "less movement settles that too")
                 d.motion_var.set("No")
-                self.assertEqual(motion[0].instate(["disabled"]), look == "legacy")
+                self.assertTrue(motion[0].instate(["disabled"]), "the retired modern look's own: never in these two")
                 # and everything as it was
                 d.size_var.set("100%")
                 d.contrast_var.set("Standard")
@@ -298,7 +302,7 @@ class InTheWindowTests(_WindowTests):
         from downstream.ui import dialogs, stats, widgets
 
         real_show = widgets.Dialog.show
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app = self.make(look=look)
             task = self.add_tasks(1)[0]
             for zoom in (1.1, 1.25, 1.5):
@@ -317,6 +321,8 @@ class InTheWindowTests(_WindowTests):
                             self.pump(0.1)
                             self.assertLessEqual(d.winfo_reqheight(), access.TALLEST * app.theme.scale + 1)
                             if name == "settings":
+                                d.build_all()
+                                d.update_idletasks()
                                 for tab in d.notebook.tabs():
                                     p = d.nametowidget(tab)
                                     title = d.notebook.tab(tab, "text")
@@ -337,13 +343,13 @@ class InTheWindowTests(_WindowTests):
             app.set_look("legacy")  # (with the colours and size kept)
             self.pump(0.1)
             self.assertEqual((app.theme.access.zoom, app.theme.c["bg"]), (1.5, "#000000"))
-            app.set_look("modern")
+            app.set_look("modernized")
             app.set_theme("light")
             self.pump(0.1)
             self.assertEqual(app.theme.c["bg"], "#ffffff")
 
     def test_narrow_windows_keep_the_status(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app = self.make(look=look)
             self.add_tasks(2)
             px, every = app.theme.px, ["size", "progress", "speed", "eta", "status", "added"]
@@ -359,7 +365,8 @@ class InTheWindowTests(_WindowTests):
         app = self.make()
         d = self.open_page(app)
         with mock.patch.object(app.speaker, "say") as say:
-            next(w for w in self.all_widgets(d) if getattr(w, "command", None) and _label(w) == "Hear it").command()
+            hear = next(w for w in self.all_widgets(d) if _label(w) == "Hear it" and w.winfo_class() in ("TButton", "Canvas"))
+            (getattr(hear, "command", None) if callable(getattr(hear, "command", None)) else hear.invoke)()
             self.assertIn("This is how notifications sound", say.call_args[0][0])
         d.destroy()
 

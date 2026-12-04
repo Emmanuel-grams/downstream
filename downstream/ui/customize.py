@@ -711,7 +711,7 @@ def fill_window(d, frame: ttk.Frame, var) -> None:
         side="left", padx=(px(8), 0))
     make_button(row, text="Keyboard shortcuts…", command=d._change_keys).pack(side="left", padx=(px(8), 0))
     r = d._group(frame, r + 1, "Parts of the window")
-    d._check(frame, r, "Captions under the toolbar's buttons", var("toolbar_text"))
+    d._check(frame, r, "Captions on the toolbar's buttons", var("toolbar_text"))
     side = var("show_sidebar")
     d._check(frame, r + 1, "Sidebar", side)
     inside = ttk.Frame(frame)
@@ -755,9 +755,7 @@ def fill_colours(d, frame: ttk.Frame, r: int, var) -> int:
         three = accents.stops(d.accent) or (d.theme.c.get("grad_a", d.theme.c["accent"]), d.theme.c.get("grad_b", d.theme.c["accent"]),
                                             d.theme.c.get("grad_c", d.theme.c["accent_hover"]))
         if d.accent == "default":
-            from .theme import MODERN_PALETTES, PALETTES
-
-            p = (MODERN_PALETTES if d.theme.modern else PALETTES)[d.theme.name]
+            p = d.theme.palette()
             three = (p.get("grad_a", p["accent"]), p.get("grad_b", p["accent"]), p.get("grad_c", p["accent_hover"]))
         swatch.delete("all")
         for n, colour in enumerate(three):

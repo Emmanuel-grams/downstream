@@ -15,7 +15,10 @@ from typing import Callable
 
 from .. import i18n
 from ..i18n import N_
+from .cards import ON_PANEL
 from .theme import Theme
+
+_PLAIN = {on: plain for plain, on in ON_PANEL.items()}  # a style on a Modernized card -> the style it stands for
 
 # Words people might look for, by the setting (or the page) they mean.
 KEYWORDS = {
@@ -34,7 +37,7 @@ KEYWORDS = {
     "Columns…": "list headings size speed site folder added finished",
     "Toolbar buttons…": "icons customize actions",
     "Keyboard shortcuts…": "keys hotkeys bindings change",
-    "Captions under the toolbar's buttons": "text labels icons only",
+    "Captions on the toolbar's buttons": "text labels icons only",
     "Sidebar": "categories filters hide panel",
     "Status bar": "bottom speed graph limit queue version hide",
     "Progress and speed in the window's title": "taskbar percent title bar",
@@ -187,6 +190,7 @@ def collect(page: str, page_name: str, frame: tk.Misc) -> list[Item]:
         kind, text = w.winfo_class(), _text(w)
         if kind == "TLabel":
             style = str(w.cget("style"))
+            style = _PLAIN.get(style, style.removeprefix("Card."))  # (as it would be off a card: cards.py)
             if style in ("Bold.TLabel", "Title.TLabel"):
                 group = text
             elif style == "Muted.TLabel" and len(text) > 2 and any(
@@ -250,7 +254,7 @@ class SettingsSearch:
         px, c = theme.px, theme.c
         self.var = tk.StringVar()
         self.entry = ttk.Entry(left, textvariable=self.var, style="Search.TEntry", width=8)
-        field = c["field"] if theme.modern else c["surface2"]
+        field = c["field"] if theme.modern_layout else c["surface2"]  # (the field's own fill: see Theme._apply_modern)
         self.hint = tk.Label(left, text=self.HINT, font=theme.fonts["base"], bg=field, fg=c["muted"], cursor="xterm",
                              bd=0, padx=0, pady=0)
         self.icon = tk.Label(left, text=theme.glyph("search"), font=theme.fonts["icon_small"], bg=field, fg=c["muted"])
@@ -294,6 +298,9 @@ class SettingsSearch:
 
     def items(self) -> list[Item]:
         if self._items is None:
+            fill = getattr(self.dialog, "build_all", None)
+            if fill is not None:  # (Settings fills its pages as they're needed: all of them, to search them)
+                fill()
             self._items = []
             for (key, name), tab in zip(self.pages, self.notebook.tabs()):
                 self._items += collect(key, name, self.notebook.nametowidget(tab))

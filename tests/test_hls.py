@@ -773,7 +773,7 @@ class AddWindowTests(_WindowTests):
             blobs["/blob/film/master.m3u8"] = fm.master("800000,640x360,low.m3u8", "5000000,1920x1080,high.m3u8")
             for name in ("low", "high"):
                 blobs[f"/blob/film/{name}.m3u8"] = fm.playlist([f"{name}{i}.ts" for i in range(100)], 6)
-            for look in ("modern", "legacy"):
+            for look in ("modernized", "legacy"):
                 with self.subTest(look):
                     app, d = self.open(look, server.url("/blob/film/master.m3u8"))
                     self.assertEqual(d.info_label.cget("text"), "A stream · 10m 00s · 2 qualities")
@@ -794,7 +794,7 @@ class AddWindowTests(_WindowTests):
     def test_the_box_goes_when_it_is_another_link(self):
         with FakeServer() as server:
             server.httpd.blobs["/blob/trip/index.m3u8"] = fm.playlist(["a.ts"], 90)
-            app, d = self.open("modern", server.url("/blob/trip/index.m3u8"), filename="index.m3u8")
+            app, d = self.open("modernized", server.url("/blob/trip/index.m3u8"), filename="index.m3u8")
             self.assertEqual((d.info_label.cget("text"), d.name_var.get()), ("A stream · 1m 30s", "trip.ts"))
             self.assertEqual(list(d.quality_box.cget("values")), ["As it is", "Only the playlist itself"])
             d.url_var.set(server.url("/file/2000/x.zip"))
@@ -810,7 +810,7 @@ class AddWindowTests(_WindowTests):
             self.assertEqual(d.info_label.cget("text"), hls.PROTECTED + ".")
 
     def test_how_one_shows_in_the_list(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app = self.make(look=look)
             (t,) = self.add_tasks(1)
             t.stream = {"total": 8, "done": 2, "bytes": 3_000_000, "joined": 0, "quality": "720p · 2.5 Mb/s", "seconds": 32.0}

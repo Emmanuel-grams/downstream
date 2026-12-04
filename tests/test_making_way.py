@@ -257,7 +257,7 @@ class WindowTests(test_looks.WindowTests):
         self.addCleanup(patch.stop)
 
     def test_the_window_for_it(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app = self.make(look=look)
             d = dialogs.SettingsDialog(app)
             m = customize.MeanwhileDialog(d, app.theme, d.meanwhile)
@@ -287,7 +287,7 @@ class WindowTests(test_looks.WindowTests):
         self.assertEqual((s.retry_later, s.find_checksums, s.test_archives), (60, False, True))
 
     def test_in_the_list(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app = self.make(look=look)
             a, b = self.add_tasks(2)
             app.manager.set_priority([a], 1)

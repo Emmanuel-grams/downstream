@@ -97,7 +97,7 @@ class InTheWindowTests(_WindowTests):
         d.destroy()
 
     def test_searching(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app = self.make(look=look)
                 d = self.open_settings(app, "general")

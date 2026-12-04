@@ -513,7 +513,7 @@ class UninstallerTests(Trial):
         gone.assert_not_called()
 
     def test_the_question_is_really_shown(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             shown = []
 
             def show(d, focus=None, wait=None):
@@ -536,7 +536,7 @@ class UninstallerTests(Trial):
 
 
 class SetupTests(Trial):
-    def setup_dialog(self, look="modern", size=100, there=None, then=lambda d: None):
+    def setup_dialog(self, look="modernized", size=100, there=None, then=lambda d: None):
         """Open Setup's window and hand it to `then`; run() goes on once that has closed it."""
         def show(d, focus=None, wait=None):
             real(d, focus, False)
@@ -564,7 +564,7 @@ class SetupTests(Trial):
         self.assertTrue(until())
 
     def test_it_is_shown_and_fits(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             for size in (100, 150):
                 with self.subTest(look=look, size=size):
                     def then(d):
@@ -674,7 +674,7 @@ class WindowTests(_WindowTests):
         return d
 
     def test_changing_the_installed_copy(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app = self.make(look=look)
             d = self.dialog(app)
             self.assertEqual((str(d.go.cget("text")), d.options()["links"], d.options()["menu"]), ("Save", True, False))

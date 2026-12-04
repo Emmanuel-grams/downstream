@@ -429,13 +429,13 @@ class TileTests(test_looks.WindowTests):
         return {cv.itemcget(i, "image") for i in cv.find_all() if cv.type(i) == "image"}
 
     def test_the_tiles_show_them(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app = self.make(look=look)
                 px = app.theme.px
                 a, b, c = self.add_tasks(3)
                 a.status = Status.DOWNLOADING
-                r = px(6) if app.theme.modern else 0
+                r = px(6) if app.theme.modern_layout else 0  # (rounded in Modernized too)
                 pics = app.manager.pictures
                 with mock.patch.object(pics, "_want"):  # (nothing is looked for)
                     for t, icon, w, h in ((a, False, px(126), px(60)), (a, False, px(160), px(75)), (b, True, px(126), px(60))):

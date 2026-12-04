@@ -2,6 +2,18 @@
 
 Plans that are agreed but not started, and work that's parked. Newest first.
 
+## Modernized: what's left
+
+Built on 2026-12-03: Modernized is the default look, legacy's controls and stillness with the modern look's layout (and the
+layout planned for it: each group of settings on a card, the dialogs' buttons on a footer band) in the EG house style of
+Keyrondo (the EG-Macros repository). The modern look stays retired behind `config.MODERN_LOOK`, its code kept "just in
+case we ever want to bring it back" and kept working by the tests. Still to do:
+
+- From Keyrondo, not yet: shortcut keys shown as small keycaps, and its choice of square, normal or round corners.
+- Keyrondo's motion is in (`ui/motion.py`), but for two parts: a button's press glowing out (ttk has only two spare
+  states left for its pictures, too few for a smooth fade) and smooth wheel scrolling of the downloads page (each
+  frame would draw the page again).
+
 ## Waiting on you
 
 Features left out of the 1.15–1.19 run because each needs something installed, a decision, or trying on real
@@ -25,8 +37,10 @@ sites. Rough sizes from the planning list.
 `design/film/` makes the README's film (`docs/film.webp`) from the app's own windows; `shoot.py` says how.
 
 `design/icons/` holds the nine icon samples of November 2026 (`samples.html`, and each as an SVG) and the script
-that draws them. The one chosen is number 4, Fold: `downstream/ui/logo.py` draws it in the app and
-`tools/make_icons.py` in the icon files. The legacy look keeps the original logo in its window icon and About page.
+that draws them; the first logo chosen from them was number 4, Fold. In December 2026 came two rounds in the EG apps'
+icon style (`make_eg_samples.py`: `eg-samples.html`, then `eg-river-samples.html` with the download in it), and the
+logo is now round two's number 5, Level: `downstream/ui/logo.py` draws it in the app and `tools/make_icons.py` in the
+icon files. The legacy look keeps the original logo in its window icon and About page.
 
 ## Other languages
 

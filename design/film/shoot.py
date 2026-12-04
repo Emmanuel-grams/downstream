@@ -1,11 +1,12 @@
 """Film Downstream's own windows for the README's film (docs/film.webp): each paints itself (PrintWindow, invisible and off to the side), so nothing
 else on the PC can be in the picture. Sample downloads, a throwaway home, no network.
 
-python shoot.py <dark|light> <modern|legacy> scene [scene...]
+python shoot.py <dark|grey|black|light> <modernized|legacy|modern> scene [scene...]   (grey and black: Modernized's dark shades)
 
 The whole film, from this folder:
-    python shoot.py dark modern still add stream privacy toast run
-    python shoot.py light modern still, and dark legacy still, and light legacy still
+    python shoot.py dark modernized still add stream privacy toast run
+    python shoot.py grey modernized still, light modernized still, light legacy still and dark legacy still
+    python pour.py   (the logo, and its opening's layers)
     python studio.py, then open http://127.0.0.1:8791/ in a Chromium browser and run in its console:
         await ready; await poster(); await film()
 film.webp and film-still.webp appear here; they go in docs/.
@@ -34,7 +35,8 @@ SCALE = 1.5
 (HOME / "settings.json").write_text(json.dumps({
     "server_port": 7431 + os.getpid() % 40, "download_dir": r"C:\Users\Sam\Downloads", "tray_icon": False,
     "confirm_exit": False, "clipboard_monitor": False, "proxy_mode": "none", "startup_animation": False,
-    "check_updates": False, "theme": theme_name, "look": look, "geometry": "1860x1030+10+10", "settings_version": 2}))
+    "check_updates": False, "theme": "dark" if theme_name in ("grey", "black") else theme_name, "look": look,
+    "dark_shade": theme_name if theme_name in ("grey", "black") else "dark", "geometry": "1860x1030+10+10", "settings_version": 2}))
 os.environ["DOWNSTREAM_HOME"] = str(HOME)
 sys.path.insert(0, str(HERE.parents[1]))
 from downstream import privacy, winapi  # noqa: E402

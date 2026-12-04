@@ -31,7 +31,7 @@ def picture(webp):
 
 
 def assemble(total, w=1280, h=720, name="film.webp"):
-    body = chunk(b"VP8X", b"\x02\0\0\0" + u24(w - 1) + u24(h - 1)) + chunk(b"ANIM", b"\x14\x0d\x0b\xff" + struct.pack("<H", 0))
+    body = chunk(b"VP8X", b"\x02\0\0\0" + u24(w - 1) + u24(h - 1)) + chunk(b"ANIM", b"\x10\x0e\x0e\xff" + struct.pack("<H", 0))
     for n, (i, x, y, fw, fh, data) in enumerate(frames):
         end = frames[n + 1][0] if n + 1 < len(frames) else total
         ms = round(end * 1000 / fps) - round(i * 1000 / fps)

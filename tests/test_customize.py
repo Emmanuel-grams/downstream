@@ -1,6 +1,7 @@
 """Making Downstream one's own: colours, the list, the toolbar, the keys, categories, and what's dropped or dragged."""
 
 import ctypes
+import json
 import os
 import shutil
 import struct
@@ -16,19 +17,20 @@ from downstream import categories, shortcuts, util, winapi
 from downstream.config import Settings
 from downstream.engine import Status
 from downstream.ui import accents, appicon, customize, dialogs, drops, keys, logo, main_window, widgets
-from downstream.ui.theme import MODERN_PALETTES, PALETTES, ROWS
+from downstream.ui.theme import MODERN_PALETTES, MODERNIZED_PALETTES, PALETTES, ROWS
 
 from .test_looks import WindowTests as _WindowTests
 
 
 class ColourTests(unittest.TestCase):
     def test_every_set_can_be_read(self):
-        for look, palettes in (("modern", MODERN_PALETTES), ("legacy", PALETTES)):
+        for look, palettes in (("modernized", MODERNIZED_PALETTES), ("legacy", PALETTES), ("modern", MODERN_PALETTES)):
             for theme, palette in palettes.items():
                 for name in [*accents.SETS, "#ffee00", "#000000", "#ffffff", "#0000ff", "#00ff00"]:
                     if name == "default":
                         continue  # (test_looks measures it)
-                    c = {**palette, **accents.colours(name, palette, theme == "dark", look == "modern")}
+                    # (Modernized's dark shades are all dark; it takes the same accents as the modern look did)
+                    c = {**palette, **accents.colours(name, palette, theme != "light", look != "legacy")}
                     with self.subTest(look=look, theme=theme, name=name):
                         self.assertGreaterEqual(accents.contrast(c["accent"], c["accent_text"]), 4.5)
                         for ground in ("bg", "surface", "select"):
@@ -293,7 +295,7 @@ class CustomWindowTests(_WindowTests):
         shortcuts.custom_icon = ""
 
     def both(self, **settings):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 yield self.make(look=look, **settings)
                 self.app.quit()
@@ -355,10 +357,134 @@ class CustomWindowTests(_WindowTests):
                     app.root.event_generate(key)
                     self.pump(0.05)
             if app.header is not None:
-                self.assertEqual(app.header.HEIGHT, 50)
+                self.assertEqual(app.header.winfo_reqheight(), app.theme.px(app.header.HEIGHT), "one row, captions or not")
                 self.assertTrue(all(b.text == "" for b in app.header.items if b is not None))
+            else:
+                self.assertFalse(any(b.captioned for b in app.buttons.values()))
             app.set_layout(toolbar=[], toolbar_text=True)
             self.assertEqual(list(app.buttons), main_window.USUAL_TOOLBAR)
+
+    def test_the_menu_behind_its_button(self):
+        """The menus are behind the ☰ button at the toolbar's left, not in a menu bar of their own (in both looks): it
+        opens them under itself, lit while they're open; Alt and a menu's letter and F10 open them too."""
+        for app in self.both():
+            self.pump(0.2)
+            self.assertEqual(app.main_menu.titles, ["File", "Downloads", "View", "Tools", "Help"])
+            self.assertTrue(app.root.bind("<Alt-d>") and app.root.bind("<F10>"))
+            self.assertFalse(app.root.grid_slaves(row=0), "no menu bar above the toolbar")
+            app.open_main_menu()
+            self.pump(0.1)
+            menu = app.main_menu._open
+            self.assertTrue(menu.posted)
+            held = app.menu_button.held if app.header is not None else app.menu_button._held
+            self.assertTrue(held, "its button stays lit")
+            _, _, top = app._menu_anchor()
+            self.assertGreaterEqual(menu._session.levels[0].y, top, "it opens under its button")
+            self.assertEqual([e["label"] for e in menu.entries], app.main_menu.titles)
+            view = [e["label"] for e in menu.entries[2]["menu"].entries if e["type"] != "separator"]
+            self.assertIn("Collapse the sidebar", view)
+            menu.unpost()
+            self.pump(0.2)
+            held = app.menu_button.held if app.header is not None else app.menu_button._held
+            self.assertFalse(held)
+
+    def test_collapsing_the_sidebar(self):
+        """Its button (beside ☰), F9 or the View menu fold the sidebar to a strip of its icons, each named in a tip with its
+        number, and open it again; what's shown stays chosen, and it stays folded after a restart. Hidden, its button
+        brings it back."""
+        from .test_menus import press
+
+        for app in self.both():
+            app.root.geometry("1200x700+0+0")
+            tasks = self.add_tasks(3)
+            app.set_filter("queued")
+            self.pump(0.3)
+            wide = app._side.winfo_width()
+            keys = list(app.side_items)
+            self.assertEqual(app.keys["sidebar"], "F9")
+            self.assertEqual(app._fold_tip(), "Collapse the sidebar (F9)")
+            app.fold_sidebar()
+            self.pump(0.5)
+            self.assertTrue(app.settings.sidebar_folded)
+            self.assertTrue(json.loads((self.home / "settings.json").read_text())["sidebar_folded"], "saved")
+            self.assertLess(app._side.winfo_width(), wide / 3, "a narrow strip")
+            self.assertEqual(list(app.side_items), keys, "the same filters")
+            self.assertEqual(app.filter_key, "queued")
+            queued = sum(1 for t in tasks if app._matches(t, "queued"))
+            self.assertEqual(app.side_items["queued"].said(), f"Queued ({queued})", "its tip")
+            self.assertEqual(app._fold_tip(), "Expand the sidebar (F9)")
+            if app.header is not None:
+                bar = app._side
+                self.assertEqual(bar.current, "queued")
+                self.assertEqual(bar.itemcget(app.side_items["queued"].label, "state"), "hidden", "the icons alone")
+                self.assertEqual(app.fold_button.tip, "Expand the sidebar (F9)")
+                self.assertEqual(app.header.itemcget(app.fold_button.icon, "text"), app.theme.glyph("unfold"))
+            else:
+                self.assertTrue(app.side_items["queued"].selected)
+                self.assertFalse(app.side_items["queued"].label.winfo_ismapped(), "the icons alone")
+                self.assertEqual(app.fold_button.icon.cget("text"), app.theme.glyph("unfold"))
+            app._rebuild()  # (as for another look or language)
+            self.pump(0.2)
+            self.assertLess(app._side.winfo_width(), wide / 3, "still folded")
+            press(app.root, "<F9>")
+            self.pump(0.5)
+            self.assertFalse(app.settings.sidebar_folded)
+            self.assertGreaterEqual(app._side.winfo_width(), wide - 1, "open again")
+            if app.header is not None:
+                self.assertEqual(app._side.shown, 1.0, "the names faded back in")
+            app.set_layout(show_sidebar=False)
+            app.fold_sidebar()
+            self.pump(0.3)
+            self.assertTrue(app.settings.show_sidebar and app._side.winfo_ismapped(), "back, open")
+            self.assertFalse(app.settings.sidebar_folded)
+
+    def test_the_search_box_ends(self):
+        """Its shortcut at its right end while nothing's typed, a button that clears it while something is."""
+        for app in self.both():
+            self.pump(0.2)
+            self.assertEqual(app.search_keys.cget("text"), "Ctrl+F")
+            app.tree.focus_set()
+            app._place_search_hint()
+            self.pump(0.05)
+            self.assertTrue(app.search_keys.winfo_ismapped())
+            self.assertFalse(app.search_clear.winfo_ismapped())
+            app.search_var.set("ubuntu")
+            self.pump(0.1)
+            self.assertTrue(app.search_clear.winfo_ismapped())
+            self.assertFalse(app.search_keys.winfo_ismapped())
+            app.search_clear.event_generate("<Button-1>")
+            self.pump(0.1)
+            self.assertEqual(app.search_var.get(), "")
+            self.assertFalse(app.search_clear.winfo_ismapped())
+
+    def test_a_narrow_window_keeps_the_toolbar_in_one_row(self):
+        """Where the captions don't fit, they go (all but Add URL's first), and come back with the room."""
+        def captioned(app):
+            if app.header is not None:
+                return [k for k, b in app.buttons.items() if not b.compact]
+            return [k for k, b in app.buttons.items() if b.captioned]
+
+        def search_left(app):
+            if app.header is not None:
+                return app.header.coords(app.header._search[1])[0]
+            return app._search_box.winfo_x()
+
+        def last_right(app):
+            b = list(app.buttons.values())[-1]
+            return b.box[2] if app.header is not None else b.winfo_x() + b.winfo_width()
+
+        for app in self.both():
+            app.root.geometry("1500x700+0+0")
+            self.pump(0.3)
+            self.assertEqual(captioned(app), list(app.buttons))
+            self.assertLess(last_right(app), search_left(app))
+            app.root.geometry(f"{app.theme.px(860)}x600+0+0")
+            self.pump(0.3)
+            self.assertLessEqual(set(captioned(app)), {"add"})
+            self.assertLess(last_right(app), search_left(app), "nothing under the search box")
+            app.root.geometry("1500x700+0+0")
+            self.pump(0.3)
+            self.assertEqual(captioned(app), list(app.buttons))
 
     def test_parts_of_the_window(self):
         for app in self.both(show_sidebar=False, show_statusbar=False):
@@ -446,7 +572,7 @@ class CustomWindowTests(_WindowTests):
                 self.assertEqual(drawn(), usual)
 
     def test_the_startup_animation_and_empty_lists_take_them(self):
-        from downstream.ui import modern
+        from downstream.ui import modern, opening
 
         app = self.make(look="modern", accent="sunset")
         seen = []
@@ -455,6 +581,9 @@ class CustomWindowTests(_WindowTests):
             splash = modern.Splash(app.root, app.theme, (0, 0, 900, 600), on_reveal=lambda: None)
             modern.quiet_logo(app.root, app.theme, 40)
             splash.finish()
+            card = opening.Opening(app.root, app.theme, (0, 0, 900, 600), on_reveal=lambda: None)
+            card._pour(0.5, 1.0, 0)  # (the water, as it's poured in)
+            card.finish()
         self.assertEqual(set(seen), {accents.icon_stops("sunset")})
 
     def test_the_title(self):

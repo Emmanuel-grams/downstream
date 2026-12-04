@@ -73,7 +73,7 @@ class WindowTests(test_looks.WindowTests):
         return mock.Mock(x=int((x0 + x1) / 2), y=int((y0 + y1) / 2 - cv.canvasy(0)), state=0, widget=cv), what
 
     def test_it_is_the_main_screen(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app = self.make(look=look)
                 self.assertTrue(app.shelf.winfo_ismapped())
@@ -180,7 +180,7 @@ class WindowTests(test_looks.WindowTests):
         self.assertNotIn("handle", [s[4] for s in sh._spots])
 
     def test_the_banner(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app = self.make(look=look)
             (t,) = self.add_tasks(1)
             t.status, t.size, t.downloaded, t.speed = Status.DOWNLOADING, 1000, 400, 50.0
@@ -220,7 +220,7 @@ class WindowTests(test_looks.WindowTests):
         self.assertEqual(rates[0], Banner.RATE[0])
         self.assertEqual(rates, sorted(set(rates)), "each faster speed, a faster drift")
         self.assertEqual(Banner.rate(10 * Banner.FAST), Banner.RATE[1])
-        app = self.make()
+        app = self.make(look="modern", page_light=False)  # (its own light: with the one behind the page it shows that, see below)
         b = app.shelf.banner
         self.assertTrue(app.clock.running((b, "light")))
         self.assertEqual((b._view.width(), b._view.height()), b._view_size)
@@ -239,19 +239,19 @@ class WindowTests(test_looks.WindowTests):
         self.assertEqual(b._view.width(), b._view_size[0])
         app.quit()
         self.app = None
-        for settings in ({"look": "legacy"}, {"animations": False}):
+        for settings in ({"look": "legacy"}, {"look": "modernized"}, {"look": "modern", "animations": False}):
             with self.subTest(**settings):
-                app = self.make(**settings)
+                app = self.make(page_light=False, **settings)
                 b = app.shelf.banner
                 self.pump(0.3)
                 self.assertFalse(app.clock.running((b, "light")))
-                self.assertEqual(b._view is None, settings.get("look") == "legacy", "with animations off the light is there, at rest")
+                self.assertEqual(b._view is None, settings["look"] != "modern", "with animations off the light is there, at rest")
                 app.quit()
                 self.app = None
 
     def test_sections_stand_on_panels(self):
         """Each section is a panel on the page, its rows inside: no rules across between them."""
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app = self.make(look=look)
                 self.some(app)
@@ -263,6 +263,97 @@ class WindowTests(test_looks.WindowTests):
                 self.assertTrue(all(a[1] < b[0] for a, b in zip(sh.panels, sh.panels[1:])), "room between them")
                 self.assertEqual(cv.cget("bg"), app.theme.c["bg"], "the page they stand on")
                 self.assertEqual([i for i in cv.find_all() if cv.type(i) == "line"], [])
+                app.quit()
+                self.app = None
+
+    def test_light_goes_round_the_panels(self):
+        """In the modern look, as round the list's cards: a glint going round each panel's edge, the banner's too, and the
+        whole edge lit while downloads run. It stays while the page is drawn again, and goes with its section. (Solid, with
+        the light behind the page off; over it, see-through: test_the_light_behind_the_page.)"""
+        app = self.make(look="modern", page_light=False)
+        tasks = self.some(app)
+        sh, cv, px = app.shelf, app.shelf.canvas, app.theme.px
+        self.assertEqual(list(sh._edges), sh.panel_keys)
+        self.assertEqual(sh.panel_keys, [key for key, _ in shelf.sections(app.manager.tasks)])
+        edge = sh._edges["next"]
+        a, b = sh.panels[sh.panel_keys.index("next")]
+        self.assertEqual(edge.box, (px(sh.SIDE), a, cv.winfo_width() - px(sh.SIDE), b), "round its panel")
+        self.assertEqual(cv.coords(edge._part_items[0]), [px(sh.SIDE) - edge._out, a - edge._out])
+        self.assertEqual(len(cv.find_withtag("edge")), 4 * len(sh.panels))
+        banner = sh.banner._edge
+        self.assertFalse(banner._solid, "see-through over the banner's own light")
+        items = sh.banner.find_all()
+        words = [i for i in items if sh.banner.type(i) == "text"]
+        self.assertTrue(all(items.index(p) < items.index(words[0]) for p in banner._part_items), "under what's said on it")
+        turn = edge._turn
+        self.pump(0.4)
+        self.assertNotEqual(edge._turn, turn, "it goes round")
+        before = dict(sh._edges)
+        sh.draw(force=True)
+        self.assertEqual(sh._edges, before, "drawn again, it stays")
+        self.assertEqual(len(cv.find_withtag("edge")), 4 * len(sh.panels))
+        self.assertFalse(any(e.lit for e in [*sh._edges.values(), banner]))
+        tasks[0].status = Status.DOWNLOADING
+        app.refresh()
+        self.assertTrue(all(e.lit for e in [*sh._edges.values(), banner]), "a download running lights them all up")
+        tasks[0].status = Status.QUEUED
+        app.refresh()
+        self.assertFalse(any(e.lit for e in [*sh._edges.values(), banner]))
+        failed = sh._edges["failed"]
+        views = list(failed._part_views)
+        app.manager.remove([tasks[3]])
+        app.refresh()
+        self.pump(0.1)
+        self.assertNotIn("failed", sh._edges, "it goes with its section")
+        self.assertFalse(any(v.winfo_exists() for v in views))
+        self.assertFalse(app.clock.running((failed, "round")))
+        edges = [*sh._edges.values(), banner]
+        app.set_look("legacy")
+        self.pump(0.2)
+        self.assertFalse(any(app.clock.running((e, "round")) for e in edges), "they stop with the page they were on")
+        self.assertEqual((app.shelf._edges, app.shelf.banner._edge), ({}, None), "the legacy look has none")
+        app.quit()
+        self.app = None
+
+    def test_the_light_behind_the_page(self):
+        """The modern look's light drifting behind the whole page (unless Settings has it off): the banner shows it rather
+        than a light of its own, the panels stand on it with their edges' light see-through, and a panel half scrolled out
+        of sight is still laid into it."""
+        app = self.make(look="modern")
+        tasks = self.some(app)
+        for t in self.add_tasks(12):
+            t.status, t.completed_at = Status.COMPLETED, time.time()
+        app.refresh()
+        self.pump(0.3)
+        sh = app.shelf
+        page = sh.page_light
+        self.assertIsNotNone(page)
+        self.assertTrue(app.clock.running((page, "drift")))
+        self.assertFalse(app.clock.running((sh.banner, "light")), "the banner is a window onto it")
+        self.assertTrue(sh._edges and not any(e._solid for e in sh._edges.values()))
+        at = page.offset
+        self.pump(1.0)
+        self.assertNotEqual(page.offset, at, "it drifts")
+        cv = sh.canvas
+        a, b = sh.panels[-1]
+        cv.yview_moveto((a + (b - a) / 2) / float(cv.cget("scrollregion").split()[3]))
+        sh.draw(force=True)  # (the last panel's top out of sight)
+        self.pump(0.1)
+        self.assertLess(a, cv.canvasy(0))
+        before = len(cv.find_all())
+        sh.draw(force=True)
+        self.assertEqual(len(cv.find_all()), before, "drawn again, nothing piles up")
+        tasks[0].status = Status.DOWNLOADING
+        with mock.patch.object(app.manager, "total_speed", return_value=50e6):
+            app.refresh()
+            self.pump(1.5)
+        self.assertGreater(page.target, page.RATE[0], "faster while downloads run")
+        app.quit()
+        self.app = None
+        for settings in ({"look": "legacy"}, {"page_light": False}):
+            with self.subTest(**settings):
+                app = self.make(**settings)
+                self.assertIsNone(app.shelf.page_light)
                 app.quit()
                 self.app = None
 

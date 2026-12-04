@@ -184,7 +184,7 @@ class WindowTests(test_looks.WindowTests):
         self.addCleanup(patch.stop)
 
     def test_as_windows(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look), mock.patch.object(winapi, "shown_theme", lambda name: self.windows if name == "system" else name):
                 self.windows = "light"
                 app = self.make(look=look, theme="system")
@@ -210,7 +210,7 @@ class WindowTests(test_looks.WindowTests):
 
     def test_the_drop_window(self):
         with mock.patch.object(winapi, "busy_screen", lambda: self.busy):
-            for look in ("modern", "legacy"):
+            for look in ("modernized", "legacy"):
                 with self.subTest(look):
                     self.busy = False
                     app = self.make(look=look)
@@ -310,7 +310,7 @@ class WindowTests(test_looks.WindowTests):
         self.assertFalse(app.manager.queue_is_running(qid))
 
     def test_the_bookmarks_window(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app = self.make(look=look)
             d = customize.BookmarkDialog(app.root, app)
             d.show()

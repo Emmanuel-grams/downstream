@@ -325,7 +325,7 @@ class WindowTests(_WindowTests):
     """(With WindowTests' ways of opening a window; its own tests aren't run again here.)"""
 
     def test_agreeing_to_a_server(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             for known in ([], [("ssh-ed25519", "SHA256:" + "o" * 43)]):
                 with self.subTest(look=look, known=bool(known)):
                     app = self.make(look=look)

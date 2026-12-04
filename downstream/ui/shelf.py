@@ -23,7 +23,8 @@ from ..engine import Status
 from ..engine.task import ACTIVE_STATUSES
 from ..i18n import N_, ntr, tr
 from ..util import human_duration, human_size, human_speed, split_ext
-from . import accents, fx, raised
+from . import accents, fx, raised, touches
+from .modern import PanelLight
 from .theme import CATEGORY_GLYPHS
 
 if TYPE_CHECKING:
@@ -76,6 +77,160 @@ class Row:
         self.kind, self.y, self.h, self.key, self.task, self.text = kind, y, h, key, task, text
 
 
+class PageLight:
+    """The light behind the downloads page, in the modern look (unless Settings has it off): the banner's light, as if out
+    of focus far behind the panels, drifting across the whole page; slower than the banner's own would, as it's farther off.
+    The panels' shadows fall on it (raised.Raised, clear), and the banner's panel is a window onto it.
+
+    It's one long picture (fx.soft_light, as the banner's), worked out for the page's size, from the banner's top to the
+    list's foot, and made again once a resize stops. Each frame it has moved a whole pixel, a stretch of it is copied into
+    a picture behind the banner and one behind the list (copies Tk makes, in C). The list's panels are laid into that
+    picture too (lay()), shadows and all, rather than drawn on the canvas: see-through pictures cost Tk dearly to draw, and
+    the canvas is drawn again each time the light moves. With animations off it rests.
+
+    It's soft and far off, so it moves in few, small steps: each changes no pixel by more than a shade or two."""
+
+    PERIOD = 1400  # the light repeats every this many pixels across
+    # How fast it drifts, in pixels a second: with nothing downloading (barely: it's there, not busy), and at the banner's
+    # FAST (on the banner's scale between).
+    RATE = (2.5, 60.0)
+    FPS = 8  # at most
+    STRENGTH = (0.46, 0.26)  # dark theme, light theme
+    STEP = (6, 8)  # worked out this much smaller, and enlarged: nothing to lose, it's out of focus
+
+    def __init__(self, shelf: "Shelf"):
+        self.shelf, self.theme, self.clock = shelf, shelf.theme, shelf.app.clock
+        self.strip: tk.PhotoImage | None = None
+        self.made_for = (0, 0)  # the page's size it was made for
+        self.period = 1
+        self.offset = 0.0
+        self.rate = self.target = self.RATE[0]
+        self._shown: int | None = None
+        self._last: float | None = None
+        self._sampled = 0.0
+        self._remaking = None  # (an after() id, while the page is being resized)
+        self.pictures: dict[str, tuple[tk.PhotoImage, int]] = {}  # behind each canvas: its picture, how far down the page
+        self.layers: dict[str, tk.PhotoImage] = {}  # what's laid over the light there (the list's panels)
+
+    def page_size(self) -> tuple[int, int]:
+        banner, canvas = self.shelf.banner, self.shelf.canvas
+        return max(banner.winfo_width(), canvas.winfo_width()), banner.winfo_height() + canvas.winfo_height()
+
+    def put(self, canvas: tk.Canvas, down: int, top: float = 0) -> None:
+        """Its picture behind what's drawn on `canvas` (drawn first), which is `down` pixels down the page; `top`: where the
+        canvas is scrolled to."""
+        w, h = canvas.winfo_width(), canvas.winfo_height()
+        if w < 2 or h < 2:
+            return
+        if self.strip is None:
+            self._make(*self.page_size())
+        elif self.page_size() != self.made_for and self._remaking is None:
+            self._remaking = self.shelf.after(150, self._remake)
+        pic, was = self.pictures.get(str(canvas), (None, 0))
+        fresh = pic is None or (pic.width(), pic.height()) != (w, h) or was != down
+        if pic is None:
+            pic = tk.PhotoImage(master=canvas, width=w, height=h)
+        elif fresh:
+            pic.configure(width=w, height=h)
+        self.pictures[str(canvas)] = (pic, down)
+        item = canvas.create_image(0, top, image=pic, anchor="nw")
+        canvas.tag_lower(item)
+        if fresh and self._shown is not None:
+            self._copy(str(canvas), (self.period - self._shown) % self.period)
+        self.show()
+        if not self.clock.running((self, "drift")):
+            self._last = None
+            self.clock.loop((self, "drift"), self._frame, fps=self.FPS, widget=canvas)
+
+    def _make(self, w: int, h: int) -> None:
+        theme, c, px = self.theme, self.theme.c, self.theme.px
+        sx, sy = self.STEP
+        self.period = -(-px(self.PERIOD) // sx) * sx
+        words = (c["text"], c["muted"], c.get("link", c["accent"]))  # (what's said on it: the empty page's words)
+        self.strip = fx.soft_light(self.shelf, self.period + -(-max(1, w) // sx) * sx, max(1, h), self.period, c["bg"],
+                                   theme.flow, self.STRENGTH[0 if theme.dark else 1], step=self.STEP,
+                                   keep=lambda colour: all(accents.contrast(w, colour) >= 4.5 for w in words))
+        self.made_for = (w, h)
+        self.offset %= self.period
+        self._shown = None
+
+    def _remake(self) -> None:
+        self._remaking = None
+        size = self.page_size()
+        if size != self.made_for and size[0] >= 2 and size[1] >= 2:
+            self._make(*size)
+            self.show()
+
+    def show(self) -> None:
+        """Where it has drifted to, behind both canvases (only when it has moved a whole pixel)."""
+        strip = self.strip
+        if strip is None:
+            return
+        at = int(self.offset) % self.period
+        if at == self._shown:
+            return
+        self._shown = at
+        x = (self.period - at) % self.period  # (it drifts to the right, as the banner's does)
+        for name in self.pictures:
+            self._copy(name, x)
+        self.shelf.banner._show()
+
+    def _copy(self, name: str, x: int) -> None:
+        pic, down = self.pictures[name]
+        strip = self.strip
+        w, h = min(pic.width(), strip.width() - x), min(pic.height(), strip.height() - down)  # (while resizing: what there is)
+        if w > 0 and h > 0:
+            pic.tk.call(pic.name, "copy", strip.name, "-from", x, down, x + w, down + h, "-to", 0, 0, "-compositingrule", "set")
+        layer = self.layers.get(name)
+        if layer is not None:
+            pic.tk.call(pic.name, "copy", layer.name, "-to", 0, 0, "-compositingrule", "overlay")
+
+    def lay(self, canvas: tk.Canvas, panel: raised.Raised, boxes: list[tuple[int, int, int, int]]) -> None:
+        """The panels at these boxes (on the canvas as it shows now), laid over the light behind it."""
+        name = str(canvas)
+        if name not in self.pictures:
+            return
+        pic = self.pictures[name][0]
+        layer = self.layers.get(name)
+        if layer is None:
+            layer = self.layers[name] = tk.PhotoImage(master=canvas, width=pic.width(), height=pic.height())
+        else:
+            layer.blank()
+            layer.configure(width=pic.width(), height=pic.height())
+        for box in boxes:
+            panel.paint(layer, *box)
+        if self._shown is not None:
+            self._copy(name, (self.period - self._shown) % self.period)
+
+    def _frame(self, now: float) -> None:
+        last, self._last = self._last, now
+        if last is None or not self.shelf.winfo_viewable():
+            return
+        if now - self._sampled >= 0.25:
+            self._sampled = now
+            idle, busy = Banner.RATE
+            k = (Banner.rate(self.shelf.app.manager.total_speed()) - idle) / (busy - idle)
+            self.target = self.RATE[0] + (self.RATE[1] - self.RATE[0]) * k
+        dt = min(0.1, now - last)
+        self.rate += (self.target - self.rate) * min(1.0, dt / Banner.SETTLE)
+        self.offset = (self.offset + dt * self.theme.scale * self.rate) % self.period
+        self.show()
+
+    def recolour(self) -> None:
+        self.strip = None
+        self.pictures.clear()
+        self.layers.clear()
+
+    def stop(self) -> None:
+        self.clock.stop((self, "drift"))
+        if self._remaking is not None:
+            try:
+                self.shelf.after_cancel(self._remaking)
+            except tk.TclError:
+                pass
+            self._remaking = None
+
+
 class Banner(tk.Canvas):
     """What's downloading now, and the speed of the last minutes as bars, on a panel. In the modern look light in the
     theme's colours drifts across its left side, out of focus behind the words: slowly while nothing downloads, faster
@@ -83,10 +238,15 @@ class Banner(tk.Canvas):
 
     The light is a long strip worked out once (fx.soft_light). Each frame a stretch of it is copied into a picture the
     panel's size, and over that the panel's corners and edge and its surface fading in towards the right (raised.over_rows):
-    two copies Tk makes in C, into one solid picture. With animations off, it rests where it is."""
+    two copies Tk makes in C, into one solid picture. With animations off, it rests where it is.
+
+    Round the panel's edge goes the light the sections' panels have (see Shelf), see-through here, over the light in it.
+
+    With the light behind the page on (PageLight), the panel is a window onto that: the same light shows in it, where it
+    is behind, and moves with it."""
 
     TOP, BOTTOM, SIDE = 14, 10, 16  # the panel's margins, px at 100 %
-    HEIGHT = {True: 154, False: 134}  # the banner's, modern and legacy
+    HEIGHT = {True: 154, False: 134}  # the banner's, in the modern look and Modernized, and in the legacy look
     LIGHT = 760  # how far the light reaches into the panel at most (it has faded into the panel's surface by there)
     PERIOD = 1040  # the light repeats every this many pixels
     # How fast the light drifts, in pixels a second: with nothing downloading, and at FAST bytes a second or more (and on
@@ -99,23 +259,27 @@ class Banner(tk.Canvas):
         self.shelf, self.app, self.theme = shelf, shelf.app, shelf.theme
         self.clock = self.app.clock
         px = self.theme.px
-        super().__init__(master, height=px(self.HEIGHT[self.theme.modern]), highlightthickness=0, bd=0, bg=self.theme.c["bg"])
+        super().__init__(master, height=px(self.HEIGHT[self.theme.modern_layout]), highlightthickness=0, bd=0, bg=self.theme.c["bg"])
         self._spots: list[tuple[int, int, int, int, Callable, str]] = []  # (x0, y0, x1, y1, what it does, its name)
         self._hover: Callable | None = None
         self._drawn = None
         self._look = None  # what the panel and its light were made for
         self._raised: raised.Raised | None = None
         self._strip: tk.PhotoImage | None = None  # the light, a period and a view long
+        self._strip_h = 0  # the panel's height it was made for (the picture itself can be a pixel taller)
         self._mask: tk.PhotoImage | None = None  # what's laid over it
         self._view: tk.PhotoImage | None = None  # what's shown
         self._view_size = (0, 0)
         self._shaping = None  # (an after() id, while it's being resized)
         self._period = 1
         self._offset = 0.0
-        self._shown: int | None = None
+        self._shown: tuple | None = None
+        self._spot: tuple[int, int] = (0, 0)  # where the panel is
         self._rate = self._target = self.RATE[0]
         self._last: float | None = None
         self._sampled = 0.0
+        self._edge: PanelLight | None = None  # the light round its edge
+        self._lit = False
         self.bind("<Configure>", lambda e: self.draw(force=True))
         self.bind("<Motion>", self._motion)
         self.bind("<Leave>", lambda e: self._set_hover(None))
@@ -147,6 +311,8 @@ class Banner(tk.Canvas):
         if w < 50:
             return
         self.configure(bg=c["bg"])
+        if self.shelf.page_light is not None:
+            self.shelf.page_light.put(self, 0)
         x0, y0, x1, y1 = px(self.SIDE), px(self.TOP), w - px(self.SIDE), h - px(self.BOTTOM)
         self._panel(x0, y0, x1, y1)
         self._graph(x0, y0, x1, y1)
@@ -245,19 +411,26 @@ class Banner(tk.Canvas):
 
     def _panel(self, x0: int, y0: int, x1: int, y1: int) -> None:
         theme, c = self.theme, self.theme.c
-        look = (theme.modern, theme.dark, theme.scale, c["bg"], c["surface"], c["border"], c["text"], tuple(theme.flow.stops))
+        page = self.shelf.page_light
+        look = (theme.look, theme.dark, theme.scale, c["bg"], c["surface"], c["border"], c["text"], tuple(theme.flow.stops),
+                page is not None)
         if look != self._look:
             self._look = look
-            self._raised = raised.Raised(self, theme)
+            self._raised = raised.Raised(self, theme, clear=page is not None)
             self._strip = self._mask = self._view = None
             self._view_size = (0, 0)
+            self._drop_edge()
         self._raised.draw(self, x0, y0, x1, y1)
         if not theme.modern:
             self.clock.stop((self, "light"))
             return
         w, h = max(1, min(theme.px(self.LIGHT), int((x1 - x0) * 0.58))), y1 - y0
-        if self._strip is None or self._strip.height() != h:
-            self._light(h)
+        if self._spot != (x0, y0):
+            self._spot = (x0, y0)
+            self._shown = None
+        if page is None and (self._strip is None or self._strip_h != h):  # (not the picture's own height: made in steps
+            self._light(h)                                                # of 2, it can be a pixel taller, and would be
+                                                                          # made again at every redraw)
         if self._view is None:
             self._shape(w, h)
         elif (w, h) != self._view_size:  # (being resized: made again once that stops, and meanwhile cut short if need be)
@@ -267,9 +440,26 @@ class Banner(tk.Canvas):
             if w < self._view.width():
                 self._view.configure(width=w)
         self.create_image(x0, y0, image=self._view, anchor="nw")
-        if not self.clock.running((self, "light")):
+        if self._edge is None:
+            self._edge = PanelLight(self, theme, self.clock, self._raised, solid=False)
+            self._edge.light(self._lit)
+        self._edge.place(x0, y0, x1, y1)  # (over the light in it, under what's said on it)
+        if page is not None:
+            self.clock.stop((self, "light"))  # (the page's light moves it)
+        elif not self.clock.running((self, "light")):
             self._last = None
-            self.clock.loop((self, "light"), self._frame, fps=60)  # (with animations off it doesn't start: the light rests)
+            self.clock.loop((self, "light"), self._frame, fps=60, widget=self)  # (with animations off it rests)
+
+    def light(self, on: bool) -> None:
+        """Downloads are running (or not): its edge lights up (or goes back to the glint alone)."""
+        self._lit = on
+        if self._edge is not None:
+            self._edge.light(on)
+
+    def _drop_edge(self) -> None:
+        if self._edge is not None:
+            self._edge.destroy()
+            self._edge = None
 
     def _light(self, h: int) -> None:
         theme, px = self.theme, self.theme.px
@@ -278,12 +468,13 @@ class Banner(tk.Canvas):
         words = (theme.c["text"], theme.c["muted"], theme.c.get("link", theme.c["accent"]))  # (what's said on it: kept readable)
         self._strip = fx.soft_light(self, width, h, self._period, theme.c["surface"], theme.flow, 0.6 if theme.dark else 0.32,
                                     keep=lambda colour: all(accents.contrast(w, colour) >= 4.5 for w in words))
+        self._strip_h = h
         self._shown = None
 
     def _shape(self, w: int, h: int) -> None:
         """The light's picture, w×h, and what's laid over it."""
         self._shaping = None
-        if self._raised is None or self._strip is None or not self.theme.modern:
+        if self._raised is None or self._source() is None or not self.theme.modern:
             return
 
         def fade(x: float) -> float:  # (the panel's surface coming in: none in the first tenth, all by the end)
@@ -299,19 +490,33 @@ class Banner(tk.Canvas):
         self._shown = None
         self._show()
 
+    def _source(self) -> tuple | None:
+        """The light that shows in the panel: (its picture, its period, how far it has drifted, where the panel is on it)."""
+        page = self.shelf.page_light
+        if page is not None:
+            if page.strip is None:
+                return None
+            return page.strip, page.period, int(page.offset) % page.period, *self._spot
+        if self._strip is None:
+            return None
+        return self._strip, self._period, int(self._offset) % self._period, 0, 0
+
     def _show(self) -> None:
         """The light, where it has drifted to (only when it has moved a whole pixel)."""
-        view, strip, mask = self._view, self._strip, self._mask
-        if view is None or strip is None or mask is None:
+        view, mask, source = self._view, self._mask, self._source()
+        if view is None or source is None or mask is None:
             return
-        at = int(self._offset) % self._period
-        if at == self._shown:
+        strip, period, at, left, down = source
+        if (at, left, down, strip.name) == self._shown:
             return
-        self._shown = at
+        self._shown = (at, left, down, strip.name)
         w, h = self._view_size
-        x = (self._period - at) % self._period  # (it drifts to the right, the way a download bar fills)
-        view.tk.call(view.name, "copy", strip.name, "-from", x, 0, x + w, h, "-to", 0, 0, "-compositingrule", "set")
-        view.tk.call(view.name, "copy", mask.name, "-to", 0, 0, "-compositingrule", "overlay")
+        x = (period - at) % period + left  # (it drifts to the right, the way a download bar fills)
+        w, h = min(w, strip.width() - x), min(h, strip.height() - down)  # (the page's, while it's resized: what there is)
+        if w <= 0 or h <= 0:
+            return
+        view.tk.call(view.name, "copy", strip.name, "-from", x, down, x + w, down + h, "-to", 0, 0, "-compositingrule", "set")
+        view.tk.call(view.name, "copy", mask.name, "-from", 0, 0, w, h, "-to", 0, 0, "-compositingrule", "overlay")
 
     @classmethod
     def rate(cls, speed: float) -> float:
@@ -335,6 +540,7 @@ class Banner(tk.Canvas):
     def _destroyed(self, e) -> None:
         if e.widget is self:
             self.clock.stop((self, "light"))
+            self._drop_edge()
             if self._shaping is not None:
                 try:
                     self.after_cancel(self._shaping)
@@ -364,7 +570,10 @@ class Banner(tk.Canvas):
 
 
 class Shelf(ttk.Frame):
-    """The sections, each on a panel standing on the page (raised, in the modern look), its rows inside."""
+    """The sections, each on a panel standing on the page (raised, in the modern look), its rows inside. In the modern look
+    light goes round each panel's edge, as round the list's cards (modern.EdgeLight): a glint, and while downloads run, the
+    whole edge in the gradient. It's shown on little canvases of its own over the edges, which stay while the page is
+    drawn again under them, and are moved to where the panels are."""
 
     SIDE = 16  # the panels' margin from the page's sides, px at 100 %
     PAD = 6  # a row's highlight, inside its panel's edge
@@ -385,12 +594,18 @@ class Shelf(ttk.Frame):
         self.bar_widget = ttk.Scrollbar(self, orient="vertical", command=self._scroll)
         self.rows: list[Row] = []
         self.panels: list[tuple[int, int]] = []  # each section's panel: from, to (down the page)
+        self.panel_keys: list[str] = []  # (the sections they're for)
+        self._edges: dict[str, PanelLight] = {}  # the light round each one's edge, by section
+        self._edge_rows: list | None = None  # (a panel's picture, which the light is laid on)
+        self._ribbons: dict = {}  # (panels of a size share their light's ribbons)
+        self._lit = False
+        self.page_light = PageLight(self) if self.theme.modern and app.settings.page_light else None
         self.order: list[str] = []  # the downloads' ids, as shown
         self.height = 0
         self._tiles: dict[tuple, tk.PhotoImage] = {}
         self._boxes: dict[tuple, tk.PhotoImage] = {}
         self._lights: collections.OrderedDict[tuple, tk.PhotoImage] = collections.OrderedDict()  # rows' highlights
-        self._raised = raised.Raised(self.canvas, self.theme)
+        self._raised = raised.Raised(self.canvas, self.theme, clear=self.page_light is not None)
         self._keys = False  # the keyboard was used last (its outline shows), not the mouse
         self._pressed_at = 0.0
         self._pictures: collections.OrderedDict[tuple, tk.PhotoImage] = collections.OrderedDict()  # (id, w, h, r, png's hash)
@@ -402,7 +617,7 @@ class Shelf(ttk.Frame):
         self._drag: dict | None = None
         self._glows: dict[str, tuple[str, float]] = {}
         self.name_font = tkfont.Font(self, family=self.theme.fonts["base"].actual("family"),
-                                     size=-px(16) if self.theme.modern else -px(14))
+                                     size=-px(16 if self.theme.modern else 15 if self.theme.modernized else 14))
         self.empty: tuple | None = None  # (title, text, action) while nothing is shown
         cv = self.canvas
         cv.bind("<Configure>", lambda e: self.draw(force=True))
@@ -417,7 +632,8 @@ class Shelf(ttk.Frame):
                               ("<App>", self._key_menu), ("<Shift-F10>", self._key_menu), ("<Escape>", lambda e: self._cancel_drag())):
             cv.bind(sequence, run)
         self.theme.on_change(self._recolour)
-        self.bind("<Destroy>", lambda e: e.widget is self and self.theme.off_change(self._recolour))
+        self.bind("<Destroy>", lambda e: e.widget is self and (self.theme.off_change(self._recolour), self._drop_edges(),
+                                                                self.page_light is not None and self.page_light.stop()))
 
     # ---- what's shown
 
@@ -425,7 +641,10 @@ class Shelf(ttk.Frame):
         self._tiles.clear()
         self._boxes.clear()
         self._lights.clear()
-        self._raised = raised.Raised(self.canvas, self.theme)
+        self._raised = raised.Raised(self.canvas, self.theme, clear=self.page_light is not None)
+        self._drop_edges()
+        if self.page_light is not None:
+            self.page_light.recolour()
         self.canvas.configure(bg=self.theme.c["bg"])
         self.banner.draw(force=True)
         self.draw(force=True)
@@ -434,7 +653,7 @@ class Shelf(ttk.Frame):
         """The downloads as the list shows them (already filtered and sorted), and what to say if there are none."""
         px = self.theme.px
         self.empty = empty
-        rows, panels, y, order = [], [], px(6), []
+        rows, panels, keys, y, order = [], [], [], px(6), []
         if not tasks and empty is not None:
             rows.append(Row("empty", y, px(220)))
             y += px(220)
@@ -452,8 +671,9 @@ class Shelf(ttk.Frame):
                     y += px(84)
                 y += px(8)
                 panels.append((top, y))
+                keys.append(key)
                 y += px(self.GAP)
-        self.rows, self.panels, self.order, self.height = rows, panels, order, y + px(4)
+        self.rows, self.panels, self.panel_keys, self.order, self.height = rows, panels, keys, order, y + px(4)
         self.canvas.configure(scrollregion=(0, 0, 1, self.height))
         self._scrollbar()
         self.banner.draw()
@@ -494,16 +714,23 @@ class Shelf(ttk.Frame):
         if state == self._drawn and not force:
             return
         self._drawn = state
-        cv.delete("all")
+        cv.delete("!edge")  # (the light round the panels' edges stays: it's moved, below)
+        if self.page_light is not None:
+            self.page_light.put(cv, self.banner.winfo_height(), top)
         self._spots = []
         bar = self.bar_widget.set
         self.bar_widget.configure(command=self._scroll)
         first, last = cv.yview()
         bar(first, last)
         px = self.theme.px
-        for a, b in self.panels:
-            if b + self._raised.margins[3] >= top and a - self._raised.margins[1] <= top + h:
-                self._raised.draw(cv, px(self.SIDE), a, w - px(self.SIDE), b)
+        seen_panels = [(px(self.SIDE), a, w - px(self.SIDE), b) for a, b in self.panels
+                       if b + self._raised.margins[3] >= top and a - self._raised.margins[1] <= top + h]
+        if self.page_light is not None:  # (laid into the light behind them)
+            self.page_light.lay(cv, self._raised, [(x0, round(a - top), x1, round(b - top)) for x0, a, x1, b in seen_panels])
+        else:
+            for box in seen_panels:
+                self._raised.draw(cv, *box)
+        self._place_edges(w)
         for r in seen:
             if r.kind == "head":
                 self._draw_head(r, w)
@@ -517,6 +744,43 @@ class Shelf(ttk.Frame):
             y = self._drag["line"]
             cv.create_line(self.left, y, w - self.left, y, fill=self.theme.c["accent"], width=px(2))
 
+    # ---- the light round the panels' edges
+
+    def _place_edges(self, w: int) -> None:
+        if not self.theme.modern:
+            self._drop_edges()
+            return
+        px = self.theme.px
+        wanted = dict(zip(self.panel_keys, self.panels))
+        for key in [k for k in self._edges if k not in wanted]:
+            self._edges.pop(key).destroy()
+        for key, (a, b) in wanted.items():
+            edge = self._edges.get(key)
+            if edge is None:
+                if self._edge_rows is None:
+                    self._edge_rows = self._raised.tile_rows()
+                solid = self.page_light is None  # (over the light behind the page, see-through: made again each draw)
+                edge = self._edges[key] = PanelLight(self.canvas, self.theme, self.app.clock, self._raised, self._edge_rows,
+                                                     solid=solid, tags=("edge",) if solid else (), ribbons=self._ribbons)
+                for view in edge._part_views:  # (the wheel scrolls the page there too)
+                    view.bind("<MouseWheel>", self._wheel)
+                edge.light(self._lit)
+            edge.place(px(self.SIDE), a, w - px(self.SIDE), b)
+
+    def _drop_edges(self) -> None:
+        for edge in self._edges.values():
+            edge.destroy()
+        self._edges.clear()
+        self._edge_rows = None
+        self._ribbons = {}
+
+    def light(self, on: bool) -> None:
+        """Downloads are running (or not): the panels' edges light up (or go back to the glint alone), the banner's too."""
+        self._lit = on
+        for edge in self._edges.values():
+            edge.light(on)
+        self.banner.light(on)
+
     # ---- drawing
 
     @property
@@ -525,8 +789,8 @@ class Shelf(ttk.Frame):
         return self.theme.px(self.SIDE + self.INDENT)
 
     def box(self, canvas, x, y, w, h, fill, border=None):
-        """A rounded box in the modern look, a square one in the legacy look."""
-        if not self.theme.modern:
+        """A rounded box in the modern look and Modernized, a square one in the legacy look."""
+        if not self.theme.modern_layout:
             return canvas.create_rectangle(x, y, x + w, y + h, fill=fill, outline=border or fill)
         key = (round(w), round(h), fill, border)
         pic = self._boxes.get(key)
@@ -538,14 +802,14 @@ class Shelf(ttk.Frame):
         c = self.theme.c
         track = c.get("track", c["border"])
         done = max(0.0, min(1.0, fraction))
-        if self.theme.modern:
+        if self.theme.modern_layout:
             self.box(canvas, x, y, w, h, track)
             if done > 0:
                 key = ("bar", round(w * done), round(h))
                 pic = self._boxes.get(key)
-                if pic is None:
-                    pic = self._boxes[key] = fx.rounded_image(canvas, max(h, round(w * done)), round(h), h / 2,
-                                                              fx.Gradient([c["grad_a"], c["grad_b"], c["grad_c"]]))
+                if pic is None:  # (the modern look's in its gradient, Modernized's in its accent)
+                    fill = fx.Gradient([c["grad_a"], c["grad_b"], c["grad_c"]]) if self.theme.modern else c["accent"]
+                    pic = self._boxes[key] = fx.rounded_image(canvas, max(h, round(w * done)), round(h), h / 2, fill)
                 canvas.create_image(x, y, image=pic, anchor="nw")
         else:
             canvas.create_rectangle(x, y, x + w, y + h, fill=track, width=0)
@@ -556,11 +820,12 @@ class Shelf(ttk.Frame):
         """A download's picture: its category's colour, with its icon and its file's ending."""
         modern = self.theme.modern
         colour = tile_colour(t.category)
-        key = (colour, w, h, modern)
+        key = (colour, w, h, self.theme.look)
         pic = self._tiles.get(key)
         if pic is None:
             fill = fx.Gradient([fx.mix(colour, "#ffffff", 0.18), fx.mix(colour, "#000000", 0.35)]) if modern else colour
-            pic = self._tiles[key] = fx.rounded_image(self.canvas, w, h, self.theme.px(6) if modern else 0.01, fill)
+            pic = self._tiles[key] = fx.rounded_image(self.canvas, w, h, self.theme.px(6) if self.theme.modern_layout else 0.01,
+                                                      fill)
         return pic
 
     @staticmethod
@@ -589,7 +854,7 @@ class Shelf(ttk.Frame):
         pictures = getattr(self.app.manager, "pictures", None)
         if pictures is None:
             return None
-        r = self.theme.px(6) if self.theme.modern else 0
+        r = self.theme.px(6) if self.theme.modern_layout else 0
         got = pictures.get(t, w, h, r)
         if got is None:
             return None
@@ -617,10 +882,10 @@ class Shelf(ttk.Frame):
             cv.create_image(x, y, image=own[0], anchor="nw")
             if ext:
                 tw, th = f["small_bold"].measure(ext) + px(10), f["small_bold"].metrics("linespace") + px(2)
-                key = ("mark", tw, th, self.theme.modern)
+                key = ("mark", tw, th, self.theme.modern_layout)
                 mark = self._boxes.get(key)
                 if mark is None:
-                    mark = self._boxes[key] = fx.rounded_image(cv, tw, th, px(4) if self.theme.modern else 0.01, "#111418")
+                    mark = self._boxes[key] = fx.rounded_image(cv, tw, th, px(4) if self.theme.modern_layout else 0.01, "#111418")
                 cv.create_image(x + w - px(4), y + h - px(4), image=mark, anchor="se")
                 cv.create_text(x + w - px(4) - tw / 2, y + h - px(4) - th / 2, text=ext, font=f["small_bold"], fill="#ffffff")
             return
@@ -634,10 +899,10 @@ class Shelf(ttk.Frame):
             cv.create_text(x + w - px(6), y + h - px(4), text=ext, font=f["small_bold"], fill="#ffffff", anchor="se")
 
     def _highlight(self, x, y, w, h, fill: str | None = None, ring: str | None = None) -> None:
-        """A row's highlight, or (ring) the keyboard's outline round it: rounded in the modern look."""
+        """A row's highlight, or (ring) the keyboard's outline round it: rounded in the modern look and Modernized."""
         cv, px = self.canvas, self.theme.px
         strong = self.app.settings.strong_focus
-        if not self.theme.modern:
+        if not self.theme.modern_layout:
             if ring:
                 cv.create_rectangle(x, y, x + w, y + h, outline=ring, width=px(3) if strong else max(1, px(1)))
             else:
@@ -807,6 +1072,10 @@ class Shelf(ttk.Frame):
 
     def _set_hover(self, tid, spot):
         if (tid, spot) != (self._hover, self._hover_spot):
+            if tid is None:
+                touches.unlit(self.canvas)
+            else:  # (out again even if Tk doesn't say the pointer left: a menu opened from the row took it)
+                touches.lit(self.canvas, (self.canvas,), lambda: self._set_hover(None, None))
             self._hover, self._hover_spot = tid, spot
             self.canvas.configure(cursor="hand2" if spot else "")
             self.draw()

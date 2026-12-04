@@ -1,7 +1,12 @@
 """Colours, fonts, icon glyphs and the ttk style sheet.
 
-Two looks, each dark or light: "modern" (gradients, rounded controls, animation) and "legacy" (the original
-flat look, unchanged). Notifications always use the legacy colours.
+Three looks, each dark or light: "modernized" (the one Downstream starts with: the legacy look's stillness, with the
+modern look's layout and rounded controls, in the colours of the EG apps), "legacy" (the original flat look, unchanged)
+and "modern" (gradients, glow and animation). Notifications always use the legacy colours.
+
+The modern look is deprecated: retired for now (config.MODERN_LOOK), so Downstream offers Modernized and legacy. Its
+styles stay here, kept working by the tests, until it comes back or goes for good. Modernized shares its layout and its
+controls (self.modern_layout); self.modern is the modern look's own style.
 """
 
 from __future__ import annotations
@@ -11,10 +16,10 @@ from tkinter import font as tkfont
 from tkinter import ttk
 
 from .. import winapi
-from . import accents, fx
+from . import accents, fx, motion
 from .access import Access, colors
 
-LOOKS = ("modern", "legacy")
+LOOKS = ("modernized", "modern", "legacy")
 
 # The legacy look's colours. Notifications use these in both looks.
 PALETTES: dict[str, dict[str, str]] = {
@@ -69,7 +74,7 @@ PALETTES: dict[str, dict[str, str]] = {
 # The modern look: deeper colours, and a violet-blue-cyan gradient (grad_a/b/c) for highlights. Text holds at
 # least 4.5:1 against what it stands on and the outlines of controls 3:1 (WCAG 2.2 AA; tests/test_looks.py
 # measures them). faint is only for what's disabled or decorative, which needn't. link: accent-coloured text;
-# outline: the edge of a check box, and the foot of a text field.
+# outline: the edge of a check box, and the foot of a text field (the retired modern look's).
 MODERN_PALETTES: dict[str, dict[str, str]] = {
     "dark": {
         "bg": "#0e1016",
@@ -127,6 +132,46 @@ MODERN_PALETTES: dict[str, dict[str, str]] = {
     },
 }
 
+# Modernized: the colours of the EG apps (Keyrondo, Freepad, EG Player). A dark window comes in three shades (SHADES):
+# near-black, true black (for OLED screens) and a soft grey for whoever finds near-black too hard. One orange accent,
+# with dark ink on it; the chosen row is the accent at about a fifth, not solid. line: the hairlines between areas
+# (and round cards); border: the edges of controls. Measured as the modern look's are (tests/test_access.py).
+MODERNIZED_PALETTES: dict[str, dict[str, str]] = {
+    "dark": {
+        "bg": "#151517", "surface": "#1a1a1d", "surface2": "#242428", "field": "#111113", "line": "#26262a",
+        "border": "#35353b", "hover": "#303034", "text": "#e6e6ea", "muted": "#a0a0aa", "faint": "#74747e",
+        "accent": "#ff7a3d", "accent_hover": "#ff854d", "accent_text": "#17120f", "link": "#ff7a3d",
+        "outline": "#707074", "select": "#4c2f24", "select_side": "#3f2922", "success": "#56c28a",
+        "warning": "#f0b13c", "danger": "#ff6b5e", "danger_fill": "#c25147", "bar_bg": "#353538",
+        "bar_done": "#ff7a3d", "bar_active": "#ffb694",
+    },
+    "black": {
+        "bg": "#000000", "surface": "#08080a", "surface2": "#17171a", "field": "#0c0c0e", "line": "#1b1b1f",
+        "border": "#2b2b31", "hover": "#232326", "text": "#e6e6ea", "muted": "#a0a0aa", "faint": "#74747e",
+        "accent": "#ff7a3d", "accent_hover": "#ff854d", "accent_text": "#17120f", "link": "#ff7a3d",
+        "outline": "#66666b", "select": "#3e2115", "select_side": "#301a12", "success": "#56c28a",
+        "warning": "#f0b13c", "danger": "#ff6b5e", "danger_fill": "#c25147", "bar_bg": "#252527",
+        "bar_done": "#ff7a3d", "bar_active": "#ffb694",
+    },
+    "grey": {
+        "bg": "#24252a", "surface": "#292a30", "surface2": "#34353c", "field": "#1f2024", "line": "#36373e",
+        "border": "#45464f", "hover": "#3f4047", "text": "#e9e9ee", "muted": "#adaeb8", "faint": "#82838e",
+        "accent": "#ff7a3d", "accent_hover": "#ff854d", "accent_text": "#17120f", "link": "#ff915e",
+        "outline": "#818187", "select": "#583c33", "select_side": "#4b3732", "success": "#56c28a",
+        "warning": "#f0b13c", "danger": "#ff7266", "danger_fill": "#bd544b", "bar_bg": "#424349",
+        "bar_done": "#ff7a3d", "bar_active": "#ffb694",
+    },
+    "light": {
+        "bg": "#eeeef1", "surface": "#f6f6f8", "surface2": "#ffffff", "field": "#ffffff", "line": "#e0e0e5",
+        "border": "#d0d0d7", "hover": "#e6e6e9", "text": "#1d1d22", "muted": "#5a5a64", "faint": "#85858f",
+        "accent": "#ec7139", "accent_hover": "#db6935", "accent_text": "#17120f", "link": "#a04d27",
+        "outline": "#85858a", "select": "#f4d9ce", "select_side": "#f4e1d9", "success": "#1c7b4a",
+        "warning": "#9b5c00", "danger": "#c93326", "danger_fill": "#c93326", "bar_bg": "#dcdcde",
+        "bar_done": "#c25d2f", "bar_active": "#f6b89c",
+    },
+}
+SHADES = ("dark", "black", "grey")  # a dark window's shade, in Modernized
+
 # The type ramp. The legacy look's sizes are in points (as Windows' classic 9 pt interface); the modern look's in
 # pixels at 100%, after Windows 11's ramp: body 14, caption 12, emphasis in semibold rather than bold.
 LEGACY_TYPE = {"base": 9, "small": 8, "small_bold": (8, "bold"), "bold": (9, "bold"), "heading": (11, "bold"),
@@ -134,6 +179,10 @@ LEGACY_TYPE = {"base": 9, "small": 8, "small_bold": (8, "bold"), "bold": (9, "bo
 MODERN_TYPE = {"base": 14, "small": 12, "small_bold": (12, "semibold"), "bold": (14, "semibold"),
                "heading": (18, "semibold"), "title": (20, "semibold"), "mono": 13, "icon": 20, "icon_small": 16,
                "icon_tiny": 10, "icon_big": 28}
+# Modernized's, in pixels too: the EG apps' ramp (caption 11, body 13, emphasis 13 semibold, subtitle 15, title 20).
+MODERNIZED_TYPE = {"base": 13, "small": 11, "small_bold": (11, "semibold"), "bold": (13, "semibold"),
+                   "heading": (15, "semibold"), "title": (20, "semibold"), "mono": 12, "icon": 18, "icon_small": 14,
+                   "icon_tiny": 9, "icon_big": 26}
 
 # Layouts the modern look replaces; the legacy look puts clam's own back.
 _MODERN_LAYOUTS = ("TButton", "Accent.TButton", "Danger.TButton", "Link.TButton", "TEntry", "TCombobox",
@@ -143,7 +192,7 @@ _MODERN_LAYOUTS = ("TButton", "Accent.TButton", "Danger.TButton", "Link.TButton"
 
 # Button styles that fade between normal and hovered in the modern look.
 FADE_STYLES = ("TButton", "Small.TButton", "Surface.TButton", "Accent.TButton", "Surface.Accent.TButton",
-               "Danger.TButton")
+               "Danger.TButton", "Surface.Danger.TButton")
 # The five steps of that fade (0 = normal look, 4 = hovered), as combinations of ttk's spare states, which
 # a button only has while it's fading.
 _FADE_BITS = [(1, 0, 0), (0, 1, 0), (1, 1, 0), (0, 0, 1), (1, 0, 1)]
@@ -171,6 +220,7 @@ GLYPHS = {
     "all": "", "queue": "", "speed": "", "menu": "", "clear": "",
     "undo": "\ue7a7", "chart": "\ue9d2", "window": "\ue737", "keyboard": "\ue765",
     "lock": "\ue72e", "shield": "\uea18", "paint": "\ue790", "person": "\ue776", "bolt": "\ue945", "tag": "\ue8ec", "history": "\ue81c", "feed": "\ue701",
+    "fold": "\ue8a0", "unfold": "\ue89f",  # (the sidebar's button: ClosePane, OpenPane)
     "paused": "", "done": "", "failed": "", "active": "", "copy": "",
 }
 
@@ -182,6 +232,7 @@ FALLBACK_GLYPHS = {
     "apps": "▣", "picture": "▨", "page": "▯", "all": "≡", "queue": "☰", "speed": "»", "menu": "☰",
     "undo": "↶", "chart": "▤", "window": "▢", "keyboard": "⌨",
     "lock": "⚿", "shield": "⛉", "paint": "◑", "person": "☺", "bolt": "ϟ", "tag": "#", "history": "◷", "feed": "≋", "clear": "✕", "paused": "॥", "done": "✓", "failed": "✕", "active": "↓", "copy": "⎘", "chevron": "›",
+    "fold": "«", "unfold": "»",
 }
 
 CATEGORY_GLYPHS = {
@@ -203,18 +254,20 @@ def _over(dst: bytes | bytearray, src: bytes | bytearray) -> bytearray:
 
 # How tall the list's rows are, in each look (and how the settings call them).
 ROWS = {"modern": {"compact": 29, "normal": 36, "roomy": 44}, "legacy": {"compact": 23, "normal": 28, "roomy": 36}}
+ROWS["modernized"] = ROWS["modern"]
 
 
 class Theme:
-    def __init__(self, root: tk.Tk, name: str = "dark", look: str = "modern", access: Access = Access(),
-                 accent: str = "default", density: str = "normal", accent_icon: bool = True):
+    def __init__(self, root: tk.Tk, name: str = "dark", look: str = "modernized", access: Access = Access(),
+                 accent: str = "default", density: str = "normal", accent_icon: bool = True, shade: str = "dark"):
         self.root = root
         self.access = access
         self.accent_icon = accent_icon  # the app's icon is in those colours too
         self.accent = accent if accents.valid(accent) else "default"  # a set of colours (see accents.py)
         self.density = density if density in ROWS["modern"] else "normal"
         self.name = name if name in PALETTES else "dark"
-        self.look = look if look in LOOKS else "modern"
+        self.look = look if look in LOOKS else "modernized"
+        self.shade = shade if shade in SHADES else "dark"  # (Modernized's dark windows)
         self._set_colors()
         self.dpi_scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
         self._first_zoom = access.zoom
@@ -251,11 +304,12 @@ class Theme:
                 family, weight = (self.semibold_family, "normal") if self.semibold_family else (family, "bold")
             font.configure(family=family, size=-self.px(size) if modern else self._points(size), weight=weight)
 
-        for name, spec in (MODERN_TYPE if self.modern else LEGACY_TYPE).items():
-            put(self.fonts[name], name, spec, self.modern)
+        ramp = MODERNIZED_TYPE if self.modernized else MODERN_TYPE if self.modern else LEGACY_TYPE
+        for name, spec in ramp.items():
+            put(self.fonts[name], name, spec, self.modern_layout)
         for name, font in self.toast_fonts.items():
             put(font, name, LEGACY_TYPE[name], False)
-        put(self.link_font, "base", (MODERN_TYPE if self.modern else LEGACY_TYPE)["base"], self.modern)
+        put(self.link_font, "base", ramp["base"], self.modern_layout)
         self.link_font.configure(underline=self.access.underline)
         if "display" in self.fonts:
             self.fonts["display"].configure(size=self._points(22))
@@ -263,9 +317,9 @@ class Theme:
 
     def _set_colors(self) -> None:
         self.legacy = colors(PALETTES[self.name], self.name, "legacy", self.access)
-        palette = (MODERN_PALETTES if self.look == "modern" else PALETTES)[self.name]
+        palette = self.palette()
         if self.accent != "default" and not self.access.contrast:
-            palette = {**palette, **accents.colours(self.accent, palette, self.dark, self.modern)}
+            palette = {**palette, **accents.colours(self.accent, palette, self.dark, self.modern_layout)}
         self.c = colors(palette, self.name, self.look, self.access)
         c = self.c
         self.gradient = fx.Gradient([c.get("grad_a", c["accent"]), c.get("grad_b", c["accent"]),
@@ -286,7 +340,24 @@ class Theme:
 
     @property
     def modern(self) -> bool:
+        """The modern look's own style: gradients, glow, light, ripples (retired: config.MODERN_LOOK)."""
         return self.look == "modern"
+
+    @property
+    def modernized(self) -> bool:
+        return self.look == "modernized"
+
+    @property
+    def modern_layout(self) -> bool:
+        """The modern look's layout, sizes and rounded controls: the modern look's, and Modernized's."""
+        return self.look in ("modern", "modernized")
+
+    def palette(self, name: str | None = None) -> dict[str, str]:
+        """The look's own colours for a theme (this one's if not said), before accents and accessibility."""
+        name = name or self.name
+        if self.modernized:
+            return MODERNIZED_PALETTES[self.shade if name == "dark" else "light"]
+        return (MODERN_PALETTES if self.modern else PALETTES)[name]
 
     @property
     def scale(self) -> float:
@@ -313,7 +384,8 @@ class Theme:
             self._listeners.remove(callback)
 
     def switch(self, name: str | None = None, look: str | None = None, access: Access | None = None,
-               accent: str | None = None, density: str | None = None, accent_icon: bool | None = None) -> None:
+               accent: str | None = None, density: str | None = None, accent_icon: bool | None = None,
+               shade: str | None = None) -> None:
         if accent_icon is not None:
             self.accent_icon = accent_icon
         name = name if name in PALETTES else self.name
@@ -321,9 +393,12 @@ class Theme:
         access = self.access if access is None else access
         accent = accent if accent and accents.valid(accent) else self.accent
         density = density if density in ROWS["modern"] else self.density
-        if (name, look, access, accent, density) == (self.name, self.look, self.access, self.accent, self.density):
+        shade = shade if shade in SHADES else self.shade
+        if (name, look, access, accent, density, shade) == (self.name, self.look, self.access, self.accent,
+                                                             self.density, self.shade):
             return
         self.name, self.look, self.access, self.accent, self.density = name, look, access, accent, density
+        self.shade = shade
         self._set_colors()
         self.apply()
         for cb in list(self._listeners):
@@ -376,7 +451,7 @@ class Theme:
 
         style.configure("TFrame", background=c["bg"])
         style.configure("Surface.TFrame", background=c["surface"])
-        style.configure("Card.TFrame", background=c["surface"], bordercolor=c["border"], relief="solid", borderwidth=1)
+        style.configure("Card.TFrame", background=c["surface"], bordercolor=c.get("line", c["border"]), relief="solid", borderwidth=1)
         style.configure("TLabel", background=c["bg"], foreground=c["text"])
         style.configure("Muted.TLabel", foreground=c["muted"])
         style.configure("Small.TLabel", foreground=c["muted"], font=f["small"])
@@ -431,9 +506,9 @@ class Theme:
         style.map("Danger.TButton", background=[("active", danger), ("pressed", danger)],
                   bordercolor=[("focus", c["text"])])
         # Their edges, which the legacy look's flat buttons don't show, when edges are asked for.
-        edges = not self.modern and (self.access.contrast or self.access.focus)
+        edges = not self.modern_layout and (self.access.contrast or self.access.focus)
         style.configure("TButton", relief="raised" if edges else "flat")
-        for name in ("TButton", "Accent.TButton", "Danger.TButton") if self.access.focus and not self.modern else ():
+        for name in ("TButton", "Accent.TButton", "Danger.TButton") if self.access.focus and not self.modern_layout else ():
             for option in ("lightcolor", "darkcolor"):  # (inside its edge: twice as thick)
                 style.map(name, **{option: [("focus", c["text"])] + style.map(name, option)})
         style.configure("Small.TButton", padding=(px(8), px(2)), font=f["small"])
@@ -441,7 +516,7 @@ class Theme:
                         lightcolor=c["bg"], darkcolor=c["bg"], padding=(0, 0), font=self.link_font)
         style.map("Link.TButton", background=[("active", c["bg"])],
                   bordercolor=[("focus", c["focus"] if self.access.focus else c["bg"])],
-                  foreground=[("active", c["text"] if self.modern else c["accent_hover"])],
+                  foreground=[("active", c["text"] if self.modern_layout else c["accent_hover"])],
                   lightcolor=[("active", c["bg"])], darkcolor=[("active", c["bg"])])
 
         field_pad = (px(6), px(4))
@@ -544,7 +619,7 @@ class Theme:
 
         # A hairline (clam's divider is a bright groove).
         separator = self._element(style, "DS.Separator.line", self._picture("divider", 240, 1, fx.solid_rows(
-            240, 1, fx.rgb(c["border"]))), [], sticky="we", width=8, height=1)
+            240, 1, fx.rgb(c.get("line", c["border"])))), [], sticky="we", width=8, height=1)
         style.layout("Horizontal.TSeparator", [(separator, {"sticky": "we"})])
         style.configure("TLabelframe", background=c["bg"], bordercolor=c["border"], lightcolor=c["bg"],
                         darkcolor=c["bg"], padding=px(10))
@@ -564,14 +639,14 @@ class Theme:
         root.option_add("*Text.highlightBackground", c["border"])
         root.option_add("*Text.highlightColor", c["accent"])
 
-        if self.modern:
+        if self.modern_layout:
             self._apply_modern(style)
         else:
             for name, layout in self._clam_layouts.items():
                 style.layout(name, layout)
             style.configure("TNotebook.Tab", font=f["base"])  # what it inherits anyway
 
-    # ------------------------------------------------------------------ the modern look's controls
+    # ------------------------------------------------------------------ the modern look's controls (Modernized's too)
 
     def _picture(self, key: str, width: int, height: int, rows) -> tk.PhotoImage:
         """A ttk element picture, redrawn in place when the colours change (elements can't be re-made)."""
@@ -591,7 +666,8 @@ class Theme:
     def _apply_modern(self, style: ttk.Style) -> None:
         """Rounded buttons, fields, progress bars and scroll bars, and underlined notebook tabs."""
         c, px, f = self.c, self.px, self.fonts
-        r = px(4)
+        r = px(6 if self.modernized else 4)  # (the EG apps' controls are rounder)
+        hairline = c.get("line", c["border"])
         size = 2 * (r + 1) + 2
         line = max(1.0, self.scale)
         focus_line = self.focus_line
@@ -689,20 +765,24 @@ class Theme:
         for name in ("TButton", "Accent.TButton", "Danger.TButton"):
             style.configure(name, background=c["bg"])
             style.map(name, background=[])
-        for name in ("Surface.TButton", "Surface.Accent.TButton"):  # buttons on panels (the details pane)
-            style.configure(name, background=c["surface"])
+        for name in ("Surface.TButton", "Surface.Accent.TButton", "Surface.Danger.TButton"):  # buttons on panels
+            style.configure(name, background=c["surface"])  # (the details pane, Modernized's footer bands)
         style.configure("TButton", padding=(px(14), px(4)))
         style.map("TButton", foreground=[("disabled", c["faint"])])
         style.map("Accent.TButton", foreground=[("disabled", c["muted"])])
 
         # ---- text fields
-        e = {
-            "normal": field_box("field", c["field"], c["border"], c["outline"]),
-            "hover": field_box("field_hover", c["field"], fx.mix(c["border"], c["text"], 0.2), c["muted"]),
+        hover_edge = fx.mix(c["border"], c["text"], 0.2)
+        if self.modernized:  # (the EG apps' fields: one even edge all round, flush, no line along the foot)
+            e = {"normal": box("field", c["field"], c["border"]), "hover": box("field_hover", c["field"], hover_edge)}
+        else:
+            e = {"normal": field_box("field", c["field"], c["border"], c["outline"]),
+                 "hover": field_box("field_hover", c["field"], hover_edge, c["muted"])}
+        e.update({
             "focus": box("field_focus", c["field"], focus, focus_line),
             "disabled": box("field_disabled", c["surface"], c["border"]),
             "readonly": box("field_readonly", c["surface2"], c["border"]),
-        }
+        })
         self._element(style, "Modern.Entry.field", e["normal"], [
             ("disabled", e["disabled"]), ("focus", e["focus"]), ("readonly", e["readonly"]),
             ("hover", e["hover"])], border=r + 1, padding=px(2), sticky="nsew", width=size, height=size)
@@ -711,20 +791,50 @@ class Theme:
             border=r + 1, padding=px(2), sticky="nsew", width=size, height=size)
         style.layout("TEntry", [(n("Modern.Entry.field"), {"sticky": "nswe", "border": "1", "children": [
             ("Entry.padding", {"sticky": "nswe", "children": [("Entry.textarea", {"sticky": "nswe"})]})]})])
+
+        # The arrows: chevrons drawn on nothing, so the rounded field shows round them. (clam's arrow buttons are
+        # filled with the widget's background, which then had to be the field's colour, and showed at the field's
+        # rounded corners: dark corners on a card.) The names end as clam's do: ttk's spinbox finds its arrows by them.
+        from .images import _segment_distance
+
+        def chevron(key, colour, w, h, up=False):
+            ink, half = fx.rgb(colour), max(0.65, 0.65 * self.scale)
+            s, cx, cy = px(4), w / 2, h / 2
+            tip, ends = (cy - s / 2, cy + s / 2) if up else (cy + s / 2, cy - s / 2)
+            rows = []
+            for y in range(h):
+                row = bytearray()
+                for x in range(w):
+                    d = min(_segment_distance(x + 0.5, y + 0.5, cx - s, ends, cx, tip),
+                            _segment_distance(x + 0.5, y + 0.5, cx, tip, cx + s, ends))
+                    row += bytes((*ink, round(255 * max(0.0, min(1.0, half + 0.5 - d)))))
+                rows.append(row)
+            return self._picture(key, w, h, rows)
+
+        aw, ah = px(12) + 1, px(12)  # (clam's arrow's room, arrowsize and a pixel: the controls keep their size)
+        arrow = {state: chevron(f"arrow_{state}", c[colour], aw, ah)
+                 for state, colour in (("normal", "muted"), ("active", "text"), ("disabled", "faint"))}
+        down = self._element(style, "Modern.Combobox.downarrow", arrow["normal"], [
+            ("disabled", arrow["disabled"]), ("active", arrow["active"])], sticky="")
+        sw, sh = px(12) + 1, px(9)
+        spin = {(way, state): chevron(f"spin_{way}_{state}", c[colour], sw, sh, up=way == "up")
+                for way in ("up", "down") for state, colour in (("normal", "muted"), ("active", "text"), ("disabled", "faint"))}
+        up_name, down_name = (self._element(style, f"Modern.Spinbox.{way}arrow", spin[(way, "normal")], [
+            ("disabled", spin[(way, "disabled")]), ("active", spin[(way, "active")])], sticky="")
+            for way in ("up", "down"))
         style.layout("TCombobox", [(n("Modern.Combobox.field"), {"sticky": "nswe", "children": [
-            ("Combobox.downarrow", {"side": "right", "sticky": "ns"}),
+            (down, {"side": "right", "sticky": "ns"}),
             ("Combobox.padding", {"sticky": "nswe", "children": [("Combobox.textarea", {"sticky": "nswe"})]})]})])
         style.layout("TSpinbox", [(n("Modern.Entry.field"), {"side": "top", "sticky": "we", "children": [
             ("null", {"side": "right", "sticky": "", "children": [
-                ("Spinbox.uparrow", {"side": "top", "sticky": "e"}),
-                ("Spinbox.downarrow", {"side": "bottom", "sticky": "e"})]}),
+                (up_name, {"side": "top", "sticky": "e"}),
+                (down_name, {"side": "bottom", "sticky": "e"})]}),
             ("Spinbox.padding", {"sticky": "nswe", "children": [("Spinbox.textarea", {"sticky": "nswe"})]})]})])
         for widget in ("TCombobox", "TSpinbox"):
-            # The arrow buttons sit inside the rounded field, in its colour.
-            style.configure(widget, background=c["field"], lightcolor=c["field"], darkcolor=c["field"],
+            # The colour round the field, at its rounded corners (as a text field's: on a card, the card's: cards.py).
+            style.configure(widget, background=c["bg"], lightcolor=c["field"], darkcolor=c["field"],
                             bordercolor=c["field"])
-            style.map(widget, background=[("active", c["hover"]), ("pressed", c["border"])],
-                      lightcolor=[], bordercolor=[], darkcolor=[])
+            style.map(widget, background=[], lightcolor=[], bordercolor=[], darkcolor=[])
 
         # ---- progress bars: a rounded track and fill
         h = px(8)
@@ -793,7 +903,7 @@ class Theme:
                       border=px(6), sticky="nsew", width=ts, height=ts)
         cw, ch = 8 + 480, 8 + 360  # the panel under the tabs is large: so is the middle of its picture
         client_rows = [bytearray(row) for row in fx.solid_rows(cw, ch, fx.rgb(c["bg"]))]
-        client_rows[0] = bytearray(fx.solid_rows(cw, 1, fx.rgb(c["border"]))[0])
+        client_rows[0] = bytearray(fx.solid_rows(cw, 1, fx.rgb(hairline))[0])
         self._element(style, "Modern.Notebook.client", self._picture("client", cw, ch, client_rows), [],
                       border=(1, 2, 1, 1), sticky="nsew", width=8, height=8)
         style.layout("TNotebook.Tab", [(n("Modern.Notebook.tab"), {"sticky": "nswe", "children": [
@@ -821,7 +931,7 @@ class Theme:
         style.configure("Treeview.Heading", padding=(px(4), px(7)), foreground=c["muted"])
         style.map("Treeview.Heading", foreground=[("active", c["text"])])
         # The headings stand a little proud of the rows: a band that's lighter at the top, with a hairline
-        # under it. (Lighter still under the pointer.)
+        # under it. (Lighter still under the pointer.) In Modernized the band is flat, as the EG apps' table headers.
         hw, hh = 64 + 160, px(30) + 40
 
         def heading_rows(lift):
@@ -830,13 +940,13 @@ class Theme:
             base = fx.rgb(c["surface"])
             band = px(30)
             for y in range(hh - 1):
-                k = max(0.0, 1 - y / band) ** 1.6
+                k = 1.0 if self.modernized else max(0.0, 1 - y / band) ** 1.6
                 col = [base[i] + (top[i] - base[i]) * k for i in range(3)]
                 rows.append(bytes(fx.solid_rows(hw, 1, col)[0]))
-            rows.append(bytes(fx.solid_rows(hw, 1, fx.rgb(c["border"]))[0]))
+            rows.append(bytes(fx.solid_rows(hw, 1, fx.rgb(hairline))[0]))
             return rows
 
-        lift = (0.05, 0.09) if self.dark else (0.035, 0.06)
+        lift = (0.0, 0.05) if self.modernized else (0.05, 0.09) if self.dark else (0.035, 0.06)
         self._element(style, "Modern.Treeheading.cell", self._picture("heading", hw, hh, heading_rows(lift[0])),
                       [("active", self._picture("heading_active", hw, hh, heading_rows(lift[1])))],
                       border=(0, 0, 0, 1), sticky="nsew", width=8, height=8)
@@ -845,8 +955,8 @@ class Theme:
                 ("Treeheading.image", {"side": "right", "sticky": ""}), ("Treeheading.text", {"sticky": "we"})]})])
 
     def _button_hover(self, widget, entering: bool, event: bool = False) -> None:
-        """Fade a button's hover look in or out (the modern look only; legacy buttons change at once)."""
-        if not self.modern or not isinstance(widget, ttk.Button):
+        """Fade a button's hover look in or out (the modern look and Modernized; legacy buttons change at once)."""
+        if not self.modern_layout or not isinstance(widget, ttk.Button):
             return
         clock = fx.clock_for(self.root)
         if not clock.enabled:
@@ -867,7 +977,8 @@ class Theme:
             return  # already on its way
         try:
             if fade is None:
-                if widget.instate(["disabled"]) or (str(widget.cget("style")) or "TButton") not in FADE_STYLES:
+                style = (str(widget.cget("style")) or "TButton").removeprefix("Card.")  # (a button on a card: cards.py)
+                if widget.instate(["disabled"]) or style not in FADE_STYLES:
                     return  # link buttons and anything unusual change at once, as ttk does it
                 fade = self._fading[key] = [1.0 - target, target]
         except tk.TclError:
@@ -883,7 +994,10 @@ class Theme:
             self._fading.pop(key, None)
             widget.state(FADE_CLEAR)  # its own look again: hovered or not, as ttk says
 
-        clock.tween((self, key), fx.NORMAL if entering else fx.SLOW, step, done, ease=fx.ease_out)
+        if self.modernized:  # (the EG apps': quicker, 83 ms in and 167 out)
+            clock.tween((self, key), motion.FASTER if entering else motion.FAST, step, done, ease=motion.enter)
+        else:
+            clock.tween((self, key), fx.NORMAL if entering else fx.SLOW, step, done, ease=fx.ease_out)
 
     def _settle_buttons(self) -> None:
         """End every button transition at once (before the look changes)."""
@@ -924,11 +1038,11 @@ class Theme:
                     )
                 except tk.TclError:
                     pass
-        if self.modern:
+        if self.modern_layout:
             self._make_ticks(style, size, gap)
         for widget in ("Checkbutton", "Radiobutton"):
             # The modern look's check box draws its tick in (see _tick); its pictures are otherwise the same.
-            prefix = "DSM" if self.modern and widget == "Checkbutton" else "DS"
+            prefix = "DSM" if self.modern_layout and widget == "Checkbutton" else "DS"
             label = (f"{widget}.label", {"side": "left", "sticky": "nswe"})
             if self.access.focus:
                 label = (f"{widget}.focus", {"side": "left", "sticky": "w", "children": [
@@ -983,9 +1097,9 @@ class Theme:
     def _draw_ticks(self) -> None:
         from .images import checkbox_image
 
-        if not self.modern or self._ticks_for == (self.name, self.access):
+        if not self.modern_layout or self._ticks_for == (self.name, self.look, self.shade, self.access):
             return
-        self._ticks_for = (self.name, self.access)
+        self._ticks_for = (self.name, self.look, self.shade, self.access)
         size, gap = self.px(16), self.px(7)
         for img, (tick, fill) in zip(self._tick_pics, self.TICK_STEPS):
             checkbox_image(self.root, size, "check", True, self.c, self.c["bg"], False, gap, img=img, tick=tick,
@@ -1010,7 +1124,7 @@ class Theme:
         self._tick(widget)
 
     def _tick(self, widget) -> None:
-        if not self.modern or not fx.clock_for(self.root).enabled:
+        if not self.modern_layout or not fx.clock_for(self.root).enabled:
             return
         self._draw_ticks()
         states = self._TICK_STATES

@@ -7,7 +7,7 @@ your browser's downloads (see [Downloads from your browser](#downloads-from-your
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/film-still.webp">
-    <img src="docs/film.webp" width="880" alt="A half-minute film of Downstream: pasting a link, which is checked before it starts; the downloads page, with a picture of each download, as a file arrives over eight connections and the next one starts; choosing a stream's quality; hiding your address; and its modern and legacy looks, dark and light.">
+    <img src="docs/film.webp" width="880" alt="A half-minute film of Downstream: pasting a link, which is checked before it starts; the downloads page, with a picture of each download, as a file arrives over eight connections and the next one starts; choosing a stream's quality; hiding your address; and its looks: Modernized in near-black, soft grey and light, then legacy, light and dark.">
   </picture>
   <br>
   <sub>Downstream's own windows, with sample downloads.</sub>
@@ -297,7 +297,7 @@ switch between them.
   page as the Referer. A login saved for the site is used to read its pages. It sees what's in the
   page's HTML: links a page builds with JavaScript can't be found this way.
 
-**Making it your own** (in either look)
+**Making it your own** (in any look)
 - **Colours** (Settings > Appearance): seven sets, Windows' accent colour, or any colour. Text stays readable with every one.
   Notifications keep theirs. The app's icon takes the colours too (unless you turn that off): in the window and on the taskbar,
   in the notification area, on its shortcuts and taskbar pin, in Settings > Apps, and inside Downstream. The program files
@@ -306,6 +306,13 @@ switch between them.
   right-clicking its headings; Site, Category, Queue, Folder and Finished are there to add), which buttons the toolbar has and
   whether they have captions, the sidebar, its categories and numbers, the status bar and what's in it, progress in the
   window's title, what's shown first, and what double-clicking, minimizing and the tray icon do.
+- **The toolbar is one row.** The menus (File, Downloads, View, Tools, Help) are behind the ☰ button at its left; F10, or
+  Alt and a menu's letter (Alt+F, Alt+D, …), opens them too. The buttons have their captions beside their icons. In a
+  window too narrow for them, the captions go, Add URL's last, and each button's tooltip still names it. The search box
+  shows its shortcut, Ctrl+F, at its end, and a button that clears it while something is typed.
+- **Collapsing the sidebar:** the button beside ☰ (or F9, or View > Collapse the sidebar) folds it to a strip of its
+  icons, each named in a tip with its number, and opens it again. Its names fade out before it narrows, and fade in after
+  it widens. It stays as you left it the next time Downstream starts.
 - **Keyboard shortcuts** (Help > Keyboard shortcuts): change any of them, or turn it off.
 - **Notifications** (Settings > General): which corner they appear in, their sounds (Windows', a .wav file, or none, for
   finished and failed downloads each), and none while something is full screen.
@@ -366,79 +373,26 @@ switch between them.
   native speaker's check: corrections are welcome. A language is one file in `downstream/locales`; `python -m tools.strings` lists
   every text and checks a table, and `DOWNSTREAM_LANGUAGE=pseudo` shows the windows in a made-up language. (The log stays English.)
 - Two looks, each in dark or light (or as Windows is), chosen under **View > Theme** or in Settings > Appearance:
-  - **Modern** (the default):
-    - Light in a violet-blue-cyan gradient drifts slowly behind the toolbar, along a bright line
-      that flows faster while something is downloading.
-    - On the downloads page the banner and the sections are raised panels. Light in the gradient drifts across
-      the banner, soft, as if out of focus behind the words: slowly while nothing downloads, and faster the faster
-      the downloads go (on a log scale, so going from 100 KB/s to 1 MB/s shows as plainly as 1 MB/s to 10 MB/s).
-    - The sidebar's highlight glides to the filter you pick, and its gradient flows slowly.
-    - The download list and the details pane stand on the window as raised cards:
-      - Each has rounded corners and a soft shadow, and its edge is lit from above.
-      - A glint of the gradient travels round each card's edge, like the header's line catching the
-        light.
-      - While something is downloading, the whole edge lights up in the gradient, with a soft glow
-        outside it and in. Its colours keep going round, and the glint goes round faster.
-      - With animations off, the glint rests along the top.
-      - The list's headings sit on a slightly raised band with a hairline under it.
-      - A selected download is marked by a small gradient bar at the left end of its row.
-      - The scroll bar appears only when there's something to scroll.
-      - An empty list or details pane shows the logo, faded, above its message; an empty list says what
-        to do, with a button that does it.
-    - It's laid out to Windows' own design guidelines and the accessibility ones (WCAG 2.2 AA): text of at
-      least 12 pixels that holds 4.5:1 against what it stands on, control outlines that hold 3:1, one
-      colour for the main button of each window, and buttons in Windows' order. Settings lists its pages
-      down the side, with a search over them, and every window fits a 1366 x 768 screen.
-    - Menus fade and slide in, and fade out when they close.
-      - Their highlight glides from item to item.
-      - Items reveal the gradient near the pointer, and ripple when pressed.
-      - A submenu's › steps out while the submenu is open.
-      - In the menu bar, the open menu's title is underlined in the gradient, and the underline
-        slides across as you move from menu to menu.
-    - Buttons and the menu bar fade into and out of their hover look.
-    - Buttons reveal the gradient as the pointer approaches. Near a toolbar button, the search
-      box, a sidebar item or a button in the details pane, its edge lights up, brightest where
-      the pointer is closest. On a button itself, a soft glow follows the pointer. The gradient repeats across
-      the window, so each button shows a different part of it. Buttons in dialogs do this too.
-    - Pressing gives feedback straight away:
-      - The button sinks: it tightens a little, darkens, and its label drops a pixel.
-      - Its whole edge flashes, and a ring of light spreads from exactly where you clicked.
-      - On release it springs back.
-      - The action runs a moment later, once the press has shown, so even a slow action, like
-        opening Settings, never leaves a click looking unanswered.
-      - A menu item you choose blinks once while its menu holds still, then the menu fades.
-    - Buttons and controls tell you what's happening:
-      - Click a button that can't be used just now, such as Pause with nothing selected, and it
-        shakes its head and a tip says why.
-      - Shortcuts show on the toolbar: Ctrl+N, Ctrl+B, Ctrl+R, Ctrl+P, Delete and Ctrl+, press the
-        matching toolbar button as if you'd clicked it, or it shakes and says why if it can't be used.
-        Ctrl+F makes the search box flash.
-      - Labels that change, such as Start queue and Stop queue or Pause and Download again, fade
-        from one to the other. A button that needs a different width grows or shrinks smoothly.
-      - Actions that show nothing else, such as copying an address, say so in the status bar for a
-        moment ("✓ Copied the address"). Notifications are kept for news.
-      - In dialogs, the line under the chosen tab glides to the tab you pick, and a tick draws
-        itself into a check box.
-    - Everything moves to one set of timings, so the whole app moves alike.
-    - Movements run at the screen's own pace, up to 120 frames a second, and the drifting light at 60 while
-      something else moves and 30 at rest (less while another window is in use, and not at all unseen). While
-      something moves, Downstream asks Windows for finer timer ticks; it gives them back when the motion stops.
-    - The progress bar eases to each new value, with a light sweeping along it while the
-      download runs.
-    - Buttons, fields and menus have rounded corners, and the title bar takes the window's colour
-      on Windows 11.
-    - A short startup animation plays when Downstream opens; click it or press a key to skip it.
-      It doesn't play when Downstream starts hidden at sign-in.
-    - The moving effects and the startup animation can each be turned off. The look stays; it just
-      holds still.
-  - **Legacy:** the original flat look: square, quiet and still, in its own colours and smaller type. Its windows are
-    laid out as the modern look's are, so everything is in the same place in both.
-  - Switching between looks is instant and keeps your selection, filter and search.
-- Notifications look the same in either look.
+  - **Modernized**, the usual one, in the style of the EG apps: near-black panels, one orange accent with dark ink on it, Segoe
+    UI at 13 px, rounded controls and cards, roomier rows, each group of settings on a card of its own, and the dialogs' buttons
+    on a band at their foot. Its dark windows come in three shades, chosen beside the theme: near-black, black (for OLED
+    screens) or soft grey. The other colour sets replace the orange. It opens with a startup animation of under a second,
+    water pouring into the logo (untick "Play the startup animation" in Settings > General to go without).
+  - **Legacy**, the original flat look: square, quiet and still, in its own colours and type.
+  - In both, Settings lists its pages down the side, with a search over them, and every window fits a 1366 x 768 screen.
+  - Small touches: colours fade, dialogs arrive, rows light up when something happens to them, and the last minute's speed
+    shows as a little graph. They keep to one set of timings and stop when movement is kept to a minimum (Settings >
+    Accessibility).
+  - The modern look (gradients and glow, light drifting behind the downloads page, rounded drawn controls, its glowing
+    startup animation) is retired for now: if it was chosen, Downstream opens in Modernized instead. Its code stays in
+    `downstream/ui/modern.py`, marked deprecated and kept working by the tests; `MODERN_LOOK` in `downstream/config.py`
+    brings it back.
 - The version is at the right end of the status bar. Click it, or use **Help > About**, for
   **Settings > About**: the version, the look in use, the Python and Windows versions, and where
   your settings and log file are kept. **Copy these details** puts all of that on the clipboard
   for a bug report.
+- Settings keeps what you change there until you save it. Close it with its X or Esc after changing something, and it
+  asks whether to save first; Cancel leaves without saving.
 - Dark title bars and sharp text on high-DPI screens. The menus are drawn in the theme's colours
   too, and work like Windows menus: submenus on hover, arrow keys, Enter, Esc and first letters.
 
@@ -482,7 +436,7 @@ Downstream no longer answers it, so that browser keeps its downloads. You can th
 
 ## Accessibility
 
-Settings > Accessibility (or View > Accessibility) has these, for both looks and both themes. They apply at
+Settings > Accessibility (or View > Accessibility) has these, for every look and theme. They apply at
 once.
 
 - **Size of text and buttons:** 100%, 110%, 125% or 150%, as far as your screen has room for every window.
@@ -518,6 +472,8 @@ relies on one. Reading a text field letter by letter isn't supported.
 | Ctrl+Shift+H | History |
 | Ctrl+Up / Ctrl+Down | Move in the queue |
 | Ctrl+F, Ctrl+A, Ctrl+C | Search, select all, copy the address |
+| F9 | Collapse or expand the sidebar |
+| F10 / Alt+F, Alt+D, … | Open the menu / open it at the File menu, the Downloads menu, … |
 | Esc | Close the notifications |
 | Ctrl+, / Ctrl+Q | Settings / quit |
 
@@ -673,7 +629,7 @@ python -m tools.testing
 It runs them all, and the ones that fail once more on their own (a few time animations, which a busy PC can't keep up with). GitHub
 runs the same for every push (`.github/workflows/tests.yml`).
 
-There are 844 tests. Most run against a local test server that imitates difficult servers: no
+There are 858 tests. Most run against a local test server that imitates difficult servers: no
 range support (or a wrong idea of it), no length, dropped connections, a cap on connections, throttling,
 connections that go silent, redirects, `Content-Disposition`, files with no name, and files that change
 between pause and resume. The security tests check:
@@ -693,14 +649,17 @@ Installing, updating and uninstalling are tried in throwaway folders and a throw
 Automatic connections are tried on simulated links of many kinds (fast, slow, noisy, shared, changing, and
 servers that refuse), and the accessibility colours are measured, colour blindness included.
 
-The menu tests open real menus on screen for a moment, to check the keyboard, submenus, clicks
-and where menus open near the screen edge. They run twice: once on the legacy look's menus and once
-on the modern look's. The look tests open the main window for a moment.
-They switch it between the modern and legacy looks and check that nothing is lost and that the
-legacy look's styles come back exactly. They also play the startup animation, and check the
-feedback: disabled buttons saying why, shortcuts pressing their toolbar button, labels fading, tabs
+The menu tests open real menus on screen for a moment, to check the keyboard, submenus, clicks,
+where menus open near the screen edge, and the ☰ menu's Alt keys. They run for each look: Modernized, legacy, and the retired
+modern look. The look tests open the main window for a moment. They check that Downstream offers Modernized and legacy, that a
+saved choice of the modern look opens in Modernized, and Modernized in each of its shades. Its colours are measured like the
+others. The tests turn the retired modern look on for the rest (`tests/__init__.py`), so its code keeps working: they switch
+the window between the looks and check that nothing is lost and that the legacy look's styles come back exactly. They also play the startup animations (Modernized's, which can be skipped, and the modern
+look's), and check the feedback: disabled buttons saying why, shortcuts pressing their toolbar button, labels fading, tabs
 gliding and ticks drawing in, all in the modern look only. And they check that the cards' light goes
-round, lights the whole edge while a download runs, and goes back to the glint when it stops.
+round, lights the whole edge while a download runs, and goes back to the glint when it stops, and that the
+downloads page's panels have it too. In every look, they check the ☰ menu, the sidebar collapsing and expanding (and
+staying so), the search box's ends, and that a narrow window keeps the toolbar in one row.
 
 To try the app against that server by hand, run:
 

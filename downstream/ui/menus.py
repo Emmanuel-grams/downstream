@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from .. import winapi
 from ..i18n import tr
-from . import fx
+from . import fx, motion
 
 said: Callable | None = None  # told of the item that's lit (see reader.py)
 
@@ -33,6 +33,7 @@ OPEN_MS, CLOSE_MS, LIGHT_MS, UNLIGHT_MS, GLIDE_MS = fx.NORMAL, fx.FAST, fx.FAST,
 # Choosing an item: it blinks once while its menu holds, then the menu fades; the item's action runs a
 # frame in, so a slow action can't freeze the blink before it shows.
 BLINK_MS, ACT_AFTER_MS = 170, fx.ACT_AFTER
+RIPPLE_MS = BLINK_MS + CLOSE_MS + 60  # a press's ripple: spread out and faded before the menu has gone
 
 
 class PopupMenu:
@@ -43,7 +44,7 @@ class PopupMenu:
         self.theme = theme
         self.entries: list[dict[str, Any]] = []
         self.on_close: Callable[[], None] | None = None
-        # For owners such as the menu bar: the pointer is over another widget (its Tk path name; return
+        # For owners such as a menu bar: the pointer is over another widget (its Tk path name; return
         # True when that was handled), and Left/Right was pressed with no submenu to open or close.
         self.on_pointer: Callable[[str], bool] | None = None
         self.on_side: Callable[[int], None] | None = None
@@ -66,8 +67,8 @@ class PopupMenu:
         self._add("radio", label, variable=variable, value=value, command=command, accelerator=accelerator,
                   state=state)
 
-    def add_cascade(self, label: str, menu: PopupMenu, state: str = "normal") -> None:
-        self._add("cascade", label, menu=menu, state=state)
+    def add_cascade(self, label: str, menu: PopupMenu, state: str = "normal", accelerator: str = "") -> None:
+        self._add("cascade", label, menu=menu, state=state, accelerator=accelerator)
 
     def add_separator(self) -> None:
         self.entries.append({"type": "separator"})
@@ -89,14 +90,21 @@ class PopupMenu:
     def posted(self) -> bool:
         return self._session is not None
 
-    def popup(self, x: int, y: int, above: int | None = None, select_first: bool = False) -> None:
+    def popup(self, x: int, y: int, above: int | None = None, select_first: bool = False,
+              open_index: int | None = None) -> None:
         """Show the menu with its top-left corner at screen point (x, y), and return at once.
 
         If it doesn't fit below, it opens upwards, ending at `above` (default y). select_first highlights
-        the first item, as when a menu is opened from the keyboard.
+        the first item, as when a menu is opened from the keyboard. open_index opens that item's submenu
+        at once, with its first item highlighted (Alt and a menu's letter, from the ☰ menu).
         """
         self.unpost()
         self._session = _Session(self, x, y, above, select_first)
+        if (open_index is not None and 0 <= open_index < len(self.entries)
+                and self.entries[open_index]["type"] == "cascade" and self._session.levels):
+            root = self._session.levels[0]
+            self._session._set_active(root, open_index)
+            self._session._open_child(root, open_index, select_first=True)
 
     def unpost(self) -> None:
         if self._session is not None:
@@ -169,7 +177,8 @@ class _Session:
     def __init__(self, menu: PopupMenu, x: int, y: int, above: int | None, select_first: bool):
         self.menu = menu
         self.owner = menu.widget.winfo_toplevel()
-        self.smooth = bool(getattr(menu.theme, "modern", False))  # the modern look's transitions
+        self.smooth = bool(getattr(menu.theme, "modern", False))  # the modern look's drawn menus, and their transitions
+        self.moving = True  # (every look: menus fade in as they drop into place, and fade away, unless movement is off)
         self.clock = fx.clock_for(self.owner)
         self.levels: list[_Level] = []
         self.paths: dict[str, tuple[_Level, int]] = {}
@@ -408,13 +417,13 @@ class _Session:
         y = max(top, min(y, bottom - h))
         win.geometry(f"+{x}+{y}")
         level.x, level.y, level.width = x, y, w
-        if self.smooth:
+        if self.smooth or self.moving:
             self._arrive(win, x, y, parent, upward)
 
     def _arrive(self, win: tk.Toplevel, x: int, y: int, parent: _Level | None, upward: bool) -> None:
-        """Fade the menu in while it slides the last few pixels into place: down from the menu bar, up when it
-        opens upwards, sideways out of its parent menu."""
-        shift = self.menu.theme.px(8)
+        """Fade the menu in while it slides the last few pixels into place: down from its button, up when it
+        opens upwards, sideways out of its parent menu. (Modernized and the legacy look: the EG apps' pop-in.)"""
+        shift = self.menu.theme.px(8 if self.smooth else 6)
         if parent is not None:
             x0, y0 = x + (-shift if x >= parent.x else shift), y
         else:
@@ -429,13 +438,16 @@ class _Session:
         except tk.TclError:
             return
         win.geometry(f"+{x0}+{y0}")
-        self.clock.tween(("menu-open", str(win)), OPEN_MS, step, ease=fx.ease_out)
+        if self.smooth:
+            self.clock.tween(("menu-open", str(win)), OPEN_MS, step, ease=fx.ease_out)
+        else:
+            self.clock.tween(("menu-open", str(win)), motion.FAST, step, ease=motion.enter)
 
     def _vanish(self, win: tk.Toplevel, ms: int = CLOSE_MS, hold: float = 0.0) -> None:
         """Close a menu window: in the modern look it fades out first (after staying put for the first
         `hold` part of `ms`). It's out of the session already, so it takes no more clicks or keys meanwhile."""
         self.clock.stop(("menu-open", str(win)))
-        if not self.smooth:
+        if not (self.smooth or self.moving):
             try:
                 win.destroy()
             except tk.TclError:
@@ -465,7 +477,7 @@ class _Session:
             return
         winapi.set_no_activate(win)  # clicks on the menu leave the window it belongs to active
         theme = self.menu.theme
-        if getattr(theme, "modern", False):  # rounded, like the modern look's controls (Windows 11)
+        if getattr(theme, "modern_layout", False):  # rounded, like the controls (Windows 11)
             winapi.set_round_corners(win, small=True)
             winapi.set_window_colors(win, border=theme.c["border"])
         if self.grabbed or win is not self.levels[0].win:
@@ -662,7 +674,7 @@ class _Session:
         if index >= 0 and index in level.lights and _enabled(level.menu.entries[index]):
             # The modern look: a flash of the item's edge and a ripple from where it was pressed.
             level.lights[index].press(self.clock, event.x_root - level.canvas.winfo_rootx(),
-                                      event.y_root - level.canvas.winfo_rooty())
+                                      event.y_root - level.canvas.winfo_rooty(), ms=RIPPLE_MS)
             self._rippled = (level, index)
         if index >= 0 and _enabled(level.menu.entries[index]) and level.menu.entries[index]["type"] == "cascade":
             self._cancel_timer()
@@ -763,7 +775,7 @@ class _Session:
         owner = self.owner
         if self.smooth and self.clock.enabled:
             if index in level.lights and self._rippled != (level, index):  # chosen from the keyboard
-                level.lights[index].press(self.clock)
+                level.lights[index].press(self.clock, ms=RIPPLE_MS - 60)
             self._blink(level, index)
             self.dismiss(hold=BLINK_MS)
             if command is not None:

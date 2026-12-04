@@ -149,7 +149,7 @@ class WindowTests(test_looks.WindowTests):
         app.reader._focus(mock.Mock(widget=w))
 
     def test_the_built_in_voice(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app = self.make(look=look)
                 heard = self.listen(app)
@@ -212,7 +212,7 @@ class WindowTests(test_looks.WindowTests):
 
     @unittest.skipUnless(winapi.IS_WINDOWS, "Windows only")
     def test_windows_is_told(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app = self.make(look=look, screen_reader="on")
                 self.assertTrue(app.reader.on)

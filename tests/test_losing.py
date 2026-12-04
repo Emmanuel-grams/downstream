@@ -1,5 +1,7 @@
-"""Asking before a pause, a stopped queue, quitting or updating loses what a site can't resume."""
+"""Asking before a pause, a stopped queue, quitting or updating loses what a site can't resume; and before Settings,
+closed with its X or Esc, loses what's been changed in it."""
 
+import re
 import unittest
 from tkinter import ttk
 from unittest import mock
@@ -16,7 +18,7 @@ MB = 1024 * 1024
 class LosingTests(_WindowTests):
     """(With WindowTests' ways of opening a window; its own tests aren't run again here.)"""
 
-    def start(self, look="modern", lost=(40 * MB, 0, 0), **settings):
+    def start(self, look="modernized", lost=(40 * MB, 0, 0), **settings):
         """Three downloads that count as running, which would lose this much each."""
         app = self.make(look=look, **settings)
         self.tasks = self.add_tasks(3)
@@ -52,7 +54,7 @@ class LosingTests(_WindowTests):
         self.app.refresh()
 
     def test_pausing(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app = self.start(look)
                 bad, good, other = self.tasks
@@ -159,7 +161,7 @@ class LosingTests(_WindowTests):
         self.assertEqual(self.asked[0][0::2], ("Update and lose progress?", ("Not now", "Update anyway")))
 
     def test_the_question_itself(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             for size in (100, 150):
                 with self.subTest(look=look, size=size):
                     app = self.make(look=look, text_size=size)
@@ -185,6 +187,74 @@ class LosingTests(_WindowTests):
                     d.destroy()
                     app.quit()
                     self.app = None
+
+    def test_settings_closed_with_changes(self):
+        asked, answers = [], []
+
+        class Asked:
+            def __init__(self, master, theme, title, message, kind="info", buttons=(), **kw):
+                asked.append((title, message, buttons))
+
+            def show(self):
+                return answers.pop(0)
+
+        def close(d):  # as its X does
+            d.tk.call(d.tk.call("wm", "protocol", d._w, "WM_DELETE_WINDOW"))
+
+        def esc(d):  # what Esc on the window runs (a key made up for it goes astray while another program has the keyboard)
+            script = d.bind("<Escape>")
+            for code, value in (("%W", d._w), ("%K", "Escape"), ("%A", "{}"), ("%D", "{}"), ("%T", "2")):
+                script = script.replace(code, value)
+            d.tk.eval(re.sub(r"%[#bfhkstwxyENXY]", "0", script))
+
+        real_show = widgets.Dialog.show
+        for look in ("modernized", "legacy"):
+            with self.subTest(look), mock.patch.object(dialogs, "MessageDialog", Asked), \
+                    mock.patch.object(widgets.Dialog, "show", lambda d, focus=None, wait=None: real_show(d, focus, False)):
+                app = self.make(look=look, global_speed_limit=300_000, cap_bytes=50_000_000_000, retry_delay=2.5)
+                sound = app.settings.sound
+                for way in (close, esc):
+                    d = dialogs.SettingsDialog(app)
+                    self.pump(0.1)
+                    way(d)
+                    self.assertFalse(d.winfo_exists(), "nothing changed (sizes and times read as the pages show them)")
+                self.assertEqual(asked, [])
+                d = dialogs.SettingsDialog(app)
+                d.v["sound"].set(not sound)
+                d.v["sound"].set(sound)
+                self.assertFalse(d._changed(), "changed back")
+                d.v["sound"].set(not sound)
+                answers[:] = [2, None, 1]  # Cancel, then Esc on the question: it stays; then Don't save
+                close(d)
+                esc(d)
+                self.assertTrue(d.winfo_exists())
+                close(d)
+                self.assertFalse(d.winfo_exists())
+                self.assertEqual(app.settings.sound, sound)
+                self.assertEqual(asked[0], ("Save your changes?", "You've changed some settings and not saved them yet.",
+                                            ("Save", "Don't save", "Cancel")))
+                self.assertEqual(len(asked), 3)
+                d = dialogs.SettingsDialog(app)
+                d.v["sound"].set(not sound)
+                answers[:] = [0]  # Save
+                esc(d)
+                self.assertFalse(d.winfo_exists())
+                self.assertEqual(app.settings.sound, not sound)
+                d = dialogs.SettingsDialog(app)
+                d.v["sound"].set(sound)
+                d.cancel()  # the Cancel button: a choice already, not asked about
+                self.assertEqual((len(asked), app.settings.sound), (4, not sound))
+                d = dialogs.SettingsDialog(app)
+                d.limit_var.set("fast please")
+                answers[:] = [0]
+                with mock.patch.object(dialogs, "show_message") as said:
+                    close(d)  # Save, but it can't be: why is said, and it stays open
+                self.assertEqual(said.call_args[0][2], "Speed limit")
+                self.assertTrue(d.winfo_exists())
+                d.destroy()
+                app.quit()
+                self.app = None
+                asked.clear()
 
 
 for _name in [n for n in dir(_WindowTests) if n.startswith("test")]:

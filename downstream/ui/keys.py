@@ -28,12 +28,13 @@ ACTIONS: dict[str, tuple[str, str]] = {
     "down": (N_("Move down in the queue"), "Ctrl+Down"),
     "select_all": (N_("Select all"), "Ctrl+A"),
     "search": (N_("Search"), "Ctrl+F"),
+    "sidebar": (N_("Collapse or expand the sidebar"), "F9"),
     "settings": (N_("Settings"), "Ctrl+,"),
     "quit": (N_("Quit"), "Ctrl+Q"),
     "anywhere": (N_("Add the copied link, from any program"), ""),
 }
 FIXED = [("Esc", N_("Close the notifications"))]
-ANYWHERE = {"add", "batch", "grab", "search", "settings", "quit", "history"}  # also while something is typed in a field
+ANYWHERE = {"add", "batch", "grab", "search", "settings", "quit", "history", "sidebar"}  # also while something is typed in a field
 
 _TK = {"Enter": "Return", "Esc": "Escape", ",": "comma", ".": "period", "-": "minus", "=": "equal", "/": "slash",
        ";": "semicolon", "[": "bracketleft", "]": "bracketright", "PageUp": "Prior", "PageDown": "Next", "Space": "space",

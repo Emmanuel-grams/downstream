@@ -124,6 +124,7 @@ def checkbox_image(master, size: int, kind: str, checked: bool, colors: dict, bg
     pad = s * 0.06
     border = max(1.0, s * 0.075)
     accent = colors["faint"] if disabled else colors["accent"]
+    ink = "#ffffff" if disabled else colors.get("accent_text", "#ffffff")  # the tick's (dark on Modernized's orange)
     edge = colors.get("outline", colors["border"]) if not disabled else colors["surface2"]
     field = colors["field"]
     if fill < 1.0:
@@ -153,7 +154,7 @@ def checkbox_image(master, size: int, kind: str, checked: bool, colors: dict, bg
                 d = part(x, y, a, a_end)
                 if v > 0:
                     d = min(d, part(x, y, b, b_end))
-                return "#ffffff" if d <= s * 0.07 else accent
+                return ink if d <= s * 0.07 else accent
             inner = _rounded_rect(x, y, pad + border, pad + border, s - pad - border, s - pad - border, s * 0.14)
             return field if inner else edge
     else:
@@ -166,7 +167,7 @@ def checkbox_image(master, size: int, kind: str, checked: bool, colors: dict, bg
                 return None
             if checked:
                 if d <= R * 0.38:
-                    return "#ffffff"
+                    return ink
                 return accent
             return field if d <= R - border else edge
 

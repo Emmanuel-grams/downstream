@@ -1,5 +1,8 @@
 """The modern look's own widgets.
 
+Deprecated: the modern look is retired for now (config.MODERN_LOOK), so none of these widgets is shown while Downstream
+runs; the tests keep them working.
+
 AuroraHeader     the toolbar, over a slowly drifting glow, with a bright line along its foot that flows
                  faster while downloads run.
 ModernSidebar    the filters; a gradient highlight glides to the one you pick.
@@ -109,9 +112,20 @@ def tile_image(master, size: int, radius: float, gradient: fx.Gradient) -> tk.Ph
     return fx.photo(master, size, size, rows)
 
 
+_logo_rows: dict[tuple, bytes] = {}  # (the logo's pictures already worked out: the About page, the empty list...)
+
+
 def logo_image(master, size: int, part: str = "all", alpha: float = 1.0, stops=None) -> tk.PhotoImage:
-    """The logo (or its "shaft" or "planes", for the startup animation), on nothing. stops: its colours (Theme.logo_stops)."""
-    return fx.photo(master, size, size, logo.rgba_rows(size, part, alpha=alpha, stops=stops))
+    """The logo (or one of its layers, logo.PARTS, for the startup animation), on nothing. stops: its colours
+    (Theme.logo_stops)."""
+    key = (size, part, alpha, repr(stops))
+    data = _logo_rows.get(key)
+    if data is None:
+        data = fx.png(size, size, logo.rgba_rows(size, part, alpha=alpha, stops=stops))
+        while len(_logo_rows) >= 8:
+            _logo_rows.pop(next(iter(_logo_rows)))
+        _logo_rows[key] = data
+    return tk.PhotoImage(master=master, data=data, format="png")
 
 
 def quiet_logo(master, theme: Theme, size: int) -> tk.PhotoImage:
@@ -357,9 +371,9 @@ class RevealLight:
         self.canvas.itemconfigure(self.ring_item, state="normal")
         self.lit = True
 
-    def press(self, clock: fx.Clock, x: float | None = None, y: float | None = None) -> None:
+    def press(self, clock: fx.Clock, x: float | None = None, y: float | None = None, ms: int | None = None) -> None:
         """A press at (x, y) on the canvas (the middle if not given, as for a key): the edge flashes and a
-        ripple spreads from there."""
+        ripple spreads from there. `ms`: how long the ripple takes, if not RIPPLE_MS (a menu's item: before it goes)."""
         if self.box is None or not self.enabled or not clock.enabled or not self.theme.modern:
             return
         x0, y0, x1, y1 = self.box
@@ -383,8 +397,8 @@ class RevealLight:
         def ripple(t):
             self._paint_ripple(cx, cy, reach * fx.ease_out(t), (1 - t) ** 1.4)
 
-        clock.tween((self, "flash"), self.FLASH_MS, flash, flash_done, ease=fx.ease_out)
-        clock.tween((self, "ripple"), self.RIPPLE_MS, ripple,
+        clock.tween((self, "flash"), min(self.FLASH_MS, ms or self.FLASH_MS), flash, flash_done, ease=fx.ease_out)
+        clock.tween((self, "ripple"), ms or self.RIPPLE_MS, ripple,
                     lambda: self.canvas.itemconfigure(self.ripple_item, state="hidden"), ease=fx.linear)
 
     def _paint_ripple(self, cx: float, cy: float, radius: float, strength: float) -> None:
@@ -447,13 +461,12 @@ class RevealLight:
 class Reveal:
     """Follows the pointer over a window and lights the edges of the buttons near it (see RevealLight).
 
-    Only in the modern look, and only with animations on. It redraws at most 125 times a second, and only
-    while the pointer moves; when the pointer leaves the window, the light fades away.
+    Only in the modern look, and only with animations on. It redraws once a frame at most (on the clock, with whatever
+    else moves), and only while the pointer moves; when the pointer leaves the window, the light fades away.
     """
 
     REACH = 80  # px: how far from the pointer an edge lights up
     PERIOD = 380  # px: the gradient comes round again this far across the window
-    FRAME = 0.008
 
     def __init__(self, top: tk.Misc, theme: Theme, clock: fx.Clock, reach: int | None = None):
         self.top, self.theme, self.clock = top, theme, clock
@@ -496,10 +509,8 @@ class Reveal:
         self._request()
 
     def _request(self) -> None:
-        if self._after is not None:
-            return
-        wait = max(0, int((self.FRAME - (time.perf_counter() - self._last)) * 1000))
-        self._after = self.top.after(wait, self.redraw)
+        """Drawn in the next frame, with whatever else moves then (the pointer moves far more often than that)."""
+        self.clock.soon((self, "redraw"), self.redraw)
 
     def redraw(self) -> None:
         self._after = None
@@ -545,8 +556,8 @@ class Reveal:
 
 
 class HeaderButton:
-    """A toolbar button drawn on the header: an icon over a caption, with a glassy highlight that fades in
-    under the pointer. It answers the same calls as widgets.ToolButton."""
+    """A toolbar button drawn on the header: an icon with its caption beside it (or the icon alone), with a glassy
+    highlight that fades in under the pointer. It answers the same calls as widgets.ToolButton."""
 
     def __init__(self, header: AuroraHeader, key: str, glyph: str, text: str, command: Callable, tip: str,
                  primary: bool = False):
@@ -555,6 +566,8 @@ class HeaderButton:
         self.primary = primary  # the toolbar's main button: filled in the accent colour
         self.why: str | Callable[[], str] | None = None  # why it's disabled, said when it's clicked anyway
         self.enabled = True
+        self.held = False  # lit while the menu it opened is open
+        self.compact = False  # its caption left out, for room (a narrow window)
         self.glow = 0.0  # 0 → 1 as the highlight fades in
         self.down = 0.0  # 0 → 1 as it's pressed in
         self.shift = 0.0  # px sideways, while it shakes its head
@@ -562,15 +575,15 @@ class HeaderButton:
         self.rise = 0.0  # px up or down, as they change
         self.swapping = False  # the old icon and caption are fading out
         self.box = (0, 0, 0, 0)
-        self.spots = (0.0, 0.0, 0.0)  # where its icon and caption sit: x, icon y, caption y
+        self.spots = (0.0, 0.0, 0.0)  # where its icon and caption sit: icon x, caption x, their y
         self.pill = header.create_image(0, 0, anchor="nw", state="hidden")
         self.light = RevealLight(header, header.theme)  # (made here: drawn over the pill, under the text)
         if header.reveal is not None:
             header.reveal.add(self.light)
         icon = header.theme.glyph(glyph)
         self.wanted = (icon, text)  # the icon and caption it's changing to
-        self.icon = header.create_text(0, 0, text=icon, font=header.theme.fonts["icon"])
-        self.caption = header.create_text(0, 0, text=text, font=header.theme.fonts["small"])
+        self.icon = header.create_text(0, 0, text=icon, font=header.theme.fonts["icon_small"])
+        self.caption = header.create_text(0, 0, text=text, font=header.theme.fonts["base"], anchor="w")
 
     def set_enabled(self, enabled: bool) -> None:
         if enabled != self.enabled:
@@ -587,20 +600,27 @@ class HeaderButton:
             self.wanted = wanted
             self.header.swap(self)
 
+    def set_held(self, held: bool) -> None:
+        self.header.hold(self, held)
+
 
 class AuroraHeader(tk.Canvas):
     """The toolbar band: light in the theme's gradient rises from a bright line along the bottom and drifts
-    slowly sideways. While downloads run, the line flows faster."""
+    slowly sideways. While downloads run, the line flows faster.
 
-    HEIGHT = 66
+    One row: the ☰ menu and the sidebar's button, the toolbar's buttons with their captions beside their icons, and the
+    search box at the right. Where a narrow window leaves too little room, the captions go (all but the main button's
+    first), and the tooltips still name each button."""
+
+    HEIGHT = 52
+    BUTTON = 36  # the buttons' and the search box's height
+    SEARCH_WIDTH, SEARCH_LEAST = 300, 170  # the search box's width, and how narrow it can get before the captions go
     # Speeds in pixels a second, (idle, downloading): the glow's drift and the line's flow.
     DRIFT = (22.54, 48.3)
     FLOW = (41.86, 193.2)
 
     def __init__(self, master, theme: Theme, clock: fx.Clock, reveal: Reveal | None = None, captions: bool = True):
         self.captions = captions
-        if not captions:
-            self.HEIGHT = 50
         super().__init__(master, height=theme.px(self.HEIGHT), highlightthickness=0, bd=0, bg=theme.c["bg"])
         self.theme, self.clock, self.reveal = theme, clock, reveal
         self.items: list[HeaderButton | None] = []  # None marks a separator
@@ -671,38 +691,54 @@ class AuroraHeader(tk.Canvas):
         width, height = self.winfo_width(), self.winfo_height()
         if height <= 1:
             height = px(self.HEIGHT)
-        top = px(5)
-        bh = height - self.line_height - px(10)
+        bh = px(self.BUTTON)
+        top = (height - self.line_height - bh) // 2
+        icon_w, gap = px(16), px(2)
+
+        def widths(level: int) -> list[int]:
+            """0: every caption shown; 1: only the main button's; 2: none."""
+            out = []
+            for item in self.items:
+                if item is None:
+                    out.append(px(14))
+                    continue
+                shown = bool(item.text) and (level == 0 or (level == 1 and item.primary))
+                out.append(px(12) + icon_w + px(8) + f["base"].measure(item.text) + px(14) if shown else bh)
+            return out
+
+        room = width - px(8) - gap * len(self.items) - px(14) - px(self.SEARCH_LEAST) - px(10)
+        for level in (0, 1, 2):
+            sizes = widths(level)
+            if width <= 1 or sum(sizes) <= room:
+                break
         x = px(8)
         seps = iter(self._separators)
-        for item in self.items:
+        for item, w in zip(self.items, sizes):
             if item is None:
                 line = next(seps)
-                self.coords(line, x + px(7), top + px(12), x + px(7), top + bh - px(12))
-                x += px(14)
+                self.coords(line, x + px(7), top + px(9), x + px(7), top + bh - px(9))
+                x += w
                 continue
-            w = max(f["small"].measure(item.text), f["icon"].measure("")) + px(24)
+            item.compact = bool(item.text) and w == bh
             item.box = (x, top, x + w, top + bh)
-            item.spots = (x + w / 2, top + bh * (0.40 if self.captions else 0.5), top + bh * 0.77)
+            alone = item.compact or not item.text
+            item.spots = (x + w / 2 if alone else x + px(12) + icon_w / 2, x + px(12) + icon_w + px(8), top + bh / 2)
             self.coords(item.pill, x, top)
             item.light.place((x, top, x + w, top + bh), px(9))
             self._ensure_pills(w, bh, item.primary)
             self.paint(item)
-            x += w + px(2)
+            x += w + gap
         if self._search is not None and width > 1:
             frame, pill, win = self._search
-            if frame.winfo_reqwidth() <= 1:  # (not laid out yet: doing that again at every step of a resize is slow)
-                frame.update_idletasks()
-            fw, fh = frame.winfo_reqwidth(), frame.winfo_reqheight()
-            pw, ph = fw + 2 * px(10), fh + 2 * px(3)
-            room = width - px(14) - x - px(6)  # (narrower where the buttons leave less)
-            pw = min(pw, max(px(90), room))
-            self.itemconfigure(win, width=pw - 2 * px(10))
+            pw, ph = px(self.SEARCH_WIDTH), bh
+            room = width - px(14) - x - px(10)  # (narrower where the buttons leave less)
+            pw = min(pw, max(px(self.SEARCH_LEAST), room))
+            self.itemconfigure(win, width=pw - 2 * px(10), height=ph - 2 * px(2))
             self._make_search_pics(pw, ph)
             sx = width - px(14) - pw
-            sy = top + (bh - ph) // 2
+            sy = top
             self.coords(pill, sx, sy)
-            self.coords(win, sx + px(10), sy + px(3))
+            self.coords(win, sx + px(10), sy + px(2))
             self.itemconfigure(pill, image=self._search_pics[self._search_focus])
             self.search_light.place((sx, sy, sx + pw, sy + ph), px(9))
 
@@ -753,17 +789,17 @@ class AuroraHeader(tk.Canvas):
             caption = fx.mix(c["muted"], c["text"], max(b.glow, b.down))
             if b.primary:
                 icon = caption = c["accent_text"]
-        cx, iy, cy = b.spots
+        ix, tx, my = b.spots
         if b.shown < 1.0:  # changing: faded towards whatever is behind it
-            icon = fx.mix(self._behind(cx, iy), icon, b.shown)
-            caption = fx.mix(self._behind(cx, cy), caption, b.shown)
+            icon = fx.mix(self._behind(ix, my), icon, b.shown)
+            caption = fx.mix(self._behind(tx, my), caption, b.shown)
         state = "normal" if b.shown > 0.04 else "hidden"
         self.itemconfigure(b.icon, fill=icon, state=state)
-        self.itemconfigure(b.caption, fill=caption, state=state)
+        self.itemconfigure(b.caption, fill=caption, state="hidden" if b.compact else state)
         sink = round(b.down * self.theme.px(1))  # pressed in: the icon and caption go down a pixel
         dx, dy = round(b.shift), sink + round(b.rise)
-        self.coords(b.icon, cx + dx, iy + dy)
-        self.coords(b.caption, cx + dx, cy + dy)
+        self.coords(b.icon, ix + dx, my + dy)
+        self.coords(b.caption, tx + dx, my + dy)
         pics = self._pills.get((x1 - x0, y1 - b.box[1], b.primary))
         if b.primary and pics and b.enabled:
             at = 5 if b.down > 0.66 else 4 if b.down > 0.2 else min(3, int(b.glow * 3.999))
@@ -842,6 +878,16 @@ class AuroraHeader(tk.Canvas):
 
         self.clock.tween(key, max(1, fx.FAST * start), out, gone, ease=fx.linear)
 
+    def hold(self, b: HeaderButton, held: bool) -> None:
+        """Keep a button lit while the menu it opened is open (the ☰ button)."""
+        if held == b.held:
+            return
+        b.held = held
+        if held:
+            self._fade(b, 1.0, fx.FAST)
+        elif b is not self._over:
+            self._fade(b, 0.0, fx.SLOW)
+
     def refuse(self, b: HeaderButton) -> None:
         """A disabled button, clicked: it shakes its head, and says why it can't be used just now."""
         amp = self.theme.px(3)
@@ -905,7 +951,7 @@ class AuroraHeader(tk.Canvas):
         self.itemconfigure(self._line_item, image=self._line)
         self._drawn = None
         self._place_strips()
-        if self.clock.loop(self, self._frame, fps=60):
+        if self.clock.loop(self, self._frame, fps=60, widget=self):
             self._last = None
 
     def _place_strips(self) -> None:
@@ -952,7 +998,7 @@ class AuroraHeader(tk.Canvas):
         if b is self._over:
             return
         old, self._over = self._over, b
-        if old is not None and old.enabled:
+        if old is not None and old.enabled and not old.held:
             self._fade(old, 0.0, fx.SLOW)
         self._tip.hide()
         if b is not None:
@@ -967,7 +1013,7 @@ class AuroraHeader(tk.Canvas):
         self._tip.hide()
         if self._over is not None:
             old, self._over = self._over, None
-            if old.enabled:
+            if old.enabled and not old.held:
                 self._fade(old, 0.0, fx.SLOW)
         self.configure(cursor="")
 
@@ -1010,20 +1056,25 @@ class _SideEntry:
     """One filter in the sidebar (the same calls as widgets.SidebarItem)."""
 
     def __init__(self, bar: ModernSidebar, key: str, glyph: str, text: str, y: int):
-        self.bar, self.key, self.y = bar, key, y
+        self.bar, self.key, self.y, self.text = bar, key, y, text
         self.selected = False
+        self.n = 0
         x0 = bar.inset
         h = bar.item_height
         f = bar.theme.fonts
         px = bar.theme.px
         self.light = RevealLight(bar, bar.theme)  # over the highlights, under the text
-        self.light.place((x0, y, bar.right, y + h), px(10))
+        self.light.place((x0, y, bar.right, y + h), bar.radius)
         if bar.reveal is not None:
             bar.reveal.add(self.light)
-        self.icon = bar.create_text(x0 + px(16), y + h / 2, text=bar.theme.glyph(glyph), font=f["icon_small"],
-                                    anchor="w")
-        self.label = bar.create_text(x0 + px(40), y + h / 2, text=text, font=f["base"], anchor="w")
-        self.count = bar.create_text(bar.right - px(12), y + h / 2, text="", font=f["small"], anchor="e")
+        named = "hidden" if bar.folded else "normal"  # folded: the icon alone, its name in a tip
+        if bar.folded:
+            self.icon = bar.create_text((x0 + bar.right) / 2, y + h / 2, text=bar.theme.glyph(glyph), font=f["icon_small"])
+        else:
+            self.icon = bar.create_text(x0 + px(16), y + h / 2, text=bar.theme.glyph(glyph), font=f["icon_small"],
+                                        anchor="w")
+        self.label = bar.create_text(x0 + px(40), y + h / 2, text=text, font=f["base"], anchor="w", state=named)
+        self.count = bar.create_text(bar.right - px(12), y + h / 2, text="", font=f["small"], anchor="e", state=named)
         self.lit = 0.0  # 1 when the highlight is under it
         self.dipped = False  # pressed: its text a pixel lower
 
@@ -1032,41 +1083,55 @@ class _SideEntry:
             self.bar.select(self.key)
 
     def set_count(self, n: int) -> None:
+        self.n = n
         text = str(n) if n else ""
         if self.bar.itemcget(self.count, "text") != text:
             self.bar.itemconfigure(self.count, text=text)
 
+    def said(self) -> str:
+        """Its name, and how many there are (the folded sidebar's tip)."""
+        return f"{self.text} ({self.n})" if self.n else self.text
+
 
 class ModernSidebar(tk.Canvas):
-    """The filters, drawn on a canvas so the highlight can glide from one to the next. The highlight's
-    gradient flows slowly through it."""
+    """The filters, drawn on a canvas so the highlight can glide from one to the next.
+
+    The chosen one sits on a soft wash of the theme's gradient, which flows slowly, with a bright mark at its left end
+    and a little light round the mark (as Windows marks the page that's open). Folded, the sidebar is a narrow strip of
+    the icons alone, at the same heights, each named in a tip beside it."""
 
     FLOW_PERIOD = 4.0  # seconds for the highlight's gradient to come round again
     FLOW_FRAMES = 96  # pictures in that time (drawn as first needed, then reused): 24 a second
     GLIDE_MS = 340
+    WIDTH, FOLDED = 206, 56
 
     def __init__(self, master, theme: Theme, clock: fx.Clock, sections: list[tuple[str, list[tuple[str, str, str]]]],
-                 on_select: Callable[[str], None], width: int, reveal: Reveal | None = None, item_height: int = 34):
+                 on_select: Callable[[str], None], width: int, reveal: Reveal | None = None, item_height: int = 34,
+                 folded: bool = False):
         super().__init__(master, width=width, highlightthickness=0, bd=0, bg=theme.c["surface"])
         self.theme, self.clock, self.on_select, self.reveal = theme, clock, on_select, reveal
+        self.folded = folded
         px, c, f = theme.px, theme.c, theme.fonts
-        self.inset, self.right = px(10), width - px(10)
+        self.inset = px(8) if folded else px(10)
+        self.right = width - self.inset
+        self.radius = px(8)
         self.item_height = px(item_height)
         self.entries: list[_SideEntry] = []
         self.items: dict[str, _SideEntry] = {}
         self.current: str | None = None
+        self.shown = 1.0  # how much the names, numbers and headings show (they fade as it folds and unfolds)
         self._hover: _SideEntry | None = None
         self._sel_y: float | None = None
+        self._tip = _Tip(self, theme)
+        self._tip_for: _SideEntry | None = None
         w, h = self.right - self.inset, self.item_height
-        r = px(10)
+        r = self.radius
         # Pictures first, so the text is drawn over them.
         self._hover_pics = [fx.rounded_image(self, w, h, r, c["hover"], fill_alpha=a) for a in (0.4, 0.75, 1.0)]
         self._hover_item = self.create_image(self.inset, 0, anchor="nw", state="hidden")
-        g = px(14)
-        self._glow = fx.photo(self, w + 2 * g, h + 2 * g, fx.glow_rows(w + 2 * g, h + 2 * g, c["grad_b"],
-                                                                      0.32 if theme.dark else 0.22, power=1.6))
-        self._glow_item = self.create_image(self.inset - g, 0, anchor="nw", image=self._glow, state="hidden")
-        # The highlight: violet, blue and a little cyan, kept dark enough for white text, flowing round.
+        # The chosen one's wash: violet, blue and a little cyan, flowing round, faint enough for the text to stay
+        # plain text colour.
+        self._soft = 0.26 if theme.dark else 0.16
         self._flow = fx.Gradient([c["grad_a"], c["grad_b"], fx.mix(c["grad_b"], c["grad_c"], 0.45)], cyclic=True)
         self._pill_size = (w, h)
         shape = fx.rounded_rows(w, h, r, "#000000")
@@ -1074,12 +1139,29 @@ class ModernSidebar(tk.Canvas):
         self._pill_frames: list[tk.PhotoImage | None] = [None] * self.FLOW_FRAMES
         self._pill_index = 0
         self._pill_item = self.create_image(self.inset, 0, anchor="nw", image=self._pill_frame(0), state="hidden")
+        # Its mark, and the light round the mark.
+        mw, mh, g = max(2, px(3)), px(16), px(8)
+        self._mark_size, self._mark_reach = (mw, mh), g
+        mark = fx.mix(c["grad_a"], c["grad_b"], 0.5)
+        self._mark_glow = fx.photo(self, mw + 2 * g, mh + 2 * g, fx.glow_rows(
+            mw + 2 * g, mh + 2 * g, fx.lighten(mark, 0.1) if theme.dark else mark, 0.55 if theme.dark else 0.35, power=1.5))
+        self._mark_glow_item = self.create_image(0, 0, anchor="nw", image=self._mark_glow, state="hidden")
+        self._mark = fx.rounded_image(self, mw, mh, mw / 2, fx.lighten(mark, 0.18) if theme.dark else mark)
+        self._mark_item = self.create_image(0, 0, anchor="nw", image=self._mark, state="hidden")
+        self._headings: list[int] = []
         y = 0
-        for title, rows in sections:
+        for n, (title, rows) in enumerate(sections):
             y += px(14)
             if title:
-                self.create_text(px(18), y, text=title, font=f["small_bold"], fill=c["muted"], anchor="nw")
-                y += f["small_bold"].metrics("linespace") + px(6)
+                tall = f["small_bold"].metrics("linespace")
+                if not folded:
+                    self._headings.append(self.create_text(self.inset + px(14), y, text=title, font=f["small_bold"],
+                                                           fill=c["muted"], anchor="nw"))
+                elif n:  # folded: a short line between the sections, where their headings were
+                    mid = y + tall // 2
+                    self._headings.append(self.create_line(self.inset + px(10), mid, self.right - px(10), mid,
+                                                           fill=c["border"]))
+                y += tall + px(6)
             for key, glyph, text in rows:
                 entry = _SideEntry(self, key, glyph, text, y)
                 self.entries.append(entry)
@@ -1092,36 +1174,39 @@ class ModernSidebar(tk.Canvas):
         self.configure(scrollregion=(0, 0, width, self.content_height), yscrollincrement=px(12))
         self.bind("<MouseWheel>", self._wheel)
         self.bind("<Motion>", self._motion)
-        self.bind("<Leave>", lambda e: self._set_hover(None))
+        self.bind("<Leave>", lambda e: (self._set_hover(None), self._show_tip(None)))
         self.bind("<Button-1>", self._click)
         self.bind("<Destroy>", self._destroyed)
-        self.clock.loop((self, "flow"), self._flow_frame, fps=24)
+        self.clock.loop((self, "flow"), self._flow_frame, fps=24, widget=self)
 
     def _wheel(self, event) -> None:
         if self.content_height > self.winfo_height():
             self.yview_scroll(-3 if event.delta > 0 else 3, "units")
             self._set_hover(self._entry_at(self.canvasy(event.y)))
+            self._show_tip(None)
 
     def _destroyed(self, event) -> None:
         if event.widget is self:
             for job in ("glide", "flow", "hover"):
                 self.clock.stop((self, job))
+            self._tip.hide()
 
     def _pill_frame(self, index: int) -> tk.PhotoImage:
-        """Picture `index` of the flowing highlight: its gradient moved on by index/FLOW_FRAMES of a turn."""
+        """Picture `index` of the flowing wash: its gradient moved on by index/FLOW_FRAMES of a turn."""
         img = self._pill_frames[index]
         if img is None:
             w, h = self._pill_size
             phase = index / self.FLOW_FRAMES
+            alpha = round(255 * self._soft)
             row = bytearray()
             for x in range(w):
                 col = self._flow.rgb_at(phase + x / (2.2 * w))  # the pill shows under half the loop at once
-                row.extend((int(col[0]), int(col[1]), int(col[2]), 255))
+                row.extend((int(col[0]), int(col[1]), int(col[2]), alpha))
             rows = []
             for edges in self._pill_edges:
                 r = bytearray(row)
                 for x, a in edges:
-                    r[4 * x + 3] = a
+                    r[4 * x + 3] = a * alpha // 255
                 rows.append(r)
             img = self._pill_frames[index] = fx.photo(self, w, h, rows)
         return img
@@ -1136,12 +1221,26 @@ class ModernSidebar(tk.Canvas):
 
     def _paint(self, e: _SideEntry) -> None:
         c = self.theme.c
-        t = e.lit
+        t, shown = e.lit, self.shown
         hovered = e is self._hover
-        self.itemconfigure(e.icon, fill=fx.mix(c["text"] if hovered else c["muted"], "#ffffff", t))
-        self.itemconfigure(e.label, fill=fx.mix(c["text"], "#ffffff", t),
-                           font=self.theme.fonts["bold" if t > 0.5 else "base"])
-        self.itemconfigure(e.count, fill=fx.mix(c["muted"], "#e8ebff", t))
+        bg = c["surface"]
+        self.itemconfigure(e.icon, fill=fx.mix(c["text"] if hovered else c["muted"], c.get("link", c["accent"]), t))
+        label = c["text"]
+        count = fx.mix(c["muted"], c["text"], t)
+        if shown < 1:
+            label, count = fx.mix(bg, label, shown), fx.mix(bg, count, shown)
+        self.itemconfigure(e.label, fill=label, font=self.theme.fonts["bold" if t > 0.5 else "base"])
+        self.itemconfigure(e.count, fill=count)
+
+    def set_shown(self, shown: float) -> None:
+        """Fade the names, numbers and headings in or out (as the sidebar unfolds and folds)."""
+        self.shown = shown
+        c = self.theme.c
+        for item in self._headings:
+            if self.type(item) == "text":
+                self.itemconfigure(item, fill=fx.mix(c["surface"], c["muted"], shown))
+        for e in self.entries:
+            self._paint(e)
 
     def select(self, key: str) -> None:
         entry = self.items.get(key)
@@ -1154,11 +1253,10 @@ class ModernSidebar(tk.Canvas):
             if e is entry:
                 e.light.clear()
         target = entry.y
-        g = self.theme.px(14)
         if self._sel_y is None or old is None:
             self._sel_y = target
             entry.lit = 1.0
-            self._place_pill(target, g)
+            self._place_pill(target)
             for e in self.entries:
                 if e is not entry:
                     e.lit = 0.0
@@ -1173,7 +1271,7 @@ class ModernSidebar(tk.Canvas):
 
         def step(t):
             self._sel_y = start + (target - start) * t
-            self._place_pill(self._sel_y, g)
+            self._place_pill(self._sel_y)
             for e in fading:
                 e.lit = from_lit[e] * (1 - t)
                 self._paint(e)
@@ -1183,11 +1281,16 @@ class ModernSidebar(tk.Canvas):
         # Eased in and out (not a fast start): smooth from the first frame, settling gently.
         self.clock.tween((self, "glide"), self.GLIDE_MS, step, ease=fx.glide)
 
-    def _place_pill(self, y: float, g: int) -> None:
-        self.coords(self._pill_item, self.inset, round(y))
-        self.coords(self._glow_item, self.inset - g, round(y) - g)
-        self.itemconfigure(self._pill_item, state="normal")
-        self.itemconfigure(self._glow_item, state="normal")
+    def _place_pill(self, y: float) -> None:
+        y = round(y)
+        mw, mh = self._mark_size
+        mx, my = self.inset + self.theme.px(3), y + (self.item_height - mh) // 2
+        g = self._mark_reach
+        self.coords(self._pill_item, self.inset, y)
+        self.coords(self._mark_item, mx, my)
+        self.coords(self._mark_glow_item, mx - g, my - g)
+        for item in (self._pill_item, self._mark_glow_item, self._mark_item):
+            self.itemconfigure(item, state="normal")
 
     def _entry_at(self, y: int) -> _SideEntry | None:
         for e in self.entries:
@@ -1217,14 +1320,30 @@ class ModernSidebar(tk.Canvas):
 
         self.clock.tween((self, "hover"), fx.NORMAL, step, ease=fx.linear)
 
+    def _show_tip(self, entry: _SideEntry | None) -> None:
+        """Folded: the name (and number) of the one under the pointer, beside it."""
+        if not self.folded or entry is self._tip_for:
+            return
+        self._tip_for = entry
+        if entry is None:
+            self._tip.hide()
+            return
+        top = self.winfo_rooty() + round(entry.y - self.canvasy(0))
+        self._tip.schedule(entry.said(), self.winfo_rootx() + self.winfo_width() + self.theme.px(6),
+                           top + self.item_height // 2 - self.theme.px(13), delay=300)
+
     def _motion(self, event) -> None:
-        self._set_hover(self._entry_at(self.canvasy(event.y)))  # (canvasy: where it is, scrolled or not)
+        entry = self._entry_at(self.canvasy(event.y))  # (canvasy: where it is, scrolled or not)
+        self._set_hover(entry)
+        self._show_tip(entry)
 
     def _click(self, event) -> None:
         x, y = self.canvasx(event.x), self.canvasy(event.y)
         entry = self._entry_at(y)
         if entry is None:
             return
+        self._show_tip(None)
+        self._tip_for = entry  # (no tip again until the pointer moves to another)
         if entry.key != self.current:
             entry.light.press(self.clock, x, y)  # a flash of its edge and a ripple from the click
             self._dip(entry, True)
@@ -1615,7 +1734,7 @@ class GradientBar(tk.Canvas):
             if state == "active":
                 self._sweep = None
                 self._last = None
-                self.clock.loop((self, "sweep"), self._sweep_frame, fps=60)
+                self.clock.loop((self, "sweep"), self._sweep_frame, fps=60, widget=self)
             else:
                 self.clock.stop((self, "sweep"))
                 self._sweep = None
@@ -1788,20 +1907,20 @@ class GradientLine(tk.Canvas):
         self.itemconfigure(self._item, image=self._img)
 
 
-class Card(tk.Canvas):
-    """A raised panel: a rounded surface standing on the window's backdrop, with a soft shadow under it and
-    its edge lit from above. A glint of the gradient travels round its edge, like the header's line catching
-    the light; while downloads run (light()), the whole edge lights up in the gradient, glowing a little
-    outside and in, and its colours keep going round. What goes on the card goes in .inner, a frame in the
-    surface colour laid inside its edge.
+class EdgeLight:
+    """The light going round a raised panel's edge: a glint of the gradient travels round it, like the header's line
+    catching the light; while downloads run (light()), the whole edge lights up in the gradient, glowing a little
+    outside and in, and its colours keep going round. With animations off, the glint rests a third of the way along the
+    top. A Card has it, and so do the downloads page's panels (PanelLight).
 
-    The card is drawn from one small picture, cut in nine: the corners as they are, the edges stretched
-    (copies Tk makes, so resizing costs next to nothing), the middle a plain rectangle.
+    What has it sets .theme, .clock, .radius and .margins as the panel's picture has them (raised.Raised), ._tile_rows,
+    that picture (Raised.tile_rows()), and .inset, how far inside the edge what's on the panel starts (the glow inside
+    stays short of it); then calls _init_light(), and _place_light() with where the panel's edges are, whenever that
+    changes.
 
-    The light is drawn once per size, along four ribbons as long as the way round (one for each side, the
-    right way round for it). Each frame then copies each side's stretch of its ribbon into place, which Tk
-    does in C, and works out only the four small corners afresh. With animations off, the glint rests a
-    third of the way along the top."""
+    The light is drawn once per size, along four ribbons as long as the way round (one for each side, the right way round
+    for it). Each frame then copies each side's stretch of its ribbon into place, and works out only the four small corners
+    afresh."""
 
     SPEED = (240.0, 360.0)  # how fast the glint goes round, in pixels a second: idle, and while downloading
     LIGHT_MS = 700  # the edge lighting up, or going out
@@ -1813,6 +1932,430 @@ class Card(tk.Canvas):
     GLOW = (0.32, 0.2)
     GLOW_GLINT = (0.34, 0.24)
     INSIDE = 0.45
+    REBUILD = 0.15  # while the panel is being resized, its ribbons are drawn again at most this often (s)
+    FAR_EVERY = 4  # parts the glint isn't on change colour very slowly: drawn every this many frames
+    FPS = 60  # frames a second it moves at, at most
+
+    # Places on the edge are measured along it, clockwise, from where the top's straight run starts (just past the
+    # top-left corner): the top, the top-right bend, the right side, and so on round. The light is a pattern along that
+    # way round (the gradient once round, and the glint), and moving it is sliding the pattern along.
+    #
+    # It is shown in four pictures laid over the panel's edge: the top (with both its corners), the right side, the
+    # bottom (with its corners) and the left side. The straight runs are sliced from the ribbons; the corners are worked
+    # out each frame (they're small).
+    #
+    # Solid, the pictures are the panel's own colours there with the light laid on, each on a little canvas of its own:
+    # solid pictures are far quicker for Tk to put up and draw than see-through ones, and each little canvas is redrawn
+    # alone, so a frame redraws only thin strips. (As items of one canvas, two parts changing would have all of the panel
+    # between them redrawn.) That needs nothing on the edge but the panel. Over a picture inside a panel (the banner's
+    # light), the pictures are the light alone, see-through, items of the canvas the panel is drawn on.
+
+    def _init_light(self, host: tk.Canvas, solid: bool = True, under: tk.Misc | None = None, tags: tuple = ()) -> None:
+        """host: the canvas the panel is on. solid (see above): its little canvases go beneath `under`, if given.
+        See-through, its items are made each time _place_light() is called, which is to be after the panel is drawn and
+        before what goes over it."""
+        theme, px = self.theme, self.theme.px
+        self._host, self._solid, self._tags = host, solid, tags
+        self.lit = False  # lit up, while downloads run
+        self._level = 0.0  # how lit, 0 to 1 (eased)
+        self._turn = 0.0  # how far round the glint has gone, 0 to 1
+        self._last: float | None = None
+        self._frames = 0
+        self._line = max(1.0, theme.scale)  # the edge line's width (as the tile draws it)
+        lines = max(1, round(theme.scale))
+        self._out = min(px(6), self.margins[1])  # how far the glow reaches outside the edge...
+        self._in = max(0, min(px(3), self.inset - lines))  # ...and inside it, short of the contents
+        # The rows across a side, from outside in: how much of each is edge line and how much glow.
+        self._across = [self._weights(self._out - k - 0.5) for k in range(self._out + lines + self._in)]
+        band, out, r = len(self._across), self._out, self.radius
+        deep = band - out
+        tile = self._tile_rows
+        tw, th = len(tile[0]) // 4, len(tile)
+        ml, mt, mr, mb = self.margins
+        cl, ct = ml + r + 1, mt + r + 1  # (where the tile is cut: its middle column and row)
+
+        def colour(x: int, y: int) -> bytes:
+            return bytes(tile[y][4 * x:4 * x + 3])
+
+        # The panel's own colours across each straight run's band, in the order its picture runs (top to
+        # bottom, or left to right): top, right, bottom, left. And the rows the top and bottom pictures
+        # hold beyond the band (behind the panel's contents, mostly).
+        self._bases = [[colour(cl, mt - out + k) for k in range(band)],
+                       [colour(tw - mr - deep + k, ct) for k in range(band)],
+                       [colour(cl, th - mb - deep + k) for k in range(band)],
+                       [colour(ml - out + k, ct) for k in range(band)]]
+        size = self._bend_size = r + out
+        self._beyond = ([colour(cl, mt - out + k) for k in range(band, size)],
+                        [colour(cl, th - mb - r + k) for k in range(r - deep)])
+        self._arc = max(1, round(math.pi * r / 2))  # the length of a corner's bend
+        # Each corner, in order round (top-left, top-right, bottom-right, bottom-left): its picture as the
+        # panel has it, and the pixels the light touches, grouped by how far along the bend they are, each
+        # with where it is in the picture, how much edge line and glow it holds (out of 256), and its colour.
+        self._bend_pixels = []
+        self._bend_base = []
+        boxes = ((ml - out, mt - out), (tw - mr - r, mt - out), (tw - mr - r, th - mb - r), (ml - out, th - mb - r))
+        for (bx, by), ((cx, cy), (sx, sy), backwards) in zip(boxes, (
+                ((size, size), (-1, -1), False), ((0, size), (1, -1), True),
+                ((0, 0), (1, 1), False), ((size, 0), (-1, 1), True))):
+            base = b"".join(colour(bx + x, by + y) for y in range(size) for x in range(size))
+            self._bend_base.append(base)
+            groups: dict[int, list] = {}
+            for y in range(size):
+                for x in range(size):
+                    ux, uy = sx * (x + 0.5 - cx), sy * (y + 0.5 - cy)
+                    wl, wg = self._weights(math.hypot(ux, uy) - r)
+                    if wl + wg < 0.004:
+                        continue
+                    u = math.atan2(uy, ux) / (math.pi / 2)
+                    along = min(self._arc - 1, int((1 - u if backwards else u) * self._arc))
+                    o = 3 * (y * size + x)
+                    groups.setdefault(along, []).append((o, int(wl * 256), int(wg * 256), *base[o:o + 3]))
+            self._bend_pixels.append(sorted(groups.items()))
+        self._geo: dict | None = None  # where everything goes, for the panel's size
+        self._built: dict | None = None  # the ribbons, and what they were drawn for
+        self._built_at = 0.0
+        self._build_after = None
+        self._light_pic = tk.PhotoImage(master=host, width=1, height=1)  # (working pictures for drawing them)
+        self._work_pic = tk.PhotoImage(master=host, width=1, height=1)
+        # The parts: top, right, bottom, left.
+        self._parts = [tk.PhotoImage(master=host, width=1, height=1) for _ in range(4)]
+        self._part_items: list[int | None] = []
+        self._part_views: list[tk.Canvas] = []
+        if solid:
+            for img in self._parts:
+                view = tk.Canvas(host, highlightthickness=0, bd=0, bg=theme.c["bg"], width=1, height=1)
+                view.create_image(0, 0, anchor="nw", image=img)
+                if under is not None:
+                    host.tk.call("lower", view._w, under._w)
+                self._part_views.append(view)
+                self._part_items.append(host.create_window(0, 0, anchor="nw", window=view, state="hidden", tags=tags))
+        else:
+            self._part_items = [None] * 4
+        self._shown = [False] * 4
+
+    def _weights(self, d: float) -> tuple[float, float]:
+        """How much of a pixel `d` from the edge (negative inside) is edge line, and how much glow."""
+        line, out, inside = self._line, self._out, self._in
+        outer = min(1.0, max(0.0, 0.5 - d))  # the part of the pixel inside the panel's outline
+        inner = min(1.0, max(0.0, 0.5 - d - line))  # the part inside the edge line too
+        glow = (1 - outer) * max(0.0, 1 - max(0.0, d) / out) ** 2 if out else 0.0
+        if inside:
+            glow += inner * self.INSIDE * max(0.0, 1 - max(0.0, -d - line) / inside) ** 2
+        return outer - inner, glow
+
+    def light(self, on: bool) -> None:
+        """Light the whole edge up (downloads are running), or let it go back to the glint alone."""
+        if on == self.lit:
+            return
+        self.lit = on
+        start, target = self._level, 1.0 if on else 0.0
+
+        def step(t: float) -> None:
+            self._level = start + (target - start) * t
+            if not self.clock.running((self, "round")):
+                self._show()
+
+        self.clock.tween((self, "light"), self.LIGHT_MS * abs(target - start), step, ease=fx.ease_in_out)
+
+    def _stop_light(self) -> None:
+        self.clock.stop((self, "round"))
+        self.clock.stop((self, "light"))
+        if self._build_after is not None:
+            try:
+                self._host.after_cancel(self._build_after)
+            except tk.TclError:
+                pass
+            self._build_after = None
+
+    def _light_seen(self) -> bool:
+        """Whether any of it is to be seen (where its host is seen at all)."""
+        return True
+
+    def _place_light(self, x0: int, y0: int, x1: int, y1: int) -> None:
+        """The panel's edges are at x0, y0, x1, y1 on the host now."""
+        host, solid = self._host, self._solid
+        r, out, arc, size = self.radius, self._out, self._arc, self._bend_size
+        top, side = x1 - x0 - 2 * r, y1 - y0 - 2 * r  # the straight runs
+        if top < 8 or side < 1:
+            self._geo = None
+            if solid:
+                for item in self._part_items:
+                    host.itemconfigure(item, state="hidden")
+            else:
+                self._part_items = [None] * 4
+            self._shown = [False] * 4
+            return
+        band = len(self._across)
+        deep = band - out
+        # Where each stretch starts round the edge: the top, the top-right bend, the right, and so on.
+        s_top, s_tr, s_right, s_br = 0, top, top + arc, top + arc + side
+        s_bottom, s_bl, s_left, s_tl = s_br + arc, s_br + arc + top, s_br + 2 * arc + top, s_br + 3 * arc + top + side
+        key = (top, side)
+        changed = self._geo is None or self._geo["key"] != key
+        if changed:
+            for k, (img, (pw, ph)) in enumerate(zip(self._parts, ((top + 2 * size, size), (band, side),
+                                                                  (top + 2 * size, size), (band, side)))):
+                img.blank()
+                img.configure(width=pw, height=ph)
+                if solid:
+                    host.itemconfigure(self._part_items[k], width=pw, height=ph)
+            self._geo = {
+                "key": key, "top": top, "side": side, "band": band, "period": 2 * top + 2 * side + 4 * arc,
+                # each part's stretches round the edge, (start, length): the top's and bottom's with their corners
+                "spans": (((s_tl, arc), (s_top, top), (s_tr, arc)), ((s_right, side),),
+                          ((s_br, arc), (s_bottom, top), (s_bl, arc)), ((s_left, side),)),
+                # the rows the top and bottom pictures hold beyond the band, as the panel has them (or, see-through, none)
+                "beyond": tuple([c * top for c in rows] if solid else [bytes(4 * top)] * len(rows) for rows in self._beyond),
+            }
+        where = ((x0 - out, y0 - out), (x1 - deep, y0 + r), (x0 - out, y1 - r), (x0 - out, y0 + r))
+        if solid:
+            for item, (x, y) in zip(self._part_items, where):
+                host.coords(item, x, y)
+        else:  # (the host has just been drawn: they go over what's on it so far)
+            self._part_items = [host.create_image(x, y, anchor="nw", image=img, tags=self._tags,
+                                                  state="normal" if shown else "hidden")
+                                for img, (x, y), shown in zip(self._parts, where, self._shown)]
+        built = self._built
+        if changed and built is not None and built["key"] != key:
+            # Being resized: the ribbons drawn for the size it was serve a little longer (a little out, for a
+            # moment, where the way round starts), unless they are too short now.
+            wait = self.REBUILD - (time.perf_counter() - self._built_at)
+            if max(top, side) > built["room"] or (wait <= 0 and self._build_after is None):
+                self._built = None
+            elif self._build_after is None:
+                self._build_after = host.after(max(1, int(wait * 1000)), self._rebuild)
+        if changed or self._built is None:
+            self._show()
+        self.clock.loop((self, "round"), self._frame, fps=self.FPS, widget=self._host)
+
+    def _rebuild(self) -> None:
+        self._build_after = None
+        if self._geo is not None and self._built is not None and self._built["key"] != self._geo["key"]:
+            self._built = None
+            self._show()
+
+    def _frame(self, now: float) -> None:
+        if self._built is None or not self._host.winfo_viewable() or not self._light_seen():
+            self._last = None
+            return
+        last, self._last = self._last, now
+        if last is None:
+            return
+        idle, busy = self.SPEED
+        speed = (idle + (busy - idle) * self._level) * self.theme.scale
+        self._turn = (self._turn + speed * min(0.1, now - last) / self._built["period"]) % 1.0
+        self._show(every=False)
+
+    def _show(self, every: bool = True) -> None:
+        """Put the light where it has got to: in every part, or (`every` False, a frame of the movement) in
+        the parts the glint is on, and in turn in the others."""
+        g = self._geo
+        if g is None:
+            return
+        step = round(self._level * self.LEVELS)
+        b = self._built
+        if b is None or b["step"] != step:
+            b = self._draw_light(step)
+            every = True
+        period, band, top = b["period"], g["band"], g["top"]
+        shift = int(self._turn * period) % period
+        glint_only = step == 0
+        self._frames = (self._frames + 1) % self.FAR_EVERY
+        host, solid = self._host, self._solid
+        call = host.tk.call
+        for part, spans in enumerate(g["spans"]):
+            near = [self._near(b, start, length, shift) for start, length in spans]
+            if glint_only and not any(near):
+                if self._shown[part]:
+                    host.itemconfigure(self._part_items[part], state="hidden")  # the panel's own edge, as it is
+                    self._shown[part] = False
+                continue
+            if not (every or any(near) or self._frames == part or not self._shown[part]):
+                continue
+            ribbon = b["sides"][part]
+            if part % 2:  # a side, standing: a row of the picture for each step along
+                start, length = spans[0]
+                at = (start - shift) % period if part == 1 else (shift - start - length + 1) % period
+                if solid:
+                    data = b"P6\n%d %d\n255\n" % (band, length) + ribbon[3 * band * at:3 * band * (at + length)]
+                else:
+                    n = 4 * band
+                    run = ribbon[n * at:n * (at + length)]
+                    data = fx.png_raw(band, length, b"".join(b"\0" + run[n * k:n * (k + 1)] for k in range(length)), level=0)
+            else:  # the top or the bottom, from corner to corner
+                (c0, l0), (start, length), (c1, l1) = spans
+                first = self._bend(part, c0, shift, b, glint_only and not near[0])
+                last = self._bend(part + 1, c1, shift, b, glint_only and not near[2])
+                bpp = 3 if solid else 4
+                if part == 0:
+                    at = (start - shift) % period
+                    run = [row[bpp * at:bpp * (at + length)] for row in ribbon] + g["beyond"][0]
+                    rows = zip(first, run, last)
+                else:  # (the bottom runs right to left round the edge, but its picture left to right)
+                    at = (shift - start - length + 1) % period
+                    run = g["beyond"][1] + [row[bpp * at:bpp * (at + length)] for row in ribbon]
+                    rows = zip(last, run, first)
+                width = length + 2 * self._bend_size
+                if solid:
+                    data = b"P6\n%d %d\n255\n" % (width, self._bend_size) + b"".join(b"".join(r) for r in rows)
+                else:
+                    data = fx.png_raw(width, self._bend_size, b"".join(b"\0" + b"".join(r) for r in rows), level=0)
+            call(self._parts[part].name, "put", data, "-format", "ppm" if solid else "png")
+            if not self._shown[part]:
+                host.itemconfigure(self._part_items[part], state="normal")
+                self._shown[part] = True
+
+    @staticmethod
+    def _near(b: dict, start: int, length: int, shift: int) -> bool:
+        """Whether the glint reaches any of the stretch of edge from `start`, `length` long."""
+        period, reach = b["period"], b["reach"]
+        at = (start - shift) % period
+        return (b["rest"] - at + reach) % period < length + 2 * reach
+
+    def _bend(self, k: int, start: int, shift: int, b: dict, dark: bool) -> list[bytes]:
+        """Corner k's picture, row by row: as the panel has it, or with the light laid on (see-through: the light
+        alone, or nothing)."""
+        size = self._bend_size
+        if not self._solid:
+            out = bytearray(4 * size * size)
+            if not dark:
+                period = b["period"]
+                R, G, B, LA, GA = b["chans"]
+                for along, pixels in self._bend_pixels[k % 4]:
+                    i = (start - shift + along) % period
+                    la, ga = LA[i], GA[i]
+                    if not (la or ga):
+                        continue
+                    colour = (R[i], G[i], B[i])
+                    for o, wl, wg, *_ in pixels:
+                        a = (wl * la + wg * ga) >> 8
+                        if a:
+                            q = o // 3 * 4
+                            out[q:q + 4] = bytes((*colour, min(255, a)))
+            n = 4 * size
+            return [bytes(out[n * y:n * (y + 1)]) for y in range(size)]
+        base = self._bend_base[k % 4]
+        if not dark:
+            period = b["period"]
+            R, G, B, LA, GA = b["chans"]
+            out = bytearray(base)
+            for along, pixels in self._bend_pixels[k % 4]:
+                i = (start - shift + along) % period
+                la, ga = LA[i], GA[i]
+                if not (la or ga):
+                    continue
+                r, g, bl = R[i], G[i], B[i]
+                for o, wl, wg, br, bg, bb in pixels:
+                    a = (wl * la + wg * ga) >> 8
+                    if a:
+                        out[o] = br + ((r - br) * a >> 8)
+                        out[o + 1] = bg + ((g - bg) * a >> 8)
+                        out[o + 2] = bb + ((bl - bb) * a >> 8)
+            base = out
+        n = 3 * size
+        return [bytes(base[n * y:n * (y + 1)]) for y in range(size)]
+
+    def _draw_light(self, step: int) -> dict:
+        """Draw the straight runs' ribbons for the panel's size, lit `step` of LEVELS steps. (Panels of one size and
+        look share theirs at rest, unlit or lit, given a ._ribbon_cache.)"""
+        g = self._geo
+        cache = getattr(self, "_ribbon_cache", None)
+        found = cache.get((g["key"], step, self._solid)) if cache is not None else None
+        if found is not None:
+            self._built, self._built_at = found, time.perf_counter()
+            return found
+        period, top, side, band = g["period"], g["top"], g["side"], g["band"]
+        rest, spread = 0.34 * top, 0.26 * top  # where the glint rests, and how far it spreads
+        reach = int(2.4 * spread) + 2
+        old = self._built
+        if old is not None and old["key"] == g["key"]:
+            colours, bump = old["colours"], old["bump"]
+        else:
+            # The gradient once round the edge (worked out every 4 pixels: it changes far too slowly for more
+            # to show), set so the glint, resting, has the colour the top's gradient has there.
+            flow, first = self.theme.flow, 0.227 - rest / period
+            cols = [flow.rgb_at(first + (x + 2) / period) for x in range(0, period, 4)]
+            colours = tuple(bytes(int(c[ch]) for c in cols for _ in range(4))[:period] for ch in range(3))
+            shape = bytearray(period)
+            for x in range(int(rest) - reach, int(rest) + reach + 1):
+                v = int(255 * math.exp(-((x + 0.5 - rest) / spread) ** 2))
+                if v > shape[x % period]:
+                    shape[x % period] = v
+            bump = bytes(shape)
+        dark = 0 if self.theme.dark else 1
+        level = step / self.LEVELS
+        ring, glow = self.RING[dark] * level, self.GLOW[dark] * level
+        glint, more = self.GLINT[dark], self.GLOW_GLINT[dark] * level
+        LA = bump.translate(bytes(int(255 * max(ring, glint * v / 255)) for v in range(256)))
+        GA = bump.translate(bytes(int(255 * (glow + more * v / 255)) for v in range(256)))
+        chans = (*colours, LA, GA)
+        # The light alone, see-through, as one long picture: a row for each row across a run, from outside
+        # in, and long enough for any run to be sliced from anywhere round (with room to grow, for resizing).
+        room = max(top, side) * 5 // 4 + 64
+        n = period + room
+        reps = n // period + 2
+        R, G, B, A1, A2 = [(ch * reps)[:n] for ch in chans]
+        stride = 1 + 4 * n
+        raw = bytearray(band * stride)
+        for k, weights in enumerate(self._across):
+            o = k * stride + 1
+            end = o + 4 * n
+            raw[o:end:4], raw[o + 1:end:4], raw[o + 2:end:4] = R, G, B
+            raw[o + 3:end:4] = _alphas(A1, A2, *weights)
+        ribbons = []
+        if self._solid:
+            call, light, work = self._host.tk.call, self._light_pic, self._work_pic
+            fx.put_png(light, n, band, fx.png_raw(n, band, raw, level=0))
+            # Each run: its band in the panel's own colours, the light laid over it (Tk does the mixing), read back
+            # as plain colours.
+            work.blank()
+            work.configure(width=n, height=band)
+            runs = []
+            for i, base in enumerate(self._bases):
+                inward = i in (0, 3)  # the top's and the left's run from outside in; the others the other way
+                for k in range(band):
+                    src = k if inward else band - 1 - k
+                    work.put("#%02x%02x%02x" % tuple(base[k]), to=(0, k, n, k + 1))
+                    call(work.name, "copy", light.name, "-from", 0, src, n, src + 1, "-to", 0, k,
+                         "-compositingrule", "overlay")
+                data = call(work.name, "data", "-format", "ppm")
+                body = data[data.index(b"\n255\n") + 5:]
+                runs.append([body[3 * n * k:3 * n * (k + 1)] for k in range(band)])
+            for pic in (light, work):  # (done with: the memory goes back)
+                pic.blank()
+                pic.configure(width=1, height=1)
+        else:  # the light alone
+            rows = [bytes(raw[k * stride + 1:(k + 1) * stride]) for k in range(band)]
+            runs = [rows if i in (0, 3) else rows[::-1] for i in range(4)]
+        bpp = 3 if self._solid else 4
+        for i, rows in enumerate(runs):
+            if i >= 2:  # the bottom and the left run backwards round the edge
+                rows = [_backwards(row, period, n, bpp) for row in rows]
+            if i % 2:  # the right and the left stand up: a row of the picture for each step along
+                stand = bytearray(bpp * n * band)
+                for k, row in enumerate(rows):
+                    for ch in range(bpp):
+                        stand[bpp * k + ch::bpp * band] = row[ch::bpp]
+                ribbons.append(bytes(stand))
+            else:
+                ribbons.append(rows)
+        self._built = {"key": g["key"], "step": step, "period": period, "rest": rest, "reach": reach,
+                       "room": room, "colours": colours, "bump": bump, "chans": chans, "sides": ribbons}
+        self._built_at = time.perf_counter()
+        if cache is not None and step in (0, self.LEVELS):
+            cache[(g["key"], step, self._solid)] = self._built
+            while len(cache) > 8:  # (a few sizes' worth: half a megabyte each)
+                cache.pop(next(iter(cache)))
+        return self._built
+
+
+class Card(EdgeLight, tk.Canvas):
+    """A raised panel: a rounded surface standing on the window's backdrop, with a soft shadow under it and
+    its edge lit from above, and the light going round its edge (EdgeLight). What goes on the card goes in .inner, a
+    frame in the surface colour laid inside its edge.
+
+    The card is drawn from one small picture, cut in nine: the corners as they are, the edges stretched
+    (copies Tk makes, so resizing costs next to nothing), the middle a plain rectangle."""
 
     def __init__(self, master, theme: Theme, inner_height: int | None = None, top: int | None = None,
                  bottom: int | None = None):
@@ -1842,7 +2385,7 @@ class Card(tk.Canvas):
         self._middle = self.create_rectangle(0, 0, 0, 0, fill=c["surface"], width=0)
         self._corner_items = [self.create_image(0, 0, anchor="nw", image=img) for img in self._corners]
         self._edge_items = [self.create_image(0, 0, anchor="nw", image=img) for img in self._edges]
-        self._init_light()
+        self._init_light(self, under=self.inner)
         self._window = self.create_window(0, 0, window=self.inner, anchor="nw")
         self._size = (0, 0)
         self.bind("<Configure>", self._resized)
@@ -1894,345 +2437,62 @@ class Card(tk.Canvas):
         self.itemconfigure(self._window, width=max(1, w - ml - mr - 2 * i), height=max(1, h - mt - mb - 2 * i))
         self._lay_light(w, h)
 
-    # ---- the light going round the edge
-    #
-    # Places on the edge are measured along it, clockwise, from where the top's straight run starts (just
-    # past the top-left corner): the top, the top-right bend, the right side, and so on round. The light is a
-    # pattern along that way round (the gradient once round, and the glint), and moving it is sliding the
-    # pattern along.
-    #
-    # It is shown in four solid pictures laid over the card's edge, each the card's own colours there with
-    # the light laid on: the top (with both its corners), the right side, the bottom (with its corners) and
-    # the left side. The straight runs are sliced from long ribbons worked out once per size; the corners
-    # are worked out each frame (they're small). Solid pictures are far quicker for Tk to put up and draw
-    # than see-through ones, and each picture is drawn on its own, so a frame redraws only thin strips.
-
-    REBUILD = 0.15  # while the card is being resized, its ribbons are drawn again at most this often (s)
-    FAR_EVERY = 4  # parts the glint isn't on change colour very slowly: drawn every this many frames
-
-    def _init_light(self) -> None:
-        theme, px = self.theme, self.theme.px
-        self.lit = False  # lit up, while downloads run
-        self._level = 0.0  # how lit, 0 to 1 (eased)
-        self._turn = 0.0  # how far round the glint has gone, 0 to 1
-        self._last: float | None = None
-        self._frames = 0
-        self._line = max(1.0, theme.scale)  # the edge line's width (as the tile draws it)
-        lines = max(1, round(theme.scale))
-        self._out = min(px(6), self.margins[1])  # how far the glow reaches outside the edge...
-        self._in = max(0, min(px(3), self.inset - lines))  # ...and inside it, short of the contents
-        # The rows across a side, from outside in: how much of each is edge line and how much glow.
-        self._across = [self._weights(self._out - k - 0.5) for k in range(self._out + lines + self._in)]
-        band, out, r = len(self._across), self._out, self.radius
-        deep = band - out
-        tile = self._tile_rows
-        tw, th = len(tile[0]) // 4, len(tile)
+    def _lay_light(self, w: int, h: int) -> None:
         ml, mt, mr, mb = self.margins
-        cl, ct = self._cuts[0], self._cuts[1]
-
-        def colour(x: int, y: int) -> bytes:
-            return bytes(tile[y][4 * x:4 * x + 3])
-
-        # The card's own colours across each straight run's band, in the order its picture runs (top to
-        # bottom, or left to right): top, right, bottom, left. And the rows the top and bottom pictures
-        # hold beyond the band (behind the card's contents, mostly).
-        self._bases = [[colour(cl, mt - out + k) for k in range(band)],
-                       [colour(tw - mr - deep + k, ct) for k in range(band)],
-                       [colour(cl, th - mb - deep + k) for k in range(band)],
-                       [colour(ml - out + k, ct) for k in range(band)]]
-        size = self._bend_size = r + out
-        self._beyond = ([colour(cl, mt - out + k) for k in range(band, size)],
-                        [colour(cl, th - mb - r + k) for k in range(r - deep)])
-        self._arc = max(1, round(math.pi * r / 2))  # the length of a corner's bend
-        # Each corner, in order round (top-left, top-right, bottom-right, bottom-left): its picture as the
-        # card has it, and the pixels the light touches, grouped by how far along the bend they are, each
-        # with where it is in the picture, how much edge line and glow it holds (out of 256), and its colour.
-        self._bend_pixels = []
-        self._bend_base = []
-        boxes = ((ml - out, mt - out), (tw - mr - r, mt - out), (tw - mr - r, th - mb - r), (ml - out, th - mb - r))
-        for (bx, by), ((cx, cy), (sx, sy), backwards) in zip(boxes, (
-                ((size, size), (-1, -1), False), ((0, size), (1, -1), True),
-                ((0, 0), (1, 1), False), ((size, 0), (-1, 1), True))):
-            base = b"".join(colour(bx + x, by + y) for y in range(size) for x in range(size))
-            self._bend_base.append(base)
-            groups: dict[int, list] = {}
-            for y in range(size):
-                for x in range(size):
-                    ux, uy = sx * (x + 0.5 - cx), sy * (y + 0.5 - cy)
-                    wl, wg = self._weights(math.hypot(ux, uy) - r)
-                    if wl + wg < 0.004:
-                        continue
-                    u = math.atan2(uy, ux) / (math.pi / 2)
-                    along = min(self._arc - 1, int((1 - u if backwards else u) * self._arc))
-                    o = 3 * (y * size + x)
-                    groups.setdefault(along, []).append((o, int(wl * 256), int(wg * 256), *base[o:o + 3]))
-            self._bend_pixels.append(sorted(groups.items()))
-        self._geo: dict | None = None  # where everything goes, for the card's size
-        self._built: dict | None = None  # the ribbons, and what they were drawn for
-        self._built_at = 0.0
-        self._build_after = None
-        self._light_pic = tk.PhotoImage(master=self, width=1, height=1)  # (working pictures for drawing them)
-        self._work_pic = tk.PhotoImage(master=self, width=1, height=1)
-        # The parts: top, right, bottom, left. Each is shown on a little canvas of its own laid over the card's
-        # edge (under its contents), so Tk redraws each part alone: as items of this canvas, two parts
-        # changing would have the whole card between them redrawn.
-        self._parts = [tk.PhotoImage(master=self, width=1, height=1) for _ in range(4)]
-        self._part_items = []
-        for img in self._parts:
-            view = tk.Canvas(self, highlightthickness=0, bd=0, bg=self.theme.c["bg"], width=1, height=1)
-            view.create_image(0, 0, anchor="nw", image=img)
-            self.tk.call("lower", view._w, self.inner._w)
-            self._part_items.append(self.create_window(0, 0, anchor="nw", window=view, state="hidden"))
-        self._shown = [False] * 4
-
-    def _weights(self, d: float) -> tuple[float, float]:
-        """How much of a pixel `d` from the edge (negative inside) is edge line, and how much glow."""
-        line, out, inside = self._line, self._out, self._in
-        outer = min(1.0, max(0.0, 0.5 - d))  # the part of the pixel inside the card's outline
-        inner = min(1.0, max(0.0, 0.5 - d - line))  # the part inside the edge line too
-        glow = (1 - outer) * max(0.0, 1 - max(0.0, d) / out) ** 2 if out else 0.0
-        if inside:
-            glow += inner * self.INSIDE * max(0.0, 1 - max(0.0, -d - line) / inside) ** 2
-        return outer - inner, glow
-
-    def light(self, on: bool) -> None:
-        """Light the whole edge up (downloads are running), or let it go back to the glint alone."""
-        if on == self.lit:
-            return
-        self.lit = on
-        start, target = self._level, 1.0 if on else 0.0
-
-        def step(t: float) -> None:
-            self._level = start + (target - start) * t
-            if not self.clock.running((self, "round")):
-                self._show()
-
-        self.clock.tween((self, "light"), self.LIGHT_MS * abs(target - start), step, ease=fx.ease_in_out)
+        self._place_light(ml, mt, w - mr, h - mb)
 
     def _destroyed(self, event) -> None:
         if event.widget is self:
-            self.clock.stop((self, "round"))
-            self.clock.stop((self, "light"))
-            if self._build_after is not None:
-                self.after_cancel(self._build_after)
-                self._build_after = None
+            self._stop_light()
 
-    def _lay_light(self, w: int, h: int) -> None:
-        ml, mt, mr, mb = self.margins
-        r, out, arc, size = self.radius, self._out, self._arc, self._bend_size
-        x0, y0, x1, y1 = ml, mt, w - mr, h - mb
-        top, side = x1 - x0 - 2 * r, y1 - y0 - 2 * r  # the straight runs
-        if top < 8 or side < 1:
-            self._geo = None
-            for item in self._part_items:
-                self.itemconfigure(item, state="hidden")
-            self._shown = [False] * 4
-            return
-        band = len(self._across)
-        deep = band - out
-        # Where each stretch starts round the edge: the top, the top-right bend, the right, and so on.
-        s_top, s_tr, s_right, s_br = 0, top, top + arc, top + arc + side
-        s_bottom, s_bl, s_left, s_tl = s_br + arc, s_br + arc + top, s_br + 2 * arc + top, s_br + 3 * arc + top + side
-        key = (top, side)
-        if self._geo is None or self._geo["key"] != key:
-            for img, item, (pw, ph) in zip(self._parts, self._part_items, ((top + 2 * size, size), (band, side),
-                                                                           (top + 2 * size, size), (band, side))):
-                img.blank()
-                img.configure(width=pw, height=ph)
-                self.itemconfigure(item, width=pw, height=ph)
-        self._geo = {
-            "key": key, "top": top, "side": side, "band": band, "period": 2 * top + 2 * side + 4 * arc,
-            # each part's stretches round the edge, (start, length): the top's and bottom's with their corners
-            "spans": (((s_tl, arc), (s_top, top), (s_tr, arc)), ((s_right, side),),
-                      ((s_br, arc), (s_bottom, top), (s_bl, arc)), ((s_left, side),)),
-            # the rows the top and bottom pictures hold beyond the band, as the card has them
-            "beyond": tuple([c * top for c in rows] for rows in self._beyond),
-        }
-        for item, where in zip(self._part_items, ((x0 - out, y0 - out), (x1 - deep, y0 + r),
-                                                  (x0 - out, y1 - r), (x0 - out, y0 + r))):
-            self.coords(item, *where)
-        built = self._built
-        if built is not None and built["key"] != key:
-            # Being resized: the ribbons drawn for the size it was serve a little longer (a little out, for a
-            # moment, where the way round starts), unless they are too short now.
-            wait = self.REBUILD - (time.perf_counter() - self._built_at)
-            if max(top, side) > built["room"] or (wait <= 0 and self._build_after is None):
-                self._built = None
-            elif self._build_after is None:
-                self._build_after = self.after(max(1, int(wait * 1000)), self._rebuild)
-        self._show()
-        self.clock.loop((self, "round"), self._frame, fps=60)
 
-    def _rebuild(self) -> None:
-        self._build_after = None
-        if self._geo is not None and self._built is not None and self._built["key"] != self._geo["key"]:
-            self._built = None
-            self._show()
+class PanelLight(EdgeLight):
+    """The light round the edge of a panel drawn on a canvas (raised.Raised): the cards' own. place() it each time the
+    panel is drawn; destroy() it when the panel goes.
 
-    def _frame(self, now: float) -> None:
-        if self._built is None or not self.winfo_viewable():
-            self._last = None
-            return
-        last, self._last = self._last, now
-        if last is None:
-            return
-        idle, busy = self.SPEED
-        speed = (idle + (busy - idle) * self._level) * self.theme.scale
-        self._turn = (self._turn + speed * min(0.1, now - last) / self._built["period"]) % 1.0
-        self._show(every=False)
+    A page has several, each costing Tk a strip as wide as it is a frame, so they move at a lower rate: the light is soft
+    and broad (the glint spreads over a quarter of the top), so at 20 frames a second no pixel of it changes by more than
+    a twentieth from one to the next, too little to see it step."""
 
-    def _show(self, every: bool = True) -> None:
-        """Put the light where it has got to: in every part, or (`every` False, a frame of the movement) in
-        the parts the glint is on, and in turn in the others."""
-        g = self._geo
-        if g is None:
-            return
-        step = round(self._level * self.LEVELS)
-        b = self._built
-        if b is None or b["step"] != step:
-            b = self._draw_light(step)
-            every = True
-        period, band, top = b["period"], g["band"], g["top"]
-        shift = int(self._turn * period) % period
-        glint_only = step == 0
-        self._frames = (self._frames + 1) % self.FAR_EVERY
-        call = self.tk.call
-        for part, spans in enumerate(g["spans"]):
-            near = [self._near(b, start, length, shift) for start, length in spans]
-            if glint_only and not any(near):
-                if self._shown[part]:
-                    self.itemconfigure(self._part_items[part], state="hidden")  # the card's own edge, as it is
-                    self._shown[part] = False
-                continue
-            if not (every or any(near) or self._frames == part or not self._shown[part]):
-                continue
-            ribbon = b["sides"][part]
-            if part % 2:  # a side, standing: a row of the picture for each step along
-                start, length = spans[0]
-                at = (start - shift) % period if part == 1 else (shift - start - length + 1) % period
-                data = b"P6\n%d %d\n255\n" % (band, length) + ribbon[3 * band * at:3 * band * (at + length)]
-            else:  # the top or the bottom, from corner to corner
-                (c0, l0), (start, length), (c1, l1) = spans
-                first = self._bend(part, c0, shift, b, glint_only and not near[0])
-                last = self._bend(part + 1, c1, shift, b, glint_only and not near[2])
-                if part == 0:
-                    at = (start - shift) % period
-                    run = [row[3 * at:3 * (at + length)] for row in ribbon] + g["beyond"][0]
-                    rows = zip(first, run, last)
-                else:  # (the bottom runs right to left round the edge, but its picture left to right)
-                    at = (shift - start - length + 1) % period
-                    run = g["beyond"][1] + [row[3 * at:3 * (at + length)] for row in ribbon]
-                    rows = zip(last, run, first)
-                width = length + 2 * self._bend_size
-                data = b"P6\n%d %d\n255\n" % (width, self._bend_size) + b"".join(b"".join(r) for r in rows)
-            call(self._parts[part].name, "put", data, "-format", "ppm")
-            if not self._shown[part]:
-                self.itemconfigure(self._part_items[part], state="normal")
-                self._shown[part] = True
+    FPS = 20
 
-    @staticmethod
-    def _near(b: dict, start: int, length: int, shift: int) -> bool:
-        """Whether the glint reaches any of the stretch of edge from `start`, `length` long."""
-        period, reach = b["period"], b["reach"]
-        at = (start - shift) % period
-        return (b["rest"] - at + reach) % period < length + 2 * reach
+    def __init__(self, host: tk.Canvas, theme: Theme, clock: fx.Clock, panel: raised.Raised,
+                 tile_rows: list | None = None, solid: bool = True, tags: tuple = (), ribbons: dict | None = None):
+        """tile_rows: the panel's picture, if it's at hand. ribbons: where panels of a size share their light's."""
+        self.theme, self.clock = theme, clock
+        self.radius, self.margins = panel.radius, panel.margins
+        self.inset = theme.px(4)  # (as a card's: what's on a panel stays further in than that)
+        self._tile_rows = tile_rows if tile_rows is not None else panel.tile_rows()
+        self._ribbon_cache = ribbons
+        self.box: tuple[int, int, int, int] | None = None
+        self._init_light(host, solid=solid, tags=tags)
 
-    def _bend(self, k: int, start: int, shift: int, b: dict, dark: bool) -> list[bytes]:
-        """Corner k's picture, row by row: as the card has it, or with the light laid on."""
-        size = self._bend_size
-        base = self._bend_base[k % 4]
-        if not dark:
-            period = b["period"]
-            R, G, B, LA, GA = b["chans"]
-            out = bytearray(base)
-            for along, pixels in self._bend_pixels[k % 4]:
-                i = (start - shift + along) % period
-                la, ga = LA[i], GA[i]
-                if not (la or ga):
-                    continue
-                r, g, bl = R[i], G[i], B[i]
-                for o, wl, wg, br, bg, bb in pixels:
-                    a = (wl * la + wg * ga) >> 8
-                    if a:
-                        out[o] = br + ((r - br) * a >> 8)
-                        out[o + 1] = bg + ((g - bg) * a >> 8)
-                        out[o + 2] = bb + ((bl - bb) * a >> 8)
-            base = out
-        n = 3 * size
-        return [bytes(base[n * y:n * (y + 1)]) for y in range(size)]
+    def place(self, x0: int, y0: int, x1: int, y1: int) -> None:
+        """The panel's edges are at x0, y0, x1, y1 now."""
+        self.box = (x0, y0, x1, y1)
+        self._place_light(x0, y0, x1, y1)
 
-    def _draw_light(self, step: int) -> dict:
-        """Draw the straight runs' ribbons for the card's size, lit `step` of LEVELS steps."""
-        g = self._geo
-        period, top, side, band = g["period"], g["top"], g["side"], g["band"]
-        rest, spread = 0.34 * top, 0.26 * top  # where the glint rests, and how far it spreads
-        reach = int(2.4 * spread) + 2
-        old = self._built
-        if old is not None and old["key"] == g["key"]:
-            colours, bump = old["colours"], old["bump"]
-        else:
-            # The gradient once round the edge (worked out every 4 pixels: it changes far too slowly for more
-            # to show), set so the glint, resting, has the colour the top's gradient has there.
-            flow, first = self.theme.flow, 0.227 - rest / period
-            cols = [flow.rgb_at(first + (x + 2) / period) for x in range(0, period, 4)]
-            colours = tuple(bytes(int(c[ch]) for c in cols for _ in range(4))[:period] for ch in range(3))
-            shape = bytearray(period)
-            for x in range(int(rest) - reach, int(rest) + reach + 1):
-                v = int(255 * math.exp(-((x + 0.5 - rest) / spread) ** 2))
-                if v > shape[x % period]:
-                    shape[x % period] = v
-            bump = bytes(shape)
-        dark = 0 if self.theme.dark else 1
-        level = step / self.LEVELS
-        ring, glow = self.RING[dark] * level, self.GLOW[dark] * level
-        glint, more = self.GLINT[dark], self.GLOW_GLINT[dark] * level
-        LA = bump.translate(bytes(int(255 * max(ring, glint * v / 255)) for v in range(256)))
-        GA = bump.translate(bytes(int(255 * (glow + more * v / 255)) for v in range(256)))
-        chans = (*colours, LA, GA)
-        # The light alone, see-through, as one long picture: a row for each row across a run, from outside
-        # in, and long enough for any run to be sliced from anywhere round (with room to grow, for resizing).
-        room = max(top, side) * 5 // 4 + 64
-        n = period + room
-        reps = n // period + 2
-        R, G, B, A1, A2 = [(ch * reps)[:n] for ch in chans]
-        stride = 1 + 4 * n
-        raw = bytearray(band * stride)
-        for k, weights in enumerate(self._across):
-            o = k * stride + 1
-            end = o + 4 * n
-            raw[o:end:4], raw[o + 1:end:4], raw[o + 2:end:4] = R, G, B
-            raw[o + 3:end:4] = _alphas(A1, A2, *weights)
-        call, light, work = self.tk.call, self._light_pic, self._work_pic
-        fx.put_png(light, n, band, fx.png_raw(n, band, raw, level=0))
-        # Each run: its band in the card's own colours, the light laid over it (Tk does the mixing), read back
-        # as plain colours.
-        work.blank()
-        work.configure(width=n, height=band)
-        ribbons = []
-        for i, base in enumerate(self._bases):
-            inward = i in (0, 3)  # the top's and the left's run from outside in; the others the other way
-            for k in range(band):
-                src = k if inward else band - 1 - k
-                work.put("#%02x%02x%02x" % tuple(base[k]), to=(0, k, n, k + 1))
-                call(work.name, "copy", light.name, "-from", 0, src, n, src + 1, "-to", 0, k,
-                     "-compositingrule", "overlay")
-            data = call(work.name, "data", "-format", "ppm")
-            body = data[data.index(b"\n255\n") + 5:]
-            rows = [body[3 * n * k:3 * n * (k + 1)] for k in range(band)]
-            if i >= 2:  # the bottom and the left run backwards round the edge
-                rows = [_backwards(row, period, n) for row in rows]
-            if i % 2:  # the right and the left stand up: a row of the picture for each step along
-                stand = bytearray(3 * n * band)
-                for k, row in enumerate(rows):
-                    for ch in range(3):
-                        stand[3 * k + ch::3 * band] = row[ch::3]
-                ribbons.append(bytes(stand))
-            else:
-                ribbons.append(rows)
-        self._built = {"key": g["key"], "step": step, "period": period, "rest": rest, "reach": reach,
-                       "room": room, "colours": colours, "bump": bump, "chans": chans, "sides": ribbons}
-        self._built_at = time.perf_counter()
-        return self._built
+    def _light_seen(self) -> bool:
+        box, host = self.box, self._host
+        if box is None:
+            return False
+        top = host.canvasy(0)
+        return box[3] + self._out >= top and box[1] - self._out <= top + host.winfo_height()
+
+    def destroy(self) -> None:
+        self._stop_light()
+        for item in self._part_items:
+            if item is not None:
+                try:
+                    self._host.delete(item)
+                except tk.TclError:
+                    pass
+        for view in self._part_views:
+            try:
+                view.destroy()
+            except tk.TclError:
+                pass
+        self._part_items, self._part_views, self._geo, self._built = [None] * 4, [], None, None
 
 
 def _alphas(line: bytes, glow: bytes, wl: float, wg: float) -> bytes:
@@ -2249,15 +2509,15 @@ def _alphas(line: bytes, glow: bytes, wl: float, wg: float) -> bytes:
     return bytes(map(int.__add__, scaled(line, wl), scaled(glow, wg)))
 
 
-def _backwards(row: bytes, period: int, n: int) -> bytes:
-    """A ribbon row (pixels round the edge from where the way round starts, repeating every `period`) for a
-    run that goes the other way: pixel k is the one k back from the start."""
-    first, rest = row[:3], row[3:3 * period]
+def _backwards(row: bytes, period: int, n: int, bpp: int = 3) -> bytes:
+    """A ribbon row (pixels round the edge from where the way round starts, repeating every `period`, `bpp` bytes each)
+    for a run that goes the other way: pixel k is the one k back from the start."""
+    first, rest = row[:bpp], row[bpp:bpp * period]
     turned = bytearray(len(rest))
-    for ch in range(3):
-        turned[ch::3] = rest[ch::3][::-1]
+    for ch in range(bpp):
+        turned[ch::bpp] = rest[ch::bpp][::-1]
     once = first + bytes(turned)
-    return (once * (n // period + 2))[:3 * n]
+    return (once * (n // period + 2))[:bpp * n]
 
 
 class TabGlide:
@@ -2376,7 +2636,7 @@ class TabGlide:
 
 class Splash:
     """The startup animation, about a second and a half: over a softly lit card, the logo rises into place
-    and its shaft drops in, light falls past it like a stream, the name fades up, and a gradient line runs
+    and its arrow drops in, light falls past it like a stream, the name fades up, and a gradient line runs
     along the bottom. Then the card fades out as the main window fades in. A click or a key skips to the
     end."""
 
@@ -2431,11 +2691,11 @@ class Splash:
             item = cv.create_image(0, 0, state="hidden")
             self.particles.append((item, rnd.uniform(0, 1), rnd.uniform(0.55, 1.1), rnd.uniform(-1, 1),
                                    rnd.randrange(3), rnd.uniform(0, math.tau)))
-        # the logo: its folded planes, and the shaft that drops in behind them
+        # the logo: its tile with the water in it, and the arrow that drops in over them
         ts = px(84)
-        self._shaft, self._planes = (logo_image(cv, ts, part, stops=theme.logo_stops) for part in ("shaft", "planes"))
-        self.shaft = cv.create_image(cx, cy, image=self._shaft, state="hidden")
-        self.planes = cv.create_image(cx, cy, image=self._planes, state="hidden")
+        self._body, self._arrow = (logo_image(cv, ts, part, stops=theme.logo_stops) for part in ("body", "arrow"))
+        self.body = cv.create_image(cx, cy, image=self._body, state="hidden")
+        self.arrow = cv.create_image(cx, cy, image=self._arrow, state="hidden")
         # the name
         self.title_y = H * 0.40 + ts / 2 + px(36)
         self.title = cv.create_text(cx, self.title_y, text=APP_NAME, font=theme.fonts["display"], fill=c["bg"])
@@ -2532,17 +2792,17 @@ class Splash:
                 continue
             cv.coords(item, x, y)
             cv.itemconfigure(item, image=self._dots[color][min(3, int(fade * 3.999))], state="normal")
-        # the planes rise into place
+        # the tile rises into place
         rise = clamp((t - 0.08) / 0.5)
         if rise > 0:
             ty = cy + (1 - fx.ease_out_back(rise)) * px(22)
-            cv.coords(self.planes, cx, ty)
-            cv.itemconfigure(self.planes, state="normal")
-        # and the shaft drops in behind them
+            cv.coords(self.body, cx, ty)
+            cv.itemconfigure(self.body, state="normal")
+        # and the arrow drops in
         drop = clamp((t - 0.34) / 0.55)
         if drop > 0:
-            cv.coords(self.shaft, cx, cy - (1 - fx.ease_out_bounce(drop)) * px(11))
-            cv.itemconfigure(self.shaft, state="normal")
+            cv.coords(self.arrow, cx, cy - (1 - fx.ease_out_bounce(drop)) * px(11))
+            cv.itemconfigure(self.arrow, state="normal")
         # the name fades up
         p = fx.ease_out(clamp((t - 0.45) / 0.45))
         cv.itemconfigure(self.title, fill=fx.mix(c["bg"], c["text"], p))

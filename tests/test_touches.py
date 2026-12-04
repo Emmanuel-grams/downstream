@@ -119,7 +119,7 @@ class PartsTests(_TkCase):
         plain.destroy()
 
     def test_the_graph(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             for name in ("dark", "light"):
                 theme = Theme(self.root, name, look)
                 g = touches.SpeedGraph(self.root, theme)
@@ -135,7 +135,7 @@ class PartsTests(_TkCase):
                 self.assertAlmostEqual(line[-1][0], 83)
                 self.assertTrue(all(0 <= x <= 84 and 0 <= y <= 18 for x, y in line))
                 self.assertGreater(line[0][1], line[-1][1], "faster is higher")
-                colour = theme.c["grad_b"] if look == "modern" else theme.c["accent"]
+                colour = theme.c["bar_done"] if look == "modernized" else theme.c["accent"]
                 self.assertGreaterEqual(contrast(colour, theme.c["bg"]), 3.0, "a graphic's contrast (WCAG 1.4.11)")
                 for _ in range(60):
                     g.add(0)
@@ -143,7 +143,7 @@ class PartsTests(_TkCase):
                 g.destroy()
 
     def test_no_text_is_hard_to_read_while_it_glows(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             for name in ("dark", "light"):
                 theme = Theme(self.root, name, look)
                 tree = ttk.Treeview(self.root)
@@ -225,7 +225,7 @@ class WindowTests(_WindowTests):
             self.assertEqual(float(app.d_progress.cget("value")), 800)
 
     def test_rows_light_up_when_something_happens(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app = self.make(look=look)
             tasks = self.add_tasks(3)
             app.tree.selection_set(tasks[2].id)
@@ -251,7 +251,7 @@ class WindowTests(_WindowTests):
             self.app = None
 
     def test_the_speed_graph_comes_and_goes(self):
-        app = self.make(look="modern")
+        app = self.make(look="modernized")
         self.assertFalse(app.speed_graph.winfo_manager())
         speed = [5e6]
         with mock.patch.object(app.manager, "total_speed", lambda: speed[0]):
@@ -272,7 +272,7 @@ class WindowTests(_WindowTests):
             self.assertFalse(app.speed_graph.winfo_manager())
 
     def test_dialogs_arrive_and_can_be_used_at_once(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app = self.make(look=look)
             real_show = widgets.Dialog.show
             with mock.patch.object(widgets.Dialog, "show", lambda d, focus=None, wait=None: real_show(d, focus, False)):
@@ -288,7 +288,7 @@ class WindowTests(_WindowTests):
             self.app = None
 
     def test_a_word_in_the_status_bar_in_both_looks(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app = self.make(look=look)
             app.confirm("Copied")
             self.pump(0.3)
@@ -298,7 +298,7 @@ class WindowTests(_WindowTests):
             self.app = None
 
     def test_the_details_come_in(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app = self.make(look=look)
             tasks = self.add_tasks(2)
             with mock.patch("downstream.ui.main_window.appear") as appear:

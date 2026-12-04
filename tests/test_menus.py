@@ -1,4 +1,5 @@
 import gc
+import re
 import tkinter as tk
 import unittest
 from unittest import mock
@@ -7,7 +8,16 @@ from downstream import winapi
 from downstream.ui import fx, menus
 from downstream.ui.menus import KEY_TAG, PopupMenu
 from downstream.ui.theme import Theme
-from downstream.ui.widgets import MenuBar
+from downstream.ui.widgets import MainMenu
+
+
+def press(widget, sequence):
+    """Run what a key is bound to on a widget, as if pressed (a generated key goes astray while another program has the
+    keyboard)."""
+    script = widget.bind(sequence)
+    for code, value in (("%W", widget._w), ("%K", "x"), ("%A", "{}"), ("%D", "{}"), ("%T", "2")):
+        script = script.replace(code, value)
+    widget.tk.eval("catch {" + re.sub(r"%[#bfhkstwxyENXY]", "0", script) + "}")  # (catch: the "break" a handler ends with)
 
 
 class Ev:
@@ -227,44 +237,52 @@ class PopupMenuTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(str(self.root.tk.call("grab", "current")), "")
 
-    def test_menu_bar_switches_menus(self):
-        bar = MenuBar(self.root, self.theme)
-        bar.pack(side="top", fill="x")
+    def test_the_menu_behind_its_button(self):
+        """The window's menus are submenus of one menu (the ☰ button's), each with its Alt key beside it. Alt and a menu's
+        letter opens it at that menu, its first item lit; F10 opens it with its first menu lit; the button is lit while
+        it's open."""
+        held = []
+        button = type("Button", (), {"set_held": lambda self, on: held.append(on)})()
+        main = MainMenu(self.root, self.theme, anchor=lambda: (self.root.winfo_rootx() + 10, self.root.winfo_rooty() + 10,
+                                                               self.root.winfo_rooty()))
+        main.button = button
         built = []
-        bar.add("File", lambda m: (built.append("file"), m.add_command(label="Quit")))
-        bar.add("View", lambda m: (built.append("view"), m.add_command(label="Zoom")))
-        self.pump()
-        (file_item, file_menu), (view_item, _) = bar._items
+        main.add("File", lambda m: (built.append("file"), m.add_command(label="Quit")))
+        main.add("&Views", lambda m: (built.append("view"), m.add_command(label="Zoom"), m.add_command(label="Wide")))
         try:
-            bar.post(file_item, file_menu)
+            self.assertEqual(main.titles, ["File", "Views"])
+            self.assertEqual(sorted(main._keys), ["<Alt-f>", "<Alt-v>", "<F10>"])
+            main.post()
             self.pump()
-            first = bar._open[0]
-            self.assertEqual(file_item.cget("bg"), self.theme.c["hover"], "the open menu's title stays lit")
-            if self.LOOK == "modern":
-                self.assertEqual(bar._underline_x, (file_item.winfo_x(), file_item.winfo_width()),
-                                 "and underlined")
-            # Pointing at View while File is open opens View instead.
-            x, y = view_item.winfo_rootx() + 3, view_item.winfo_rooty() + 3
-            first._session._motion(Ev(x_root=x, y_root=y))
+            menu = main._open
+            self.assertTrue(main.posted)
+            self.assertEqual([(e["type"], e["label"], e["accelerator"]) for e in menu.entries],
+                             [("cascade", "File", "Alt+F"), ("cascade", "Views", "Alt+V")])
+            self.assertEqual(built, ["file", "view"], "each menu is filled as it opens, as it is now")
+            self.assertEqual(held, [True])
+            self.assertEqual(menu._session.levels[0].active, -1, "opened with the mouse: nothing lit")
+            menu.unpost()
+            self.assertFalse(main.posted)
+            self.assertEqual(held, [True, False], "the button lets go")
+            # Alt+V: at the Views menu, its first item lit, as a menu bar's Alt+V did.
+            press(self.root, "<Alt-v>")
+            session = main._open._session  # (looked at before the pointer, wherever it is, can light another item)
+            self.assertEqual(len(session.levels), 2)
+            self.assertEqual(session.levels[0].active, 1)
+            self.assertEqual(session.levels[1].menu.entries[session.levels[1].active]["label"], "Zoom")
             self.pump()
-            self.assertFalse(first.posted)
-            self.assertEqual(built, ["file", "view"])
-            self.assertIs(bar._open[1], view_item)
-            if self.LOOK == "modern":
-                self.assertEqual(bar._underline_x, (view_item.winfo_x(), view_item.winfo_width()),
-                                 "the underline moved over to View")
-            self.assertIsNone(first.on_close, "a closed menu lets go of the bar")
-            # Right from the last menu wraps round to File, opened as from the keyboard.
-            bar._open[0]._session._key(Ev(keysym="Right"))
+            session._key(Ev(keysym="Escape"))  # back to the list of menus
             self.pump()
-            self.assertEqual(built[-1], "file")
-            self.assertEqual(bar._open[0]._session.levels[0].active, 0)
-            bar._open[0].unpost()
-            self.assertIsNone(bar._open)
+            self.assertEqual(len(session.levels), 1)
+            main._open.unpost()
+            press(self.root, "<F10>")
+            self.assertEqual(main._open._session.levels[0].active, 0, "F10: the first menu lit")
+            self.pump()
+            main._open.unpost()
         finally:
-            if bar._open is not None:
-                bar._open[0].unpost()
-            bar.destroy()
+            main.destroy()
+        self.assertEqual(main._keys, [])
+        self.assertFalse(self.root.bind("<Alt-v>"), "its keys go with it")
 
     def test_switching_to_another_app_closes(self):
         self.post()

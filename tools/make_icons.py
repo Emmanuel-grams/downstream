@@ -2,8 +2,8 @@
 
 Pure Python, no image libraries:  python tools/make_icons.py
 
-The drawing itself is downstream/ui/logo.py, which the window uses too. Every size is drawn for that size, with the
-shaft on whole pixels, rather than scaled; 16 and 20 have thicker shapes and no shadows.
+The drawing itself is downstream/ui/logo.py, which the window uses too. Every size is drawn for that size rather than
+scaled: below 48 pixels its parts are thicker and on whole pixels, and below 32 there are no bevels, shadows or glow.
 """
 
 from __future__ import annotations

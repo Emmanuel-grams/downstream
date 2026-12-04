@@ -270,7 +270,7 @@ class ChoiceTests(test_looks.WindowTests):
             server.httpd.blobs["/blob/film/stream.mpd"] = mpd(
                 video() + sound("en", "a", "<Label>English</Label>") + sound("fr", "b") + texts, "PT10M").encode()
             server.httpd.blobs["/blob/plain/stream.mpd"] = mpd(video(), "PT10M").encode()
-            for look in ("modern", "legacy"):
+            for look in ("modernized", "legacy"):
                 with self.subTest(look):
                     app = self.make(look=look)
                     d = dialogs.AddDialog(app, url=server.url("/blob/film/stream.mpd"))

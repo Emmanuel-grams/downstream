@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import functools
 import os
 import platform
 import queue
@@ -18,7 +19,7 @@ from tkinter import filedialog, ttk
 from typing import TYPE_CHECKING
 
 from .. import APP_NAME, VERSION, browsers, clock, dates, grabber, licences, i18n, install, privacy, shortcuts, updates, winapi
-from .. import categories
+from .. import categories, config
 from ..categories import category_for
 from ..config import PRIVATE_USER_AGENT, Settings, data_dir, is_encrypted, site_of
 from ..engine import hls, http, route, sftp, streams
@@ -27,6 +28,7 @@ from ..engine.task import CHECKSUM_TYPES, IDENTIFYING, WHEN_DONE, Status, comput
 from ..engine.tuner import MOST, STEPS
 from ..hashes import NAMES as HASH_NAMES
 from ..hashes import Cancelled, compute_hashes, parse_hash
+from ..i18n import N_
 from ..integration import BROWSER_EXTENSION, aria2
 from ..util import (
     cookies_in,
@@ -44,9 +46,9 @@ from ..util import (
     sanitize_filename,
 )
 from ..winapi import protect_secret, unprotect_secret
-from . import access, customize, feeds, fx, library
+from . import access, cards, customize, feeds, fx, library, motion
 from .settings_search import SettingsSearch
-from .widgets import Dialog, SideNav, ask_yes_no, make_button, make_notebook, order_buttons, show_message
+from .widgets import Dialog, MessageDialog, SideNav, Tooltip, ask_yes_no, make_button, make_notebook, order_buttons, show_message
 
 if TYPE_CHECKING:
     from .main_window import App
@@ -151,6 +153,12 @@ def validate_checksum(kind: str, value: str) -> str | None:
     if not re.fullmatch(r"[0-9a-f]+", value) or len(value) != _CHECKSUM_LENGTHS[kind]:
         return f"A {kind.upper()} checksum is {_CHECKSUM_LENGTHS[kind]} hexadecimal characters."
     return None
+
+
+@functools.cache
+def _system() -> str:
+    """Which Windows this is, for the About page: asked once (Python asks Windows' management service, which is slow)."""
+    return f"Windows {platform.release()}, build {platform.version()}" if winapi.IS_WINDOWS else platform.platform()
 
 
 class _ScrolledText(ttk.Frame):
@@ -326,7 +334,7 @@ class AddDialog(Dialog):
             row=1, column=0, columnspan=3, sticky="w", pady=(px(2), px(10)))
 
         ttk.Label(b, text="Address").grid(row=2, column=0, sticky="w", padx=(0, px(12)))
-        url_entry = ttk.Entry(b, textvariable=self.url_var, width=56 if theme.modern else 64)
+        url_entry = ttk.Entry(b, textvariable=self.url_var, width=56 if theme.modern_layout else 64)
         url_entry.grid(row=2, column=1, sticky="we", pady=px(4))
         make_button(b, text="Paste", command=self._paste).grid(row=2, column=2, sticky="we", padx=(px(8), 0))
 
@@ -1031,7 +1039,7 @@ class GrabDialog(Dialog):
         table.columnconfigure(0, weight=1)
         table.rowconfigure(0, weight=1)
         self.list = ttk.Treeview(table, columns=("name", "kind", "address"), show="headings",
-                                 height=8 if app.theme.modern else 10,
+                                 height=8 if app.theme.modern_layout else 10,
                                  selectmode="extended")
         for col, title, width in (("name", "Name", 230), ("kind", "Type", 100), ("address", "Address", 420)):
             self.list.heading(col, text=title, anchor="w")
@@ -1288,13 +1296,27 @@ PAGE_GLYPHS = {"general": "settings", "downloads": "download", "automatic": "bol
                "updates": "refresh", "about": "info"}
 
 
+class _Filled(dict):
+    """Settings' choices, by name: one asked for from a page not filled yet fills the pages left first (see
+    SettingsDialog.build_all)."""
+
+    def __init__(self, dialog: "SettingsDialog"):
+        super().__init__()
+        self.dialog = dialog
+
+    def __missing__(self, key):
+        if self.dialog.fill_rest() and key in self:
+            return self[key]
+        raise KeyError(key)
+
+
 class SettingsDialog(Dialog):
     def __init__(self, app: "App", tab: str = "general"):
         super().__init__(app.root, app.theme, "Settings")
         self.app = app
         s = app.manager.settings
         px = app.theme.px
-        self.v: dict[str, tk.Variable] = {}
+        self.v: dict[str, tk.Variable] = _Filled(self)
 
         def var(name, value=None, kind=None):
             value = getattr(s, name) if value is None else value
@@ -1304,7 +1326,7 @@ class SettingsDialog(Dialog):
             self.v[name] = v
             return v
 
-        self.own: dict[str, tuple] = {}  # the choices on customize.py's pages: name -> (variable, its values' labels)
+        self.own: dict[str, tuple] = _Filled(self)  # the choices on customize.py's pages: name -> (variable, its values' labels)
         self.own_keys, self.own_categories = dict(s.keys), [dict(c) for c in s.categories]
         self.notify = {"toast_corner": tk.StringVar(value=s.toast_corner), "quiet_fullscreen": tk.BooleanVar(value=s.quiet_fullscreen),
                        "sound_done": tk.StringVar(value=s.sound_done), "sound_failed": tk.StringVar(value=s.sound_failed)}
@@ -1320,10 +1342,43 @@ class SettingsDialog(Dialog):
             nb.add(frame, text=label)
             tabs[key] = frame
 
-        self._fill_pages(tabs, var)
+        # The pages are filled as they're needed: the one asked for (and those before it) now, the rest a moment after
+        # the window shows, a page at a time, so it opens at once. (Filling all fifteen took a second.)
+        self._tabs, self._built, self._building, self._more = tabs, set(), False, None
+        self._pages_left = self._build_pages(tabs, var)
+        self._at_first = None
+        self._build_until(tab if tab in tabs else "general")
+
+        buttons = self._footer
+        make_button(buttons, text="Cancel", command=self.cancel).pack(side="left")
+        make_button(buttons, text="Save", style="Accent.TButton", command=self._save).pack(side="left", padx=(px(8), 0))
+        order_buttons(self.theme, buttons)
+        self._shortcuts_at_first = {place: bool(sv.get()) for place, sv in self.shortcut_vars.items()}
+        self._first_values = self._values()
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Escape>", lambda e: self._close())
+        nb.select(list(tabs).index(tab) if tab in tabs else 0)
+        if tab == "updates":  # (Help > Check for updates)
+            self.after(150, self._update_action)
+        self.bind("<Motion>", lambda e: self.__dict__.__setitem__("_moved_at", time.perf_counter()), add="+")
+        self._more = self.after(self.FILL_AFTER, self._build_more)
+        self.show()
+
+    # ---- filling the pages
+
+    FILL_AFTER = 300  # ms after opening before the other pages are filled (the window has arrived by then)
+
+    def _build_pages(self, tabs: dict, var):
+        """Fill the pages, one at a time and in this order (a page may use what an earlier one made): yields each page's
+        key once it's filled. See _build_until."""
+        app, s, px = self.app, self.app.manager.settings, self.app.theme.px
+        yield from self._fill_pages(tabs, var)
         customize.fill_window(self, tabs["window"], var)
+        yield "window"
         self._fill_accessibility(tabs["accessibility"], var)
+        yield "accessibility"
         self._fill_privacy(tabs["privacy"], var)
+        yield "privacy"
 
         # ---- Limits: speed by time of day, and a data cap
         lm = tabs["limits"]
@@ -1375,6 +1430,7 @@ class SettingsDialog(Dialog):
             self, self.theme, self.meanwhile).show()).pack(side="left")
         ttk.Label(row, text="For metered internet, the battery, games, other programs.", style="Small.TLabel").pack(
             side="left", padx=(px(12), 0))
+        yield "limits"
 
         # ---- Logins
         lg = tabs["logins"]
@@ -1420,6 +1476,7 @@ class SettingsDialog(Dialog):
         make_button(side, text="Add…", command=self._add_login).pack(fill="x")
         make_button(side, text="Remove", command=self._remove_login).pack(fill="x", pady=(px(6), 0))
         self._fill_logins()
+        yield "logins"
 
         # ---- Browser: extensions made for aria2, and Downstream's own (work in progress, off for now: see
         # integration/__init__.py)
@@ -1454,6 +1511,7 @@ class SettingsDialog(Dialog):
                            "mode on. The extension also adds “Download with Downstream” to link menus, and sends the "
                            "page's cookies so downloads that need you to be signed in keep working.").grid(
                 row=11, column=0, columnspan=3, sticky="w", pady=(px(8), 0))
+        yield "browser"
 
         # ---- Scheduler
         sc = tabs["scheduler"]
@@ -1503,18 +1561,106 @@ class SettingsDialog(Dialog):
         ttk.Label(sc, style="Small.TLabel", wraplength=px(395), justify="left",
                   text="Sleep and shut down give you 60 seconds to cancel, then switch back to “Do nothing”.").grid(
             row=11, column=1, columnspan=2, sticky="w", pady=(px(6), 0))
+        yield "scheduler"
 
         self._fill_updates(tabs["updates"], var("check_updates"))
+        yield "updates"
         self._fill_about(tabs["about"])
+        yield "about"
 
-        buttons = self._footer
-        make_button(buttons, text="Cancel", command=self.cancel).pack(side="left")
-        make_button(buttons, text="Save", style="Accent.TButton", command=self._save).pack(side="left", padx=(px(8), 0))
-        order_buttons(self.theme, buttons)
-        nb.select(list(tabs).index(tab) if tab in tabs else 0)
-        if tab == "updates":  # (Help > Check for updates)
-            self.after(150, self._update_action)
-        self.show()
+    @staticmethod
+    def _startup_plays(look: str | None, kept: str) -> bool:
+        """Whether the startup animation has a say: only the looks with one, and not while movement is kept to a
+        minimum (kept: Reduce movement, as saved: system, on or off)."""
+        less = not winapi.animations_on() if kept == "system" else kept == "on"
+        return look in ("modernized", "modern") and not less
+
+    def _build_until(self, key: str) -> None:
+        """Fill the pages up to this one (with those before it: see _build_pages)."""
+        while self._pages_left is not None and key not in self._built:
+            self._build_next()
+
+    def build_all(self) -> None:
+        """Fill every page still empty (to search them all, or read what's chosen on them)."""
+        while self._pages_left is not None:
+            self._build_next()
+
+    def _build_next(self) -> None:
+        self._building = True
+        try:
+            key = next(self._pages_left, None)
+        finally:
+            self._building = False
+        if key is None:
+            self._pages_left = None
+            if self._more is not None:
+                self.after_cancel(self._more)
+                self._more = None
+            # (the settings as the pages read them: sizes and times rounded as shown. Unless something was changed
+            # before the last page was filled: then whatever differs from the settings counts, see _changed)
+            chosen = self._chosen(quiet=True)
+            self._at_first = chosen if self._values(self._first_values) == self._first_values else None
+            return
+        self._built.add(key)
+        cards.lay(self.theme, self._tabs[key])  # (Modernized: each group of settings on a card)
+        first = self.__dict__.get("_first_values")
+        if first is not None:  # (what this page holds as it's made, as for those made at first: see _close)
+            for name, value in self._values().items():
+                first.setdefault(name, value)
+
+    STILL = 0.35  # s the pointer has been still before the next page is filled (filling one holds the window a moment)
+
+    def _build_more(self) -> None:
+        """Fill the next page while the window is open, and the pointer still: what's done with it never waits."""
+        self._more = None
+        if self._pages_left is None or not self.winfo_exists():
+            return
+        if time.perf_counter() - self.__dict__.get("_moved_at", 0.0) < self.STILL:
+            self._more = self.after(120, self._build_more)
+            return
+        self._build_next()
+        if self._pages_left is not None:
+            self._more = self.after(30, self._build_more)  # (time to draw and answer in between)
+
+    def _values(self, only: dict | None = None) -> dict:
+        """What the pages hold now: each of their variables' value, and the lists changed in windows of their own."""
+        found: dict[str, object] = {}
+
+        def walk(x, depth: int) -> None:
+            if isinstance(x, tk.Variable):
+                try:
+                    found[str(x)] = str(self.tk.globalgetvar(str(x)))
+                except tk.TclError:
+                    found[str(x)] = None
+            elif depth < 3 and isinstance(x, dict):
+                for y in x.values():
+                    walk(y, depth + 1)
+            elif depth < 3 and isinstance(x, (list, tuple)):
+                for y in x:
+                    walk(y, depth + 1)
+
+        for name, value in list(self.__dict__.items()):
+            if name in ("_logins", "_rules", "_site_rules", "own_keys", "own_categories"):
+                found[name] = repr(value)
+            elif name != "children" and isinstance(value, (tk.Variable, dict, list, tuple)):
+                walk(value, 0)
+        return found if only is None else {k: found.get(k) for k in only}
+
+    def fill_rest(self) -> bool:
+        """Fill the pages left, unless they're all filled or being filled now; whether it did."""
+        d = self.__dict__
+        if d.get("_pages_left") is None or d.get("_building"):
+            return False
+        self.build_all()
+        return True
+
+    def __getattr__(self, name: str):
+        # Something on a page not filled yet: fill the rest, then look again. (Python only asks here for what isn't there;
+        # what other windows look for on any window isn't on the pages.)
+        if name.startswith(("__", "_ds", "_app_", "_timers")) or not self.fill_rest():
+            raise AttributeError(name)
+        return getattr(self, name)
+
 
     # ---- the window: the pages down the left, the one chosen on the right
 
@@ -1534,7 +1680,11 @@ class SettingsDialog(Dialog):
 
         def choose(key):
             self.search.close()
+            self._build_until(key)
+            moved = nb.index("current") != order.index(key)
             self.notebook.select(order.index(key))
+            if moved:
+                self._page_moved()
 
         if theme.modern:
             from . import fx
@@ -1544,9 +1694,10 @@ class SettingsDialog(Dialog):
                                 item_height=31)
             size = (570, 486)
         else:
-            nav = SideNav(left, theme, items, choose, width=px(176))
-            tk.Frame(self.body, bg=c["border"], width=1).grid(row=0, column=0, sticky="nse")
-            size = (550, 420)
+            nav = SideNav(left, theme, items, choose, width=px(200 if theme.modern_layout else 176))
+            tk.Frame(self.body, bg=c.get("line", c["border"]), width=1).grid(row=0, column=0, sticky="nse")
+            # (Modernized: the modern look's room, and a little wider for the cards round each group of settings)
+            size = (590, 486) if theme.modern_layout else (550, 420)
         if theme.access.zoom > 1:  # (letters don't all grow by exactly as much)
             size = (round(size[0] * 1.05), round(size[1] * 1.03))
         self.nav = nav
@@ -1557,8 +1708,13 @@ class SettingsDialog(Dialog):
         right.columnconfigure(0, weight=1)
         title = self.page_title = ttk.Label(right, style="Title.TLabel")
         title.grid(row=0, column=0, sticky="w", pady=(0, px(14)))
+        # The page stands in a holder of its size, where it can rise the last few pixels into place when it's chosen
+        # (motion.page_change); the footer, made after it, stays over it meanwhile.
+        stage = self._stage = ttk.Frame(right)
+        stage.grid(row=1, column=0, sticky="nsew")
         nb = ttk.Notebook(right, style="Bare.TNotebook", width=px(size[0]), height=px(size[1]))
-        nb.grid(row=1, column=0, sticky="nsew")
+        nb.place(in_=stage, x=0, y=0, relwidth=1, relheight=1)
+        stage.configure(width=nb.winfo_reqwidth(), height=nb.winfo_reqheight())
         self._footer = ttk.Frame(right)
         self._footer.grid(row=2, column=0, sticky="e", pady=(px(16), 0))
 
@@ -1566,6 +1722,7 @@ class SettingsDialog(Dialog):
             title.configure(text=text or pages[nb.index("current")][1])
 
         def changed(_event=None):
+            self._build_until(order[nb.index("current")])  # (chosen some other way than the list: Ctrl+Tab, say)
             if not self.search.active:
                 show_title()
             nav.select(order[nb.index("current")])
@@ -1576,13 +1733,20 @@ class SettingsDialog(Dialog):
 
         def step(by):  # Ctrl+Tab and Ctrl+Page Up/Down, as in any tabbed window
             self.search.close()
-            nb.select((nb.index("current") + by) % len(order))
+            to = (nb.index("current") + by) % len(order)
+            self._build_until(order[to])
+            nb.select(to)
+            self._page_moved()
             return "break"
 
         for sequence, by in (("<Control-Tab>", 1), ("<Control-Shift-Tab>", -1), ("<Control-Next>", 1),
                              ("<Control-Prior>", -1)):
             self.bind(sequence, lambda e, by=by: step(by))
         return nb
+
+    def _page_moved(self) -> None:
+        """The page just chosen comes up into place out of the background (the EG apps' page change)."""
+        motion.page_change(self._stage, self.theme.c["bg"], self.notebook)
 
     def _group(self, frame: ttk.Frame, row: int, title: str) -> int:
         """A heading over a group of settings; returns the next row."""
@@ -1614,8 +1778,8 @@ class SettingsDialog(Dialog):
         feeds.FeedsDialog(self.app, self)
         self.feeds_note.configure(text=feeds.last_look(self.app.settings))
 
-    def _fill_pages(self, tabs: dict, var) -> None:
-        """General, Downloads, Automatic, Appearance, Connection and Advanced."""
+    def _fill_pages(self, tabs: dict, var):
+        """General, Downloads, Automatic, Appearance, Connection and Advanced: yields each one's key once it's filled."""
         app, s, px = self.app, self.app.manager.settings, self.theme.px
         label_pad = {"sticky": "w", "padx": (0, px(16)), "pady": px(4)}
 
@@ -1639,6 +1803,11 @@ class SettingsDialog(Dialog):
                 self.shortcut_vars[place] = tk.BooleanVar(value=shortcuts.has_shortcut(place))
                 self._check(g, r, label, self.shortcut_vars[place])
                 r += 1
+        # (Modernized's, see opening.py, and the retired modern look's: the box follows the look chosen, see sync_startup)
+        self._startup_box = self._check(g, r, "Play the startup animation", var("startup_animation"))
+        # (right from the start: Appearance, where the look is chosen, may not be filled yet)
+        self._startup_box.state(["!disabled"] if self._startup_plays(s.look, s.reduce_motion) else ["disabled"])
+        r += 1
         r = self._group(g, r, "Notifications")
         for name, label in (("notify_complete", "When a download finishes"), ("notify_failed", "When a download fails"),
                             ("sound", "Play a sound with them")):
@@ -1654,6 +1823,7 @@ class SettingsDialog(Dialog):
             r += 1
         r = self._group(g, r, "Power")
         self._check(g, r, "Keep the computer awake while downloading", var("prevent_sleep"))
+        yield "general"
 
         # ---- Downloads
         d = tabs["downloads"]
@@ -1682,6 +1852,7 @@ class SettingsDialog(Dialog):
         self._check(d, r, "Test them for damage when they finish", var("test_archives"))
         self._check(d, r + 1, "Extract zip, tar, 7z and rar archives when they finish", extract)
         self._follow(extract, self._check(d, r + 2, "Then delete the archive", var("extract_delete"), indent=True))
+        yield "downloads"
 
         # ---- Automatic: what comes by itself, and what's done again by itself
         a = tabs["automatic"]
@@ -1721,18 +1892,34 @@ class SettingsDialog(Dialog):
                      width=24).grid(row=r, column=1, columnspan=2, sticky="w", pady=px(3))
         ttk.Label(a, text="If the site was busy or out of reach. (Not if the file is gone, say.)", style="Small.TLabel").grid(
             row=r + 1, column=0, columnspan=3, sticky="w")
+        yield "automatic"
 
         # ---- Appearance
         p = tabs["appearance"]
         r = self._group(p, 0, "Look and theme")
         self.look_var = tk.StringVar(value=LOOK_LABELS[s.look])
         self.theme_var = tk.StringVar(value=THEME_LABELS[s.theme])
-        for label, variable, values in (("Look", self.look_var, list(LOOK_LABELS.values())),
-                                        ("Theme", self.theme_var, list(THEME_LABELS.values()))):
-            ttk.Label(p, text=label).grid(row=r, column=0, **label_pad)
-            ttk.Combobox(p, textvariable=variable, values=values, state="readonly", width=26).grid(
-                row=r, column=1, sticky="w", pady=px(4))
-            r += 1
+        self.shade_var = tk.StringVar(value=SHADE_LABELS[s.dark_shade])
+        ttk.Label(p, text="Look").grid(row=r, column=0, **label_pad)
+        ttk.Combobox(p, textvariable=self.look_var, values=[LOOK_LABELS[k] for k in config.looks()],  # (config.MODERN_LOOK)
+                     state="readonly", width=26).grid(row=r, column=1, sticky="w", pady=px(4))
+        ttk.Label(p, text="Theme").grid(row=r + 1, column=0, **label_pad)
+        both = ttk.Frame(p)
+        both.grid(row=r + 1, column=1, columnspan=2, sticky="w", pady=px(4))
+        ttk.Combobox(both, textvariable=self.theme_var, values=list(THEME_LABELS.values()), state="readonly",
+                     width=26).pack(side="left")
+        r += 2
+        # A dark window's shade, beside the theme (Modernized's own): Near-black, Black or Soft grey.
+        shade = ttk.Combobox(both, textvariable=self.shade_var, values=list(SHADE_LABELS.values()), state="readonly", width=12)
+        shade.pack(side="left", padx=(px(8), 0))
+        shade.said_as = "Dark background"
+        Tooltip(shade, lambda: i18n.auto("Dark background"), self.theme)
+
+        def sync_shade(*_):
+            shade.configure(state="readonly" if self.look_var.get() == LOOK_LABELS["modernized"] else "disabled")
+
+        self.look_var.trace_add("write", sync_shade)
+        sync_shade()
         self.languages = [("auto", "Same as Windows")] + i18n.available()
         self.language_var = None
         if len(self.languages) > 2:  # (once there's a language besides English to choose: see i18n)
@@ -1746,24 +1933,34 @@ class SettingsDialog(Dialog):
         r = customize.fill_units(self, p, r)
         self._check(p, r, "Fetch a picture of each download from the page it came from", var("fetch_pictures"))
         r += 1
-        r = self._group(p, r, "Motion")
-        motion = [self._check(p, r, "Moving gradients and effects", var("animations")),
-                  self._check(p, r + 1, "Play the startup animation", var("startup_animation"))]
-
-        still = ttk.Label(p, text="", style="Small.TLabel")
-        still.grid(row=r + 2, column=0, columnspan=3, sticky="w", padx=(px(24), 0))
         self.motion_var = tk.StringVar(value=MOTION_LABELS[s.reduce_motion])
+        if config.MODERN_LOOK:  # (the modern look's own)
+            r = self._group(p, r, "Motion")
+            motion = [self._check(p, r, "Moving gradients and effects", var("animations"))]
+            still = ttk.Label(p, text="", style="Small.TLabel")
+            still.grid(row=r + 1, column=0, columnspan=3, sticky="w", padx=(px(24), 0))
 
-        def sync_motion(*_):  # only the modern look moves, and only if that's not to be kept to a minimum
+            def sync_motion(*_):  # only the modern look moves, and only if that's not to be kept to a minimum
+                kept = {v: k for k, v in MOTION_LABELS.items()}[self.motion_var.get()]
+                less = not winapi.animations_on() if kept == "system" else kept == "on"
+                modern = self.look_var.get() == LOOK_LABELS["modern"]
+                for box in motion:
+                    box.state(["!disabled"] if modern and not less else ["disabled"])
+                still.configure(text="Movement is kept to a minimum (see Accessibility)." if less else "")
+
+            for variable in (self.look_var, self.motion_var):
+                variable.trace_add("write", sync_motion)
+            sync_motion()
+
+        def sync_startup(*_):  # (the box on General follows what's chosen here)
+            look = {v: k for k, v in LOOK_LABELS.items()}.get(self.look_var.get())
             kept = {v: k for k, v in MOTION_LABELS.items()}[self.motion_var.get()]
-            less = not winapi.animations_on() if kept == "system" else kept == "on"
-            for box in motion:
-                box.state(["!disabled"] if self.look_var.get() == LOOK_LABELS["modern"] and not less else ["disabled"])
-            still.configure(text="Movement is kept to a minimum (see Accessibility)." if less else "")
+            self._startup_box.state(["!disabled"] if self._startup_plays(look, kept) else ["disabled"])
 
         for variable in (self.look_var, self.motion_var):
-            variable.trace_add("write", sync_motion)
-        sync_motion()
+            variable.trace_add("write", sync_startup)
+        sync_startup()
+        yield "appearance"
 
         # ---- Connection
         c = tabs["connection"]
@@ -1813,6 +2010,7 @@ class SettingsDialog(Dialog):
         sync_proxy()
         ttk.Label(c, text="e.g. 127.0.0.1:8080, http://user:pass@proxy:3128\nor socks5h://127.0.0.1:9050",
                   style="Small.TLabel", justify="left").grid(row=r + 1, column=1, columnspan=2, sticky="w")
+        yield "connection"
 
         # ---- Advanced: what hardly anyone needs to change
         c = tabs["advanced"]  # (number() fills whichever page c is)
@@ -1832,6 +2030,7 @@ class SettingsDialog(Dialog):
         # browser extension, when it's part of the app).
         r = self._group(c, r + 2, "Opening links from other programs")
         number(r, "server_port", "Local port", 1024, 65535, app.server_status_text(), value=s.server_port)
+        yield "advanced"
 
     def _change_keys(self):
         dialog = customize.KeysDialog(self.app, self)
@@ -1874,10 +2073,18 @@ class SettingsDialog(Dialog):
             self._fill_site_rules()
 
     def destroy(self):
-        stop = getattr(self, "_update_stop", None)
+        more = self.__dict__.get("_more")
+        if more is not None:  # (the pages still to be filled: not now)
+            self.after_cancel(more)
+            self._more = None
+        stop = self.__dict__.get("_update_stop")
         if stop is not None:
             stop.set()  # an update being downloaded: closing Settings stops it
         self.app.aria2.trial = False
+        try:
+            self.withdraw()  # (gone from the screen at once: taking its hundreds of parts apart takes a moment)
+        except tk.TclError:
+            pass
         super().destroy()
 
     def _empty_note(self, tree: ttk.Treeview, text: str) -> tk.Label:
@@ -2131,7 +2338,15 @@ class SettingsDialog(Dialog):
             self._logins = [e for e in self._logins if e["site"] not in chosen]
             self._fill_logins()
 
-    def _save(self):
+    def _chosen(self, quiet: bool = False) -> tuple[Settings, dict[str, bool]] | None:
+        """The settings as chosen on the pages, and the shortcuts wanted; None if something can't be used as it is (which is
+        said, unless `quiet`)."""
+
+        def refuse(title: str, text: str, kind: str = "warning") -> None:
+            if not quiet:
+                show_message(self, self.theme, title, text, kind)
+
+        self.build_all()
         s = self.app.manager.settings.copy()
         v = self.v
         s.site_logins = [dict(e) for e in self._logins]
@@ -2142,8 +2357,7 @@ class SettingsDialog(Dialog):
             if s.cap_bytes < 1024 ** 2:
                 raise ValueError
         except ValueError:
-            show_message(self, self.theme, "Data cap", "Enter the cap as a size such as 50 GB or 800 MB.", "warning")
-            return
+            return refuse("Data cap", "Enter the cap as a size such as 50 GB or 800 MB.", "warning")
         for name in ("category_subfolders", "queue_at_start", "notify_complete", "notify_failed", "sound", "prevent_sleep",
                      "preserve_timestamp", "clipboard_monitor", "confirm_exit", "confirm_delete", "launch_at_startup",
                      "https_first", "guard_local", "private_requests", "mark_source", "encrypt_names",
@@ -2166,10 +2380,10 @@ class SettingsDialog(Dialog):
         self._save_accessibility(s)
         s.hide_with, s.vpn_adapter = self._hiding()
         if s.hide_with == "vpn" and not s.vpn_adapter:
-            show_message(self, self.theme, "Privacy", "Choose which network connection is your VPN's.", "warning")
-            return
+            return refuse("Privacy", "Choose which network connection is your VPN's.", "warning")
         s.theme = next(k for k, label in THEME_LABELS.items() if label == self.theme_var.get())
         s.look = next((k for k, label in LOOK_LABELS.items() if label == self.look_var.get()), s.look)
+        s.dark_shade = next((k for k, label in SHADE_LABELS.items() if label == self.shade_var.get()), s.dark_shade)
         if self.language_var is not None:
             s.language = next((code for code, name in self.languages if name == self.language_var.get()), s.language)
         s.max_concurrent =int_value(v["max_concurrent"], 1, 50, s.max_concurrent)
@@ -2185,38 +2399,65 @@ class SettingsDialog(Dialog):
         try:
             s.global_speed_limit = parse_speed(self.limit_var.get())
         except ValueError:
-            show_message(self, self.theme, "Speed limit", "Enter a speed such as 500 KB/s or 2 MB/s.", "warning")
-            return
+            return refuse("Speed limit", "Enter a speed such as 500 KB/s or 2 MB/s.", "warning")
         if s.hide_with == "proxy" and not (s.proxy_mode == "custom" and s.proxy):
-            show_message(self, self.theme, "Privacy", "To hide behind a proxy, give its address on the Connection page: "
-                         "choose Custom there.", "warning")
-            return
+            return refuse("Privacy", "To hide behind a proxy, give its address on the Connection page: choose Custom there.",
+                          "warning")
         if s.proxy_mode == "custom" and not s.proxy:
-            show_message(self, self.theme, "Proxy", "Enter the proxy address, or choose another proxy option.", "warning")
-            return
+            return refuse("Proxy", "Enter the proxy address, or choose another proxy option.", "warning")
         s.clock = self._clock_setting()
         for kind in ("start", "stop"):
             value = self._sched_time(kind)
             if value is None:
                 example = "2:00 AM or 11:30 PM" if self._twelve else "02:00 or 23:30"
-                show_message(self, self.theme, "Scheduler", f"The {kind} time must look like {example}.", "warning")
-                return
+                return refuse("Scheduler", f"The {kind} time must look like {example}.", "warning")
             setattr(s, f"sched_{kind}", value)
         s.sched_days = [i for i, dv in enumerate(self.day_vars) if dv.get()]
         if s.sched_enabled and not s.sched_start and not s.sched_stop:
-            show_message(self, self.theme, "Scheduler", "Enter a start time or a stop time.", "warning")
-            return
+            return refuse("Scheduler", "Enter a start time or a stop time.", "warning")
         s.on_queue_complete = next(k for k, label in AFTER_LABELS.items() if label == self.after_var.get())
+        s.validate()
+        return s, {place: bool(sv.get()) for place, sv in self.shortcut_vars.items()}
+
+    def _save(self):
+        chosen = self._chosen()
+        if chosen is None:
+            return
+        s, wanted = chosen
         try:
             os.makedirs(s.download_dir, exist_ok=True)
         except OSError as e:
             show_message(self, self.theme, "Download folder", f"Cannot use that folder: {e.strerror or e}", "error")
             return
-        s.validate()
-        wanted = {place: bool(sv.get()) for place, sv in self.shortcut_vars.items()}
         self.destroy()
         self.app.apply_settings(s)
         self.app.apply_shortcuts(wanted)
+
+    def _changed(self) -> bool:
+        """Whether anything's been changed on the pages."""
+        chosen = self._chosen(quiet=True)
+        if chosen is None:
+            return True  # (something typed that can't be saved as it is)
+        s, wanted = chosen
+        return (self._at_first is None or chosen != self._at_first) and (
+            s != self.app.manager.settings or wanted != self._shortcuts_at_first)
+
+    def _close(self):
+        """Closed with its X or Esc: what's been changed isn't lost without asking. (Cancel is a choice already.)"""
+        if self._pages_left is not None and self._values() == self._first_values:
+            # Closed before every page was filled, and nothing on those filled is changed: the rest hold the settings as
+            # they are, so they needn't be filled to know (that took a second, and closing seemed to hang).
+            self.cancel()
+            return
+        if not self._changed():
+            self.cancel()
+            return
+        answer = MessageDialog(self, self.theme, "Save your changes?", "You've changed some settings and not saved them yet.",
+                               kind="question", buttons=("Save", "Don't save", "Cancel")).show()
+        if answer == 0:
+            self._save()
+        elif answer == 1:
+            self.cancel()
 
     # ---- the scheduler's clock
 
@@ -2271,10 +2512,10 @@ class SettingsDialog(Dialog):
             running = sys.executable
         else:
             running = f"Python source, {Path(__file__).resolve().parents[2]}"
-        windows = f"Windows {platform.release()}, build {platform.version()}" if winapi.IS_WINDOWS else platform.platform()
+        windows = _system()
         return [
             ("Version", VERSION),
-            ("Look", f"{i18n.auto('Modern' if theme.modern else 'Legacy')}, {i18n.auto(theme.name.capitalize()).lower()}"),
+            ("Look", f"{i18n.auto(LOOK_LABELS[theme.look].split(' (')[0])}, {i18n.auto(theme.name.capitalize()).lower()}"),
             ("Running from", running),
             ("Python", f"{platform.python_version()}, Tk {self.tk.call('info', 'patchlevel')}"),
             ("System", windows),
@@ -2283,10 +2524,10 @@ class SettingsDialog(Dialog):
         ]
 
     def _logo(self, parent) -> tk.Widget:
-        """The logo, drawn at a larger size: the modern look's, or the original one in the legacy look."""
+        """The logo, drawn at a larger size: the modern look's (and Modernized's), or the original one in the legacy look."""
         theme, px = self.app.theme, self.app.theme.px
         size = px(64)
-        if theme.modern:
+        if theme.modern_layout:
             from .modern import logo_image
 
             image = logo_image(self, size, stops=theme.logo_stops)
@@ -2316,7 +2557,7 @@ class SettingsDialog(Dialog):
         f = ttk.Frame(tab)
         f.grid(row=0, column=0, sticky="we")
         f.columnconfigure(2, weight=1)
-        wide = px(550 if app.theme.modern else 530)  # (the page's width, near enough)
+        wide = px(550 if app.theme.modern_layout else 530)  # (the page's width, near enough)
         ttk.Label(f, text="Catch downloads from your browser", style="Bold.TLabel").grid(
             row=0, column=0, columnspan=5, sticky="w")
         ttk.Label(f, style="Small.TLabel", justify="left", wraplength=wide, text=(
@@ -2805,7 +3046,7 @@ class BrowserSetupDialog(Dialog):
     def _copy(self, text: str, button=None):
         self.clipboard_clear()
         self.clipboard_append(text)
-        if button is not None and self.app.theme.modern:  # it says so for a moment (the modern look)
+        if button is not None and self.app.theme.modern_layout:  # it says so for a moment (not in the legacy look)
             button.configure(text="Copied")
             self.after(fx.HOLD, lambda: button.winfo_exists() and button.configure(text="Copy"))
 
@@ -3128,9 +3369,12 @@ AFTER_LABELS = {
 }
 
 LOOK_LABELS = {
+    "modernized": "Modernized",
     "modern": "Modern",
     "legacy": "Legacy (the original look)",
 }
+# Modernized's dark windows (Settings.dark_shade).
+SHADE_LABELS = {"dark": N_("Near-black"), "black": N_("Black"), "grey": N_("Soft grey")}
 
 
 CONTRAST_LABELS = {"system": "Same as Windows", "normal": "Standard", "high": "Higher"}

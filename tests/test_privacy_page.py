@@ -21,13 +21,13 @@ ADAPTERS = [route.Adapter("Ethernet", "Realtek", 5, 5, ("192.168.1.5",), True),
 class PrivacyPageTests(_WindowTests):
     """(With WindowTests' ways of opening a window; its own tests aren't run again here.)"""
 
-    def page(self, look="modern", **settings):
+    def page(self, look="modernized", **settings):
         app = self.make(look=look, **settings)
         with mock.patch.object(route, "adapters", lambda: ADAPTERS):
             return app, self.open_settings(app, "privacy")
 
     def test_choosing_and_saving(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app, d = self.page(look)
                 self.assertEqual(d.notebook.tab("current", "text"), "Privacy")
@@ -110,7 +110,7 @@ class PrivacyPageTests(_WindowTests):
                 at=1e9)
         vpn = S("198.51.100.200", "2001:db8:9999:8888:7777:6666:5555:4444", "Amsterdam, NL", "Some Hosting Company B.V.",
                 way="vpn", at=1e9 + 600)
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app, d = self.page(look)
                 values = [value for _, value in d.seen_rows]
@@ -151,7 +151,7 @@ class PrivacyPageTests(_WindowTests):
                 self.app = None
 
     def test_it_fits_at_every_size(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             for size in (100, 125, 150):
                 with self.subTest(look=look, size=size):
                     app = self.make(look=look, text_size=size)

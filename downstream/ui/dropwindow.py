@@ -71,14 +71,14 @@ class DropWindow(tk.Toplevel):
         self.geometry(f"+{at[0]}+{at[1]}")
         self.update_idletasks()
         self.deiconify()
-        if self.theme.modern:
+        if self.theme.modern_layout:
             winapi.set_round_corners(self)
         if winapi.IS_WINDOWS:
             self.drop = DropTarget(winapi.top_window(self.winfo_id()))
         self.show_progress()
 
     def _make_icon(self, size: int):
-        if self.theme.modern:
+        if self.theme.modern_layout:
             from .modern import logo_image
 
             return logo_image(self, size)

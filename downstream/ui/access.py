@@ -84,6 +84,14 @@ _HIGH_LEGACY = {
     "light": {"accent": "#1442b0", "accent_hover": "#0e338c", "select": "#c6d8ff", "select_side": "#c6d8ff",
               "link": "#0e338c", "bar_done": "#1e53cf"},
 }
+# Modernized's orange, lightened (dark) or darkened (light) to 7:1 against the window, with whichever ink reads better on
+# it; hairlines as strong as edges, as the EG apps' contrast themes have them.
+_HIGH_MODERNIZED = {
+    "dark": {"accent": "#ff7a3d", "accent_hover": "#ff8a54", "accent_text": "#000000", "select": "#572915",
+             "select_side": "#572915", "link": "#ffa277", "bar_done": "#ff7a3d"},
+    "light": {"accent": "#8b4322", "accent_hover": "#7a3b1e", "accent_text": "#ffffff", "select": "#e5d6ce",
+              "select_side": "#e5d6ce", "link": "#72371c", "bar_done": "#8b4322"},
+}
 # Blue and orange are told apart with any of the common kinds of colour blindness.
 _SAFE = {"dark": {"success": "#5ab0ff", "warning": "#f5d547", "danger": "#ff9a4d", "danger_fill": "#b34a00"},
          "light": {"success": "#0a5cad", "warning": "#6b5600", "danger": "#a84300", "danger_fill": "#a84300"}}
@@ -98,6 +106,8 @@ def colors(palette: dict[str, str], theme: str, look: str, access: Access) -> di
         high = dict(_HIGH[theme])
         if look == "legacy":
             high.update(_HIGH_LEGACY[theme])
+        elif look == "modernized":
+            high.update(_HIGH_MODERNIZED[theme], line=high["border"])
         # (the legacy look has no gradient)
         c.update({k: v for k, v in high.items() if k in c or k in ("link", "danger_fill", "mark")})
     if access.safe_colors:

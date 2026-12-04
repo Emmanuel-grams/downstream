@@ -1,11 +1,16 @@
-"""Downstream's logo, "Fold": a down arrow folded from one ribbon. A blue shaft runs down behind two planes, violet
-and cyan, the cyan one folded over the violet.
+"""Downstream's logo, "Level": an arrow drops into a ring that is filling with water, a download as a rising level. It's
+one of the EG apps' icons, as Freepad's and EG Player's are: their dark tile with a soft orange glow and a light rim, and
+one grey, one orange and one white part, each lit along its top and shaded along its foot, with a shadow under it.
+(Until December 2026 it was "Fold", an arrow folded from a ribbon.)
 
-Drawn from its geometry at any size (the window's own pictures, and tools/make_icons.py for the .ico), on a grid of
-48 units. design/icons/svg/4-fold.svg is the same drawing as a vector. Plain Python, without Tk.
+Drawn from its geometry at any size (the window's own pictures, and tools/make_icons.py for the .ico), on a grid of 256
+units, in plain Python without Tk. design/icons/eg/river/5-level.svg is the same drawing as a vector (made by
+design/icons/make_eg_samples.py, which draws the EG family's way). Below 32 pixels there are no bevels, shadows or
+glow, and below 48 the parts are thicker and on whole pixels, so they stay apart and crisp.
 
-It comes in two layers, the shaft (behind) and the planes (in front), so the startup animation can drop the shaft
-in behind the planes. The shadows are part of whichever layer they fall on, so the two together are the logo.
+It comes in layers, so the startup animation can pour the water in: "tile" (the tile and the ring), "water" (which
+can be drawn at any level, its wave anywhere along) and "arrow" (with its shadow). "body" is the tile with its water;
+"all" is the three, one over another.
 """
 
 from __future__ import annotations
@@ -14,16 +19,33 @@ import math
 import struct
 import zlib
 
-GRID = 48
-SMALL = 22  # up to this many pixels: thicker shapes and no shadows
+GRID = 256
+FX = 32  # from this many pixels: bevels, shadows and the glow
+_N = 5  # the tile: a superellipse, |x|^5 + |y|^5 = a^5, as near as matters to the EG apps' continuous-curvature square
+_R2 = 1 / math.sqrt(2)
 
-V1, V2, V3 = (0x9B, 0x78, 0xFF), (0x7C, 0x4D, 0xFF), (0x65, 0x39, 0xEA)  # violet
-B1, B2, B3 = (0x4D, 0x8A, 0xFF), (0x3B, 0x6F, 0xF5), (0x30, 0x59, 0xDE)  # blue
-C1, C2, C3 = (0x38, 0xD0, 0xF4), (0x0A, 0x94, 0xDA), (0x0B, 0x7C, 0xC6)  # cyan
-SHADE = (0x0B, 0x12, 0x40)
-USUAL = ((V1, V2, V3), (B1, B2, B3), (C1, C2, C3))
 
-_R2 = math.sqrt(0.5)
+def _rgb(s: str) -> tuple[float, float, float]:
+    return tuple(float(int(s[i:i + 2], 16)) for i in (1, 3, 5))
+
+
+WHITE, BLACK = (255.0, 255.0, 255.0), (0.0, 0.0, 0.0)
+ORANGE = ("#ffb070", "#ff7a3d", "#ee4a1c")  # the water: EG's orange (#ff7a3d), lighter at the top, deeper below
+USUAL = None  # (the usual colours: inks(None))
+
+
+def _blend(a, b, t):
+    return tuple(p + (q - p) * t for p, q in zip(a, b))
+
+
+def inks(stops) -> dict:
+    """The logo's colours that can change: its own, or, for a set of three (#rrggbb, as the modern look's gradient
+    runs), the water from the first to the third, and its glow in the second."""
+    if not stops:
+        light, mid, deep = (_rgb(s) for s in ORANGE)
+        return {"water": (light, mid, deep), "glow": _rgb("#ff6a2b"), "foot": _rgb("#8a1e00")}
+    a, b, c = (_rgb(s) for s in stops)
+    return {"water": (_blend(a, WHITE, 0.18), b, c), "glow": b, "foot": _blend(c, BLACK, 0.55)}
 
 
 class _Paint:
@@ -47,130 +69,298 @@ class _Paint:
         return self.table[0 if t <= 0 else 255 if t >= 1 else int(t * 255 + 0.5)]
 
 
-class _Bar:
-    """A rectangle with rounded corners, turned: centre, half length (along its own axis), half width, radius."""
-
-    def __init__(self, cx, cy, length, width, radius, ux, uy):
-        self.cx, self.cy, self.radius, self.ux, self.uy = cx, cy, radius, ux, uy
-        self.a, self.b = length - radius, width - radius
-
-    def distance(self, x, y):
-        """To its edge, in units (negative inside)."""
-        x, y = x - self.cx, y - self.cy
-        p = abs(x * self.ux + y * self.uy) - self.a
-        q = abs(y * self.ux - x * self.uy) - self.b
-        if p <= 0 or q <= 0:
-            return max(p, q) - self.radius
-        return math.sqrt(p * p + q * q) - self.radius
+def _phi(d: float, blur: float) -> float:
+    """How much of a shape, blurred by `blur`, covers a point `d` outside its edge (negative: inside)."""
+    return 0.5 * math.erfc(d * _R2 / blur)
 
 
-def _blend(a, b, t):
-    return tuple(p + (q - p) * t for p, q in zip(a, b))
+class _Part:
+    """A shape (its distance function, negative inside), its paint and its bevel: a lit top edge, a shaded foot and two
+    shadows under it (the EG icons' SVG filter, worked out from the distance)."""
+
+    def __init__(self, distance, paint, foot, hi, lo, shadow, d=1.0, drop=6.0, blur=7.0):
+        self.distance, self.paint, self.foot = distance, paint, foot
+        self.hi, self.lo, self.shade, self.drop, self.blur = hi, lo, shadow, drop, blur
+        self.soft = 1.3 * d  # (the bevel's blur)
+        self.hx, self.hy, self.lx, self.ly = .6 * d, 2.4 * d, .6 * d, 3.12 * d
+        self.deep = -(4 * self.soft + self.ly + 1)  # further inside than this, no bevel reaches
+        self.far = 3.2 * blur + drop  # further outside than this, no shadow
+
+    def shadow(self, x, y, d0):
+        """How dark its shadows are at a point (it's d0 from the shape)."""
+        if d0 > self.far or d0 < -1.5:
+            return 0.0
+        sa = self.shade * _phi(self.distance(x, y - self.drop), self.blur)
+        sb = 0.7 * self.shade * _phi(self.distance(x, y - 1.6), 1.6)
+        return 1 - (1 - sa) * (1 - sb)
+
+    def colour(self, x, y, d0, bevel=True):
+        c = self.paint.at(x, y)
+        if not bevel or d0 < self.deep:
+            return c
+        lo = self.lo * (1 - _phi(self.distance(x + self.lx, y + self.ly), self.soft))
+        hi = self.hi * (1 - _phi(self.distance(x - self.hx, y - self.hy), self.soft))
+        f = self.foot
+        c = (c[0] + (f[0] - c[0]) * lo, c[1] + (f[1] - c[1]) * lo, c[2] + (f[2] - c[2]) * lo)
+        return (c[0] + (255 - c[0]) * hi, c[1] + (255 - c[1]) * hi, c[2] + (255 - c[2]) * hi)
 
 
-def inks(stops):
-    """The logo's colours: its own, or for a set of three (#rrggbb, as the modern look's gradient runs) the left plane in
-    the first, the shaft in the second and the right plane in the third, each shaded as its own are."""
-    if not stops:
-        return USUAL
-    white, black = (255, 255, 255), (0, 0, 0)
-    a, b, c = (tuple(int(s[i:i + 2], 16) for i in (1, 3, 5)) for s in stops)
-    deep = _blend(c, b, 0.35)
-    return ((_blend(a, white, 0.22), a, _blend(a, black, 0.16)), (_blend(b, white, 0.14), b, _blend(b, black, 0.18)),
-            (_blend(c, white, 0.12), _blend(deep, black, 0.08), _blend(deep, black, 0.22)))
+def _box(x, y, x0, y0, x1, y1, r):
+    """Distance to a rectangle with corners rounded by r."""
+    hx, hy = (x1 - x0) / 2 - r, (y1 - y0) / 2 - r
+    px, py = abs(x - (x0 + x1) / 2) - hx, abs(y - (y0 + y1) / 2) - hy
+    if px <= 0 or py <= 0:
+        return max(px, py) - r
+    return math.sqrt(px * px + py * py) - r
 
 
-def _shapes(size: int, colours=USUAL):
-    """The shaft, the left and the right plane for this size: [(bar, paint), ...]. The shaft's sides and top are
-    put on whole pixels, so it stays crisp."""
-    (V1, V2, V3), (B1, B2, B3), (C1, C2, C3) = colours
-    small = size <= SMALL
-    unit = size / GRID
+def _triangle(pts):
+    """Distance function of a triangle (corners in either order)."""
+    edges = []
+    for i in range(3):
+        (ax, ay), (bx, by) = pts[i], pts[(i + 1) % 3]
+        ex, ey = bx - ax, by - ay
+        edges.append((ax, ay, ex, ey, ex * ex + ey * ey))
+    turn = 1 if (pts[1][0] - pts[0][0]) * (pts[2][1] - pts[0][1]) - (pts[1][1] - pts[0][1]) * (pts[2][0] - pts[0][0]) > 0 else -1
 
-    def snap(v):
-        return round(v * unit) / unit
-
-    x0 = snap(18.5 if small else 18.6)
-    top = snap(2.5 if small else 2.6)
-    foot = 32.5 if small else 34.6
-    shaft = _Bar(GRID / 2, (top + foot) / 2, (foot - top) / 2, GRID / 2 - x0, 2, 0, 1)
-    if small:
-        left, right = (_Bar(x, 29.9, 13.576 + 2, 4.525 + 2, 2, _R2, s * _R2) for x, s in ((17.6, 1), (30.4, -1)))
-        return ((shaft, _Paint(0, 2, 0, 46, (0, B1), (1, B2))),
-                (left, _Paint(11.24, 2, 36.76, 46, (0, V2), (1, V3))),
-                (right, _Paint(42, 18, 20, 42, (0, C1), (.5, C2), (1, C3))))
-    left, right = (_Bar(x, 30.7, 13.294 + 2, 4.384 + 2, 2, _R2, s * _R2) for x, s in ((17.7, 1), (30.3, -1)))
-    return ((shaft, _Paint(0, 3, 0, 33, (0, B1), (.5, B2), (1, B3))),
-            (left, _Paint(9.88, 16, 26.12, 45, (0, V1), (.5, V2), (1, V3))),
-            (right, _Paint(41, 19, 20, 42, (0, C1), (.55, C2), (1, C3))))
+    def distance(x, y):
+        best, inside = 1e9, True
+        for ax, ay, ex, ey, ee in edges:
+            wx, wy = x - ax, y - ay
+            t = max(0.0, min(1.0, (wx * ex + wy * ey) / ee))
+            dx, dy = wx - ex * t, wy - ey * t
+            best = min(best, dx * dx + dy * dy)
+            if (ex * wy - ey * wx) * turn < 0:
+                inside = False
+        return -math.sqrt(best) if inside else math.sqrt(best)
+    return distance
 
 
-def _shadow(bar: _Bar, x, y, dy, blur, strength):
-    """How dark a shape's blurred shadow is at a point (a close fit to a Gaussian blur of its outline), with the
-    faint, tight contact shadow under it."""
-    soft = 0.5 * math.erfc(bar.distance(x, y - dy) / (blur * math.sqrt(2))) * strength
-    tight = 0.5 * math.erfc(bar.distance(x, y - dy - .15) / (.3 * math.sqrt(2))) * 0.22
-    return 1 - (1 - soft) * (1 - tight)
+class _Drawing:
+    """The logo at one size: its geometry put on whole pixels where that size needs it, and its parts."""
+
+    def __init__(self, size: int, ink: dict, level: float = 1.0, wave: float = 0.0, swell: float = 1.0,
+                 stream: float = 0.0, fall: float = 1.0):
+        self.size = size
+        u = self.u = GRID / size  # units a pixel
+        small = size < 48
+        self.fx = size >= FX
+        # the tile
+        inset = 12 if size >= 64 else (2 if size >= 48 else 1 if size >= 32 else 0) * u
+        self.a = 128 - inset
+        self.rim = max(3.0, u * (.75 if size > 24 else .9))  # (half the SVG's stroke, which the tile clips)
+        self.tile_paint = _Paint(128, 10, 128, 246, (0, _rgb("#3a3a41")), (.45, _rgb("#222226")), (1, _rgb("#131315")))
+        rim = (.62, .16, .10, .34) if size >= 48 else (.5, .22, .18, .34)
+        self.rim_paint = _Paint(40, 10, 216, 246, *((t, (o, o, o)) for t, o in zip((0, .35 if size >= 48 else .4,
+                                                                                         .65 if size >= 48 else .7, 1), rim)))
+        self.glow_ink = ink["glow"]
+        # Where it's small, its edges are put on whole pixels: the ring's at the top, foot and sides, the water's line,
+        # the arrow's sides and the foot of its head (a pixel a step, so its slopes are clean)
+        c = size / 2
+
+        def edge(target):  # (a distance from the middle, in pixels, that ends on a pixel's edge)
+            return round(c + target) - c
+
+        if small:
+            outer, thick = edge((84 + 9) / u), max(1, round(18 / u))
+            R, h, rw = (outer - thick / 2) * u, thick / 2 * u, (outer - thick - 1) * u
+            rest = round(142 / u) * u
+            half = edge(max(1.0, 11 / u)) * u
+            top = max(64.0, (round(c - (outer - thick)) + 1) * u)
+            head = round(126 / u) * u
+            wide = edge(max(4.0, 35 / u)) * u  # (wide enough to read as a head beside a shaft of two pixels)
+            tip = head + max(3, round(42 / u)) * u
+        else:
+            R, h, rw, rest, half, top, head, wide, tip = 84.0, 9.0, 66.0, 142.0, 11.0, 64.0, 126.0, 35.0, 168.0
+        # the ring
+        self.R, self.h = R, h
+        grey = [(0, _rgb("#8d8d98")), (1, _rgb("#5a5a64"))] if not small else [(0, _rgb("#a0a0ab")), (1, _rgb("#74747f"))]
+        self.ring = _Part(lambda x, y: abs(math.hypot(x - 128, y - 128) - R) - h,
+                          _Paint(128, 128 - R - h, 128, 128 + R + h, *grey), BLACK, .35, .45, .45)
+        # the water: in a circle, under a wave; `level` 0 is empty, 1 where it rests
+        self.rw = rw
+        bottom = 128 + rw
+        self.level = level
+        self.surface = bottom - (bottom - rest) * level
+        self.amp = (8.0 if size >= 48 else 6.0 if size >= 32 else 0.0) * swell
+        self.step = 35.2
+        self.x0 = -48 + wave * self.step
+        light, mid, deep = ink["water"]
+        water_paint = _Paint(98, rest - 6, 158, bottom, (0, light), (.45, mid), (1, deep))
+        self.water = _Part(self._water, water_paint, ink["foot"], .75, .55, .5)
+        # (and, while it's poured in, the stream from the arrow's point: `stream` wide either side, `fall` of the way down)
+        self.stream = None
+        if stream > 0:
+            foot = tip + (bottom - tip) * max(0.0, min(1.0, fall))
+            if level > 0:
+                foot = min(foot, self.surface + 6)
+            if foot > tip:
+                self.stream = (128 - stream, tip - 10, 128 + stream, foot)
+        # the arrow
+        self.arrow_box = (128 - wide, top, 128 + wide, tip)
+        round_by = 5.0 if not small else min(5.0, .3 * u)
+        tri = _triangle(self._inset([(128 - wide, head), (128 + wide, head), (128, tip)], round_by))
+        shaft = (128 - half, top, 128 + half, head + 6)
+        white = [(0, WHITE), (1, _rgb("#c4c4cd") if not small else _rgb("#dcdce2"))]
+        self.arrow = _Part(lambda x, y: min(_box(x, y, *shaft, 6.0 if not small else min(6.0, .3 * u)), tri(x, y) - round_by),
+                           _Paint(128, top, 128, tip, *white), _rgb("#5c5c68"), .9, .5, .55, d=.7, drop=3, blur=4)
+
+    @staticmethod
+    def _inset(pts, r):
+        """A triangle's corners moved in by r from each side (so rounding it by r keeps its size)."""
+        (ax, ay), (bx, by), (cx, cy) = pts
+        la, lb, lc = math.dist(pts[1], pts[2]), math.dist(pts[0], pts[2]), math.dist(pts[0], pts[1])
+        p = la + lb + lc
+        ix, iy = (la * ax + lb * bx + lc * cx) / p, (la * ay + lb * by + lc * cy) / p
+        area = abs((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)) / 2
+        k = (2 * area / p - r) / (2 * area / p)
+        return [(ix + (x - ix) * k, iy + (y - iy) * k) for x, y in pts]
+
+    def _surface_at(self, x):
+        """The water's top at x, and how steep it is there."""
+        if not self.amp:
+            return self.surface, 0.0
+        k, t = divmod((x - self.x0) / self.step, 1.0)
+        s = 1 if int(k) % 2 == 0 else -1
+        return self.surface - 4 * self.amp * s * t * (1 - t), -4 * self.amp * s * (1 - 2 * t) / self.step
+
+    def _water(self, x, y):
+        d = 1e9
+        if self.level > 0:
+            top, slope = self._surface_at(x)
+            d = max(math.hypot(x - 128, y - 128) - self.rw, (top - y) / math.sqrt(1 + slope * slope))
+        if self.stream is not None:
+            x0, y0, x1, y1 = self.stream
+            d = min(d, _box(x, y, x0, y0, x1, y1, (x1 - x0) / 2))
+        return d
+
+    def tile(self, x, y):
+        """Distance to the tile's edge (near it, along its slope)."""
+        ax, ay = abs(x - 128), abs(y - 128)
+        if max(ax, ay) < self.a - 60:
+            return -60.0
+        s = ax ** _N + ay ** _N
+        r = s ** (1 / _N)
+        k = s ** (1 / _N - 1)
+        g = math.hypot(ax ** (_N - 1) * k, ay ** (_N - 1) * k) or 1.0
+        return (r - self.a) / g
+
+    def sample(self, x, y, sharp, tile, water, arrow):
+        """The colour (times its alpha) and the alpha at a point, of the layers asked for."""
+        dt = self.tile(x, y)
+        clip = 0.5 - dt * sharp
+        if clip <= 0:
+            return 0.0, 0.0, 0.0, 0.0
+        clip = min(1.0, clip)
+        fx = self.fx
+        r = g = b = a = 0.0
+        if tile:
+            r, g, b = self.tile_paint.at(x, y)
+            lit = .10 * max(0.0, 1 - math.hypot(x - 96, y) / 190)  # (a soft light from the top)
+            r, g, b = r + (255 - r) * lit, g + (255 - g) * lit, b + (255 - b) * lit
+            if fx:
+                e = (math.hypot((x - 128) / 62, (y - 168) / 66) - 1) * 64
+                glow = .30 * _phi(e, 26)
+                q = self.glow_ink
+                r, g, b = r + (q[0] - r) * glow, g + (q[1] - g) * glow, b + (q[2] - b) * glow
+            ring = self.ring
+            d = ring.distance(x, y)
+            if fx:
+                s = ring.shadow(x, y, d)
+                r, g, b = r * (1 - s), g * (1 - s), b * (1 - s)
+            k = 0.5 - d * sharp
+            if k > 0:
+                k = min(1.0, k)
+                c = ring.colour(x, y, d, fx)
+                r, g, b = r + (c[0] - r) * k, g + (c[1] - g) * k, b + (c[2] - b) * k
+            # the rim: light along the tile's edge
+            k = min(1.0, 0.5 - (-dt - self.rim) * sharp)
+            if k > 0:
+                o = self.rim_paint.at(x, y)[0] * k
+                r, g, b = r + (255 - r) * o, g + (255 - g) * o, b + (255 - b) * o
+            a = 1.0
+        if water and (self.level > 0 or self.stream is not None):
+            part = self.water
+            d = part.distance(x, y)
+            if fx:
+                s = part.shadow(x, y, d)
+                r, g, b, a = r * (1 - s), g * (1 - s), b * (1 - s), a + s * (1 - a)
+            k = 0.5 - d * sharp
+            if k > 0:  # (colours here are times their alpha, so one over another is the same with or without the tile)
+                k = min(1.0, k)
+                c = part.colour(x, y, d, fx)
+                r, g, b, a = r * (1 - k) + c[0] * k, g * (1 - k) + c[1] * k, b * (1 - k) + c[2] * k, k + a * (1 - k)
+        if arrow:
+            part = self.arrow
+            d = part.distance(x, y)
+            if fx:  # (its shadow, black, over what's under it: alone, just the shadow)
+                s = part.shadow(x, y, d)
+                r, g, b, a = r * (1 - s), g * (1 - s), b * (1 - s), a + s * (1 - a)
+            k = max(0.0, min(1.0, 0.5 - d * sharp))
+            if k > 0:
+                c = part.colour(x, y, d, fx)
+                r, g, b, a = r * (1 - k) + c[0] * k, g * (1 - k) + c[1] * k, b * (1 - k) + c[2] * k, k + a * (1 - k)
+        return r * clip, g * clip, b * clip, a * clip
+
+    def bounds(self, tile, water, arrow):
+        """The rows and columns (in pixels) where the layers asked for can show."""
+        if tile:
+            return 0, 0, self.size, self.size
+        boxes = []
+        m = self.water.far + 2 if self.fx else 2  # (as far as its shadow reaches, which falls on the ring at its sides)
+        if water and self.level > 0:
+            top = self.surface - self.amp - 3
+            boxes.append((128 - self.rw - m, top, 128 + self.rw + m, 128 + self.rw + m))
+        if water and self.stream is not None:
+            x0, y0, x1, y1 = self.stream
+            boxes.append((x0 - m, y0 - m, x1 + m, y1 + m))
+        if arrow:
+            x0, y0, x1, y1 = self.arrow_box
+            m = self.arrow.far + 2 if self.fx else 2
+            boxes.append((x0 - m, y0 - m, x1 + m, y1 + m))
+        if not boxes:
+            return 0, 0, 0, 0
+        x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
+        x1, y1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
+        u = self.u
+        return (max(0, int(x0 / u)), max(0, int(y0 / u)), min(self.size, int(math.ceil(x1 / u)) + 1),
+                min(self.size, int(math.ceil(y1 / u)) + 1))
 
 
-def _darken(color, a):
-    return tuple(p + (q - p) * a for p, q in zip(color, SHADE))
+PARTS = {"all": (True, True, True), "body": (True, True, False), "tile": (True, False, False),
+         "water": (False, True, False), "arrow": (False, False, True)}
 
 
-def rgba_rows(size: int, part: str = "all", samples: int = 1, alpha: float = 1.0, stops=None, pause=None) -> list[bytearray]:
-    """The logo as rows of RGBA bytes. part: "shaft", "planes" or "all". samples: n x n points a pixel (1 is
-    already smooth, as every edge is measured; more is for the icon files). alpha fades the whole of it. stops: its colours
-    (see inks). pause is called after each row."""
-    shaft, left, right = _shapes(size, inks(stops))
+def rgba_rows(size: int, part: str = "all", samples: int = 1, alpha: float = 1.0, stops=None, pause=None,
+              level: float = 1.0, wave: float = 0.0, swell: float = 1.0, stream: float = 0.0,
+              fall: float = 1.0) -> list[bytearray]:
+    """The logo as rows of RGBA bytes. part: see PARTS. samples: n x n points a pixel (1 is already smooth, as every
+    edge is measured; more is for the icon files). alpha fades the whole of it. stops: its colours (see inks). level,
+    wave and swell: the water's (how full, 0 to 1; where its wave is, in half waves; how high the wave); stream and
+    fall: the water being poured in from the arrow's point (how wide either side, in units; how far down it has
+    fallen, 0 to 1). pause is called after each row."""
+    drawing = _Drawing(size, inks(stops), level, wave, swell, stream, fall)
+    tile, water, arrow = PARTS[part]
     scale = size / GRID
     sharp = scale * samples
-    shadows = size > SMALL
-    with_shaft, with_planes = part != "planes", part != "shaft"
     offsets = [(i + 0.5) / samples for i in range(samples)]
+    n = samples * samples
+    x0, y0, x1, y1 = drawing.bounds(tile, water, arrow)
     rows = []
     for py in range(size):
-        row = bytearray()
-        ys = [(py + o) / scale for o in offsets]
-        for px in range(size):
-            r = g = b = total = 0.0
-            for y in ys:
-                for o in offsets:
-                    x = (px + o) / scale
-                    col, a = (0.0, 0.0, 0.0), 0.0  # colour times alpha, and alpha
-                    d_left, d_right = left[0].distance(x, y), right[0].distance(x, y)
-                    if with_shaft:
-                        cover = 0.5 - shaft[0].distance(x, y) * sharp
-                        if cover > 0:
-                            a = min(1.0, cover)
-                            c = shaft[1].at(x, y)
-                            if shadows:
-                                if d_left < 4:
-                                    c = _darken(c, _shadow(left[0], x, y, -0.5, 1.2, 0.34))
-                                if d_right < 5:
-                                    c = _darken(c, _shadow(right[0], x, y, 0, 1.5, 0.45))
-                            col = (c[0] * a, c[1] * a, c[2] * a)
-                    if with_planes:
-                        cover = 0.5 - d_left * sharp
-                        if cover > 0:
-                            k = min(1.0, cover)
-                            c = left[1].at(x, y)
-                            if shadows and d_right < 5:
-                                c = _darken(c, _shadow(right[0], x, y, 0, 1.5, 0.45))
-                            col = tuple(v * k + old * (1 - k) for v, old in zip(c, col))
-                            a = k + a * (1 - k)
-                        cover = 0.5 - d_right * sharp
-                        if cover > 0:
-                            k = min(1.0, cover)
-                            c = right[1].at(x, y)
-                            col = tuple(v * k + old * (1 - k) for v, old in zip(c, col))
-                            a = k + a * (1 - k)
-                    r, g, b, total = r + col[0], g + col[1], b + col[2], total + a
-            if total <= 0.002:
-                row += b"\0\0\0\0"
-            else:
-                row += bytes((min(255, int(r / total + 0.5)), min(255, int(g / total + 0.5)),
-                              min(255, int(b / total + 0.5)),
-                              min(255, int(255 * alpha * total / (samples * samples) + 0.5))))
+        row = bytearray(4 * size)
+        if y0 <= py < y1:
+            ys = [(py + o) / scale for o in offsets]
+            for px in range(x0, x1):
+                r = g = b = total = 0.0
+                for y in ys:
+                    for o in offsets:
+                        cr, cg, cb, ca = drawing.sample((px + o) / scale, y, sharp, tile, water, arrow)
+                        r, g, b, total = r + cr, g + cg, b + cb, total + ca
+                if total > 0.002:
+                    i = 4 * px
+                    row[i:i + 4] = bytes((min(255, int(r / total + 0.5)), min(255, int(g / total + 0.5)),
+                                          min(255, int(b / total + 0.5)), min(255, int(255 * alpha * total / n + 0.5))))
         rows.append(row)
         if pause is not None:
             pause()

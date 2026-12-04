@@ -281,7 +281,7 @@ class WindowTests(test_looks.WindowTests):
     def test_the_window(self):
         with FakeServer() as server:
             server.httpd.blobs["/blob/feed.xml"] = rss(item(2), item(1))
-            for look in ("modern", "legacy"):
+            for look in ("modernized", "legacy"):
                 with self.subTest(look):
                     app = self.make(look=look)
                     app.settings.guard_local = False
@@ -338,7 +338,7 @@ class WindowTests(test_looks.WindowTests):
                              [("Added from your folder", "2 downloads from links.txt"), ("No links found", "empty.txt")])
 
     def test_settings(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app = self.make(look=look)
             d = dialogs.SettingsDialog(app, "automatic")
             self.pump(0.2)

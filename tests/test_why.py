@@ -34,7 +34,7 @@ class WhyTests(_WindowTests):
         self.pump(0.05)
 
     def test_the_reason_is_shown(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app = self.make(look=look)
                 app.root.geometry("1240x760")
@@ -89,7 +89,7 @@ class WhyTests(_WindowTests):
                 self.app = None
 
     def test_long_reasons_do_not_push_the_buttons(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             app = self.make(look=look)
             app.root.geometry("1000x700+40+40")
             app.root.attributes("-alpha", 0.0)
@@ -105,7 +105,7 @@ class WhyTests(_WindowTests):
             self.assertLessEqual(app.d_status.winfo_rootx() + app.d_status.winfo_reqwidth(), app._d_buttons.winfo_rootx())
             self.assertTrue(app._d_status_full.startswith("Retrying in"))
             self.assertIn(task.error, app.d_stats.cget("text"), "it's all in the row below")
-            self.assertEqual([str(c) for c in app.tree.cget("displaycolumns")][-1], "status" if look == "modern" else
+            self.assertEqual([str(c) for c in app.tree.cget("displaycolumns")][-1], "status" if look in ("modern", "modernized") else
                              "added")
             self.assertLessEqual(sum(app.tree.column(c, "width") for c in
                                      ["#0", *map(str, app.tree.cget("displaycolumns"))]), app.tree.winfo_width() + 2)
@@ -115,7 +115,7 @@ class WhyTests(_WindowTests):
             self.app = None
 
     def test_the_columns_fit_whatever_the_width_was(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             for first in ("900x640+0+0", "960x640+0+0", "980x640+0+0", "1180x740+0+0"):
                 with self.subTest(look=look, first=first):
                     app = self.make(look=look, geometry=first)
@@ -161,7 +161,7 @@ class ConnectionsTests(_WindowTests):
         self.assertEqual([dialogs.connections_label(n) for n in (0, -1, 8)], ["Automatic", "Automatic", "8"])
 
     def test_in_every_window(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app = self.make(look=look)
                 app.manager.stop_queue()

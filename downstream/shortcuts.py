@@ -164,12 +164,34 @@ def is_ours(path: Path) -> bool:
     return _same(target, want_target) and args.strip().replace('"', "") == want_args.replace('"', "")
 
 
+_seen: dict[str, tuple[tuple, bool]] = {}  # (shortcuts read: the file's time and size, and what it should start, then)
+
+
 def has_shortcut(place: str) -> bool:
-    """True if the shortcut exists and starts this copy of Downstream (not one that was moved)."""
+    """True if the shortcut exists and starts this copy of Downstream (not one that was moved). A shortcut is read
+    again only once it has changed (reading one goes through the Windows shell, a few dozen milliseconds)."""
     try:
-        return is_ours(shortcut_path(place))
+        path = shortcut_path(place)
+        found = path.stat()
+        key = (found.st_mtime_ns, found.st_size, _ours())
+        seen = _seen.get(str(path))
+        if seen and seen[0] == key:
+            return seen[1]
+        ours = is_ours(path)
     except OSError:
         return False
+    _seen[str(path)] = (key, ours)
+    return ours
+
+
+def look_ahead() -> None:
+    """Read Downstream's own shortcuts now, off the window's thread, so has_shortcut knows them when Settings opens
+    (reading them there held it up some 50 ms)."""
+    for place in PLACES:
+        try:
+            has_shortcut(place)
+        except Exception:  # noqa: BLE001 - only ever a head start
+            pass
 
 
 def our_links() -> list[Path]:

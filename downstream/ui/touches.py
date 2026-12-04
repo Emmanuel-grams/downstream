@@ -43,7 +43,8 @@ class Fading:
         ends = self.targets()
         starts = {key: _colour(*key) or end for key, end in ends.items()}
         moving = {key: (starts[key], end) for key, end in ends.items() if starts[key] != end}
-        if not moving:
+        if not moving:  # (there already: a glide that hadn't begun, towards what it was before, mustn't carry on)
+            clock.stop((self, "colours"))
             return
         if not clock.enabled:
             self.recolor()
@@ -56,7 +57,60 @@ class Fading:
         clock.tween((self, "colours"), ms, step, self.recolor, ease=fx.ease_out)
 
 
-def arrive(win: tk.Toplevel, at: tuple[int, int] | None = None, rise: int = 0) -> None:
+# ---- lit while the pointer is over it
+
+_lit: dict[str, tuple[frozenset, object]] = {}  # widget -> (its parts, what puts it out)
+
+
+def lit(widget: tk.Misc, parts, out) -> None:
+    """`widget` is lit while the pointer is over it (over any of `parts`); `out()` puts it out. Tk doesn't always say
+    when the pointer has left: a menu or a dialog that opens from a click takes the pointer, and when it gives it back
+    elsewhere nothing is said. So the next movement, press or change of focus anywhere in the program that isn't over
+    it puts it out too."""
+    root = widget._root()
+    if not root.__dict__.get("_ds_lit"):
+        root._ds_lit = True
+        for sequence in ("<Motion>", "<Enter>", "<ButtonPress>"):
+            root.bind_all(sequence, _pointer_moved, add="+")
+        root.bind_all("<FocusIn>", _focus_moved, add="+")
+    _lit[str(widget)] = (frozenset(str(p) for p in parts), out)
+
+
+def unlit(widget: tk.Misc) -> None:
+    _lit.pop(str(widget), None)
+
+
+def _put_out(under: str) -> None:
+    for key, (parts, out) in list(_lit.items()):
+        if under not in parts:
+            _lit.pop(key, None)
+            try:
+                out()
+            except tk.TclError:  # (gone)
+                pass
+
+
+def _pointer_moved(event) -> None:
+    if _lit:
+        _put_out(str(event.widget))
+
+
+def _focus_moved(event) -> None:
+    if not _lit:
+        return
+    try:  # (where the pointer is: the window that took the focus may not be under it)
+        w = event.widget if isinstance(event.widget, tk.Misc) else None
+        if w is None:
+            return
+        x, y = w.winfo_pointerxy()
+        under = str(w.tk.call("winfo", "containing", x, y))
+    except tk.TclError:
+        under = ""
+    _put_out(under)
+
+
+def arrive(win: tk.Toplevel, at: tuple[int, int] | None = None, rise: int = 0, ms: float = ARRIVE,
+           ease=fx.ease_out) -> None:
     """A window that's about to be shown (at that place) fades in, coming up `rise` pixels."""
     clock = fx.clock_for(win)
     if not clock.enabled:
@@ -74,7 +128,7 @@ def arrive(win: tk.Toplevel, at: tuple[int, int] | None = None, rise: int = 0) -
     def done() -> None:
         win.attributes("-alpha", 1.0)
 
-    clock.tween(("arrive", str(win)), ARRIVE, step, done, ease=fx.ease_out)
+    clock.tween(("arrive", str(win)), ms, step, done, ease=ease)
 
     def sure() -> None:  # (whatever happens to the clock, it can't stay unseen)
         try:
@@ -83,7 +137,7 @@ def arrive(win: tk.Toplevel, at: tuple[int, int] | None = None, rise: int = 0) -
         except (tk.TclError, ValueError):
             pass
 
-    win.after(ARRIVE + 500, sure)
+    win.after(round(ms) + 500, sure)
 
 
 def appear(clock: fx.Clock, key: object, labels: list[tk.Misc], background: str, colours: dict | None = None,
@@ -302,7 +356,7 @@ class SpeedGraph(tk.Canvas):
         line = self.points(w, h)
         if len(line) < 2:
             return
-        colour = c["grad_b"] if self.theme.modern else c["accent"]
+        colour = c["grad_b"] if self.theme.modern else c["bar_done"] if self.theme.modernized else c["accent"]  # (3:1 or more)
         area = [(line[0][0], h), *line, (line[-1][0], h)]
         if self.theme.modern:  # two tones, as light fading down
             self.create_polygon([x for p in area for x in p], fill=fx.mix(c[self.bg_key], colour, 0.16), width=0)

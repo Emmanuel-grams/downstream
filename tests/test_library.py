@@ -113,7 +113,7 @@ class WindowTests(test_looks.WindowTests):
         self.addCleanup(patch.stop)
 
     def test_tags_in_the_sidebar_and_the_list(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app = self.make(look=look)
                 a, b, c = self.add_tasks(3)
@@ -172,7 +172,7 @@ class WindowTests(test_looks.WindowTests):
         self.assertEqual((t.tags, t.note), (["home", "Big"], "Remember this"))
 
     def test_changing_several(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app = self.make(look=look)
                 qid = app.manager.add_queue("Films")
@@ -213,7 +213,7 @@ class WindowTests(test_looks.WindowTests):
                 self.app = None
 
     def test_the_history(self):
-        for look in ("modern", "legacy"):
+        for look in ("modernized", "legacy"):
             with self.subTest(look):
                 app = self.make(look=look)
                 h = app.manager.history

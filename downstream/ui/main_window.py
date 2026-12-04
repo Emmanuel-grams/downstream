@@ -21,7 +21,7 @@ from tkinter import filedialog, ttk
 from .. import APP_NAME, VERSION, clock, commands, dates, i18n, incoming, install, jumplist, metalink, shortcuts, speech, taskbar, updates, winapi
 from ..browsers import ContactLog
 from ..i18n import N_, ntr, tr
-from .. import categories, util
+from .. import categories, config, util
 from ..config import Settings, data_dir
 from ..engine import DownloadManager, Status
 from ..engine.task import ACTIVE_STATUSES, PREVIEWABLE, DownloadTask
@@ -50,7 +50,7 @@ from .dialogs import (
     show_about,
     speed_label,
 )
-from . import access, feeds, fx, library, wording
+from . import access, feeds, fx, library, motion, raised, wording
 from . import shelf
 from .dropwindow import DropWindow
 from .shelf import Shelf
@@ -58,6 +58,7 @@ from .feeds import FeedsDialog
 from .images import app_icon, pie_image
 from . import menus, reader
 from .menus import PopupMenu
+from .opening import Opening
 from .reader import Reader
 from .modern import (
     ACT_AFTER_MS,
@@ -83,7 +84,7 @@ from .drops import DropTarget, link_in_file, links_in
 from .touches import RowDrag, RowGlow, SpeedGraph, appear
 from .widgets import (
     Dialog,
-    MenuBar,
+    MainMenu,
     MessageDialog,
     SegmentBar,
     SidebarItem,
@@ -94,6 +95,7 @@ from .widgets import (
     make_button,
     order_buttons,
     show_message,
+    side_slider,
     style_window,
 )
 
@@ -139,7 +141,10 @@ USUAL_TOOLBAR = ["add", "batch", "resume", "pause", "remove", "queue", "pause_al
 PIE_STEPS = 24
 
 STATUS_GAP = "\u2002"  # an en space: Status stands clear of the column before it, which is set to the right
-DETAILS_HEIGHT = 250  # the modern look's details pane
+DETAILS_HEIGHT = 250  # the details pane, in the modern look and Modernized
+
+# The looks, as the menus and Settings call them.
+LOOK_NAMES = {"modernized": N_("Modernized"), "modern": N_("Modern"), "legacy": N_("Legacy (the original look)")}
 
 SORT_LABELS = {
     None: N_("Queue order"), "name": N_("Name"), "size": N_("Size"), "progress": N_("Progress"),
@@ -167,7 +172,7 @@ class App:
         util.set_units(settings.size_units, settings.speed_units)
         self.keys = keymap.current(settings.keys)
         self.theme = Theme(root, winapi.shown_theme(settings.theme), settings.look, accent=settings.accent, density=settings.density,
-                           accent_icon=settings.accent_icon)
+                           accent_icon=settings.accent_icon, shade=settings.dark_shade)
         self._icon_path = settings.icon_file if os.path.isfile(settings.icon_file) else ""
         shortcuts.custom_icon = self._icon_path
         self.theme.access = access.from_settings(settings, self.theme.dpi_scale)
@@ -176,7 +181,7 @@ class App:
         self.clock.enabled = access.moving(settings)
         self.reveal = Reveal(root, self.theme, self.clock)  # button edges light up near the pointer (modern look)
         self.header: AuroraHeader | None = None  # the modern look's toolbar
-        self.splash: Splash | None = None
+        self.splash: Splash | Opening | None = None
         self._hover_row: str | None = None
         self._rebuilding = False
         self.ui_queue: queue.Queue = queue.Queue()
@@ -240,7 +245,7 @@ class App:
         root.update_idletasks()
         style_window(root, self.theme)
         self._shown = False
-        play = (self.theme.modern and settings.startup_animation and not start_minimized
+        play = ((self.theme.modern or self.theme.modernized) and settings.startup_animation and not start_minimized
                 and not access.still(settings))
         if start_minimized and self.tray_running:
             pass  # started at sign-in: wait in the notification area, out of the taskbar
@@ -260,6 +265,7 @@ class App:
         root.after(400, self._take_drops)
         root.after(2000, self._sync_icon)
         root.after(1200, self._apply_extras)
+        root.after(2500, lambda: threading.Thread(target=shortcuts.look_ahead, daemon=True, name="ds-shortcuts").start())
         if updated_from:
             root.after(1500, lambda: self.toasts.show(
                 f"{APP_NAME} was updated", f"You now have version {VERSION} (it was {updated_from}).", "success",
@@ -281,13 +287,15 @@ class App:
             pass
 
     def _play_splash(self):
-        """The modern look's startup animation, over the (still invisible) window."""
+        """The startup animation, over the (still invisible) window: Modernized's (opening.py), or the retired modern
+        look's own."""
         root = self.root
         try:
             root.update_idletasks()
             m = re.match(r"(\d+)x(\d+)\+?(-?\d+)\+?(-?\d+)", root.geometry())
             w, h, x, y = (int(v) for v in m.groups()) if m else (root.winfo_width(), root.winfo_height(), 0, 0)
-            self.splash = Splash(root, self.theme, (x, y, w, h), on_reveal=self._reveal, on_done=self._splash_done)
+            kind = Splash if self.theme.modern else Opening
+            self.splash = kind(root, self.theme, (x, y, w, h), on_reveal=self._reveal, on_done=self._splash_done)
         except Exception:
             log.exception("Startup animation failed")
             self.splash = None
@@ -296,9 +304,9 @@ class App:
     def _reveal(self):
         """The animation hands over: the window fades in (on the animation's clock, which always runs)."""
         clock = self.splash.clock if self.splash is not None else fx.Clock(self.root)
-        fx.fade_window(clock, self.root, 0.0, 1.0, Splash.FADE * 1000, done=lambda: self._set_alpha(1.0),
-                       key="reveal")
-        self.root.after(int(Splash.FADE * 1000) + 600, lambda: self._set_alpha(1.0))  # in case a frame was lost
+        fade = type(self.splash).FADE if self.splash is not None else Opening.FADE
+        fx.fade_window(clock, self.root, 0.0, 1.0, fade * 1000, done=lambda: self._set_alpha(1.0), key="reveal")
+        self.root.after(int(fade * 1000) + 600, lambda: self._set_alpha(1.0))  # in case a frame was lost
 
     def _splash_done(self):
         self.splash = None
@@ -312,7 +320,7 @@ class App:
         """The window's own icon, in the title bar and on the taskbar: the logo, or the original one in the
         legacy look."""
         root, px = self.root, self.theme.px
-        if self.theme.modern:
+        if self.theme.modern_layout:
             sizes = sorted({16, px(16), px(24), px(32)}, reverse=True)
             root._app_icons = tuple(logo_image(root, size, stops=self.theme.logo_stops) for size in sizes)
         else:
@@ -327,11 +335,11 @@ class App:
 
     def _pie(self, state: str, step: int, marked: bool = False) -> tk.PhotoImage:
         """Row icon: a pie that fills as the download progresses, coloured by state. In the modern look a
-        selected row's icon is marked (see _mark_selected)."""
+        selected row's icon is marked (see _mark_selected). Modernized has the modern look's rings, in its accent."""
         marked = marked and self.theme.modern
         key = (state, step, marked)
         img = self._dots.get(key)
-        if img is None and self.theme.modern:
+        if img is None and self.theme.modern_layout:
             px, c = self.theme.px, self.theme.c
             img = ring_image(self.root, self.theme, px(16), px(32), px(14), state, step / PIE_STEPS,
                              c["select"] if marked else c["surface"], marked=marked)
@@ -345,9 +353,14 @@ class App:
             self._dots[key] = img
         return img
 
+    def _colour(self, key: str) -> str:
+        """A colour of the theme's. "line": a hairline between areas (Modernized's own; the edges' colour in the others)."""
+        c = self.theme.c
+        return c.get("line", c["border"]) if key == "line" else c[key]
+
     def _tk(self, widget, key: str = "bg", option: str = "bg"):
         """Register a plain tk widget so theme switches recolour it."""
-        widget.configure(**{option: self.theme.c[key]})
+        widget.configure(**{option: self._colour(key)})
         self._tk_widgets.append((widget, key, option))
         return widget
 
@@ -357,26 +370,27 @@ class App:
         root.rowconfigure(3, weight=1)
         self._make_dots()
         self.header = None
+        self.__dict__.pop("_search_end", None)  # (the search box's ends are made again with it: see _build_search_ends)
+        self.__dict__.pop("_hint_shown", None)  # (and its hint)
 
-        # ---- menu bar
-        self.menubar = MenuBar(root, theme)
-        self.menubar.grid(row=0, column=0, sticky="we", padx=px(4), pady=(px(2), 0))
-        self.menubar.add(tr("File"), self._menu_file)
-        self.menubar.add(tr("Downloads"), self._menu_downloads)
-        self.menubar.add(tr("View"), self._menu_view)
-        self.menubar.add(tr("Tools"), self._menu_tools)
-        self.menubar.add(tr("Help"), self._menu_help)
+        # ---- the menus, behind the ☰ button at the left of the toolbar (Alt and a menu's letter, or F10, open them too)
+        self.main_menu = MainMenu(root, theme, anchor=self._menu_anchor)
+        for title, builder in ((tr("File"), self._menu_file), (tr("Downloads"), self._menu_downloads),
+                               (tr("View"), self._menu_view), (tr("Tools"), self._menu_tools), (tr("Help"), self._menu_help)):
+            self.main_menu.add(title, builder)
 
         if theme.modern:
             self._build_header()
         else:
             self._build_toolbar()
+        self.main_menu.button = self.menu_button
 
         # ---- body: sidebar | list + details
         body = self._tk(tk.Frame(root))
         body.grid(row=3, column=0, sticky="nsew")
         body.columnconfigure(2, weight=1)
         body.rowconfigure(0, weight=1)
+        self._side_kept = None  # (the sidebar's other form, kept while it's folded or not: see _swap_side)
         self._build_side(body)
         self.paned = ttk.Panedwindow(body, orient="vertical")
         self.shelf = None
@@ -385,18 +399,21 @@ class App:
             self.shelf.grid(row=0, column=2, sticky="nsew")
         else:
             self.paned.grid(row=0, column=2, sticky="nsew")
-        if theme.modern:
-            # The list and the details stand on the backdrop as raised cards (see modern.Card), so no line
-            # is needed between them and the sidebar.
-            list_card = Card(self.paned, theme, bottom=px(6))
+        if theme.modern_layout:
+            # The list and the details stand on the backdrop as cards, so no line is needed between them and the
+            # sidebar: raised (modern.Card), or flat with a hairline round them (Modernized: raised.Card).
+            card = Card if theme.modern else raised.Card
+            list_card = card(self.paned, theme, bottom=px(6))
             self._build_list(list_card.inner)
-            self.details = Card(self.paned, theme, inner_height=px(DETAILS_HEIGHT), top=px(4))
+            self.details = card(self.paned, theme, inner_height=px(DETAILS_HEIGHT), top=px(4))
             self._build_details(self.details.inner)
             list_frame = list_card
-            self.cards = [list_card, self.details]  # their edges light up while downloads run
+            self.cards = [list_card, self.details] if theme.modern else []  # their edges light up while downloads run
+            if not theme.modern:  # (the sidebar stands on its own panel: a hairline beside it, as in the EG apps)
+                self._tk(tk.Frame(body, width=1), "line").grid(row=0, column=1, sticky="ns")
         else:
             self.cards = []
-            self._tk(tk.Frame(body, width=1), "border").grid(row=0, column=1, sticky="ns")
+            self._tk(tk.Frame(body, width=1), "line").grid(row=0, column=1, sticky="ns")
             list_frame = self._tk(tk.Frame(self.paned), "surface")
             self._build_list(list_frame)
             self.details = self._tk(tk.Frame(self.paned), "surface")
@@ -408,7 +425,7 @@ class App:
         # ---- status bar
         sb = self._tk(tk.Frame(root))
         if self.settings.show_statusbar:
-            self._tk(tk.Frame(root, height=1), "border").grid(row=4, column=0, sticky="we")
+            self._tk(tk.Frame(root, height=1), "line").grid(row=4, column=0, sticky="we")
             sb.grid(row=5, column=0, sticky="we")
         shown = self.settings.status_items
         self.status_left = self._status_label(sb, "")
@@ -420,7 +437,7 @@ class App:
         self.status_version.bind("<Button-1>", lambda e: self.settings_dialog("about"))
         if "version" in shown:
             self.status_version.pack(side="right", padx=(px(6), px(12)))
-            self._tk(tk.Frame(sb, width=1), "border").pack(side="right", fill="y", padx=px(6), pady=px(5))
+            self._tk(tk.Frame(sb, width=1), "line").pack(side="right", fill="y", padx=px(6), pady=px(5))
         self.status_server = None
         if BROWSER_EXTENSION:
             self.status_server = self._status_label(sb, "", clickable=True)
@@ -446,9 +463,10 @@ class App:
         Tooltip(graph, lambda: tr("The last minute, up to {speed}", speed=human_speed(self.speed_graph.top)), theme)
 
     def _build_side(self, body):
-        """The sidebar."""
+        """The sidebar: its filters with their names, or (collapsed) a narrow strip of their icons."""
         theme, px = self.theme, self.theme.px
         self._tags_shown = self._side_tags()
+        folded = self.settings.sidebar_folded
         if theme.modern:
             cats = [(f"cat:{cat}", CATEGORY_GLYPHS.get(cat, "page"), tr(cat)) for cat in categories.names()]
             sections = [(tr("Downloads"), [(key, glyph, tr(text)) for key, glyph, text in FILTERS])]
@@ -458,16 +476,21 @@ class App:
                 sections.append((tr("Queues"), [(f"queue:{qid}", "queue", name) for qid, name in self._queue_list()]))
             if self._tags_shown:
                 sections.append((tr("Tags"), [(f"tag:{tag}", "tag", tag) for tag in self._tags_shown]))
-            side = ModernSidebar(body, theme, self.clock, sections, self.set_filter, width=px(206), reveal=self.reveal)
+            side = ModernSidebar(body, theme, self.clock, sections, self.set_filter, reveal=self.reveal, folded=folded,
+                                 width=px(ModernSidebar.FOLDED if folded else ModernSidebar.WIDTH))
             side.grid(row=0, column=0, sticky="ns")
             self.side_items = side.items
             if self.filter_key in self.side_items:
                 side.select(self.filter_key)
         else:
-            side = self._tk(tk.Frame(body, width=px(206)), "surface")
+            side = self._tk(tk.Frame(body, width=px(48 if folded else 206)), "surface")
             side.grid(row=0, column=0, sticky="ns")
             side.pack_propagate(False)
-            self._build_sidebar(side)
+            # Its rows stand in a frame of their own, which can slide in from the edge as it opens (see fold_sidebar).
+            inner = side._ds_inner = self._tk(tk.Frame(side), "surface")
+            inner.place(x=0, y=0, relwidth=1, relheight=1)
+            self._build_sidebar(inner, folded)
+            side._ds_slider = inner._ds_slider
         self._side = side
         if not self.settings.show_sidebar:
             side.grid_remove()
@@ -483,6 +506,8 @@ class App:
         if self._side_tags() == self._tags_shown:
             return
         body = self._side.master
+        kept, self._side_kept = getattr(self, "_side_kept", None), None
+        self._drop_side(kept[1] if kept else None)
         self._side.destroy()
         self._tk_widgets = [w for w in self._tk_widgets if w[0].winfo_exists()]
         self._build_side(body)
@@ -534,6 +559,9 @@ class App:
         theme, px, c = self.theme, self.theme.px, self.theme.c
         self.header = header = AuroraHeader(self.root, theme, self.clock, self.reveal, self.settings.toolbar_text)
         header.grid(row=1, column=0, sticky="we")
+        self.menu_button = header.add_button("menu", "menu", "", self.open_main_menu, self._menu_tip())
+        self.fold_button = header.add_button("fold", self._fold_glyph(), "", self.fold_sidebar, self._fold_tip())
+        header.add_separator()
         self.buttons = {}
         for item in self._toolbar_items():
             if item is None:
@@ -550,6 +578,7 @@ class App:
                         fg=c["muted"])
         icon.pack(side="left", padx=(0, px(6)))
         self._build_search_entry(search, c["field"])
+        self._build_search_ends(search, lambda w, key, option="bg": w.configure(**{option: c[key]}), "field")
         header.set_search(search)
         self.search_entry.bind("<FocusIn>", lambda e: header.search_focus(True), add="+")
         self.search_entry.bind("<FocusOut>", lambda e: header.search_focus(False), add="+")
@@ -573,31 +602,38 @@ class App:
         self.search_entry.bind("<Escape>", lambda e: (self.search_var.set(""), self.tree.focus_set()))
 
     def _build_toolbar(self):
-        """The legacy look's toolbar."""
+        """The legacy look's toolbar: the ☰ menu and the sidebar's button, the buttons with their captions beside their
+        icons, and the search box at the right. (Where there's too little room, the captions go: see _fit_toolbar.)"""
         root, px, theme = self.root, self.theme.px, self.theme
-        tb = self._tk(tk.Frame(root))
-        tb.grid(row=1, column=0, sticky="we", padx=px(8), pady=(0, px(6)))
+        tb = self._toolbar = self._tk(tk.Frame(root))
+        tb.grid(row=1, column=0, sticky="we", padx=px(6), pady=px(4))
         self.buttons: dict[str, ToolButton] = {}
 
-        def button(key, glyph, text, command, tip):
-            b = ToolButton(tb, theme, glyph, text, command, tip, caption=self.settings.toolbar_text)
-            b.pack(side="left", padx=px(1))
-            self.buttons[key] = b
-
         def sep():
-            self._tk(tk.Frame(tb, width=1), "border").pack(side="left", fill="y", padx=px(8), pady=px(8))
+            line = self._tk(tk.Frame(tb, width=1), "line")
+            line.pack(side="left", fill="y", padx=px(6), pady=px(8))
 
+        self.menu_button = ToolButton(tb, theme, "menu", "", self.open_main_menu, self._menu_tip)
+        self.menu_button.pack(side="left", padx=px(1))
+        self.fold_button = ToolButton(tb, theme, self._fold_glyph(), "", self.fold_sidebar, self._fold_tip)
+        self.fold_button.pack(side="left", padx=px(1))
+        sep()
         for item in self._toolbar_items():
             if item is None:
                 sep()
             else:
-                button(*item)
+                key, glyph, text, command, tip = item
+                b = ToolButton(tb, theme, glyph, text, command, tip, caption=self.settings.toolbar_text)
+                b.pack(side="left", padx=px(1))
+                self.buttons[key] = b
 
         search = self._tk(tk.Frame(tb, highlightthickness=1), "surface2")
         self._tk(search, "border", "highlightbackground")
         self._tk(search, "accent", "highlightcolor")
         search.pack(side="right", padx=(px(8), px(2)))
-        icon = self._tk(tk.Label(search, text=theme.glyph("search"), font=theme.fonts["icon_small"]), "surface2")
+        self._search_box = search
+        icon = self._search_icon = self._tk(tk.Label(search, text=theme.glyph("search"), font=theme.fonts["icon_small"]),
+                                            "surface2")
         self._tk(icon, "muted", "fg")
         icon.pack(side="left", padx=(px(8), px(4)))
         self.search_var = tk.StringVar()
@@ -611,13 +647,89 @@ class App:
         self.search_hint = self._tk(tk.Label(search, text=tr("Search downloads"), font=theme.fonts["base"]), "surface2")
         self._tk(self.search_hint, "muted", "fg")
         self.search_hint.bind("<Button-1>", lambda e: self.search_entry.focus_set())
+        self._build_search_ends(search, lambda w, key, option="bg": self._tk(w, key, option), "surface2")
         self._place_search_hint()
         self.search_var.trace_add("write", lambda *a: (self._place_search_hint(), self.refresh()))
-        self.search_entry.bind("<FocusIn>", lambda e: self._place_search_hint())
-        self.search_entry.bind("<FocusOut>", lambda e: self._place_search_hint())
+        self.search_entry.bind("<FocusIn>", lambda e: (self._place_search_hint(glide=True), self._light_search(True)))
+        self.search_entry.bind("<FocusOut>", lambda e: (self._place_search_hint(glide=True), self._light_search(False)))
         self.search_entry.bind("<Escape>", lambda e: (self.search_var.set(""), self.tree.focus_set()))
+        tb.bind("<Configure>", lambda e: self._fit_toolbar(e.width))
 
-        self._tk(tk.Frame(root, height=1), "border").grid(row=2, column=0, sticky="we")
+        self._tk(tk.Frame(root, height=1), "line").grid(row=2, column=0, sticky="we")
+
+    def _light_search(self, on: bool) -> None:
+        """The search box lights while it's typed in: its edge and its icon fade to the accent colour (and back)."""
+        c, clock = self.theme.c, self.clock
+        parts = {(self._search_box, "highlightbackground"): c["accent"] if on else c["border"],
+                 (self._search_icon, "fg"): c["accent"] if on else c["muted"]}
+        try:
+            starts = {key: str(key[0].cget(key[1])) for key in parts}
+        except tk.TclError:
+            return
+        if not clock.enabled:
+            for (part, option), colour in parts.items():
+                part.configure(**{option: colour})
+            return
+
+        def step(t: float) -> None:
+            for (part, option), colour in parts.items():
+                if starts[(part, option)].startswith("#"):
+                    part.configure(**{option: fx.mix(starts[(part, option)], colour, t)})
+
+        def done() -> None:
+            for (part, option), colour in parts.items():
+                part.configure(**{option: colour})
+
+        clock.tween((self, "search light"), motion.FAST if on else motion.NORMAL, step, done, ease=motion.enter)
+
+    def _fit_toolbar(self, width: int) -> None:
+        """The legacy look: the captions go where they don't fit (all but the main button's first), as in the modern
+        look's toolbar (see modern.AuroraHeader.layout); the tooltips still name the buttons."""
+        if width <= 1 or not self.buttons:
+            return
+        px = self.theme.px
+        fixed = sum(b.winfo_reqwidth() + 2 * px(1) for b in (self.menu_button, self.fold_button))
+        fixed += self._search_box.winfo_reqwidth() + px(10) + (sum(1 for i in self._toolbar_items() if i is None) + 1) * (
+            1 + 2 * px(6)) + 2 * px(6)
+
+        def need(level: int) -> int:
+            total = fixed
+            for key, b in self.buttons.items():
+                shown = b.has_caption and (level == 0 or (level == 1 and key == "add"))
+                total += b.icon.winfo_reqwidth() + 2 * px(10) + 2 * px(1) + (
+                    b.caption.winfo_reqwidth() + px(12) - px(4) if shown else 0)
+            return total
+
+        level = next((n for n in (0, 1) if need(n) <= width), 2)
+        for key, b in self.buttons.items():
+            b.show_caption(level == 0 or (level == 1 and key == "add"))
+
+    def _build_search_ends(self, box, paint, bg: str) -> None:
+        """At the search box's right end: a button that clears it while something's typed, and otherwise (while it
+        isn't being typed in) its shortcut, Ctrl+F. `paint(widget, colour key, option)` colours a part."""
+        theme, px = self.theme, self.theme.px
+        self.search_clear = tk.Label(box, text=theme.glyph("clear"), font=theme.fonts["icon_tiny"], cursor="hand2",
+                                     padx=px(6), pady=px(4))
+        self.search_clear.said_as = N_("Clear the search")
+        paint(self.search_clear, bg)
+        paint(self.search_clear, "muted", "fg")
+        Tooltip(self.search_clear, tr("Clear the search") + " (Esc)", theme)
+        self.search_clear.bind("<Button-1>", lambda e: (self.search_var.set(""), self.search_entry.focus_set()))
+        self.search_clear.bind("<Enter>", lambda e: self.search_clear.configure(fg=theme.c["text"]))
+        self.search_clear.bind("<Leave>", lambda e: self.search_clear.configure(fg=theme.c["muted"]))
+        self.search_keys = tk.Label(box, text=self.keys.get("search", ""), font=theme.fonts["small"], padx=px(4))
+        paint(self.search_keys, bg)
+        paint(self.search_keys, "muted", "fg")  # (text, so 4.5:1 on the field: the faint grey isn't)
+        self.search_keys.bind("<Button-1>", lambda e: self.search_entry.focus_set())
+        # The box keeps its width: the shortcut fades while it's typed in (it isn't taken away), and the clear button
+        # takes the shortcut's room (a wider place to click, too).
+        self._clear_pad = 0
+        extra = self.search_keys.winfo_reqwidth() - self.search_clear.winfo_reqwidth()
+        if self.search_keys.cget("text") and extra > 0:
+            self.search_clear.configure(padx=px(6) + extra // 2)
+            self._clear_pad = extra % 2
+        self._search_end = None
+        self._place_search_hint()
 
     def _status_label(self, parent, text, clickable=False):
         label = self._tk(tk.Label(parent, text=text, font=self.theme.fonts["small"],
@@ -628,46 +740,112 @@ class App:
             label.bind("<Leave>", lambda e: label.configure(fg=self.theme.c["muted"]))
         return label
 
-    def _place_search_hint(self):
-        if self.search_var.get() or self.root.focus_get() is self.search_entry:
-            self.search_hint.place_forget()
-        else:
-            self.search_hint.place(in_=self.search_entry, x=0, rely=0.5, anchor="w")
+    def _show_search_hint(self, shown: bool, glide: bool) -> None:
+        """"Search downloads", in the box while it's empty and not typed in. As the box is clicked into, it fades out
+        sliding a little to the right, out of the way, and the shortcut at the box's end fades with it; they come back
+        the same way."""
+        hint, clock, muted = self.search_hint, self.clock, self.theme.c["muted"]
+        keys = self.search_keys if "_search_end" in self.__dict__ else None  # (the box's ends: made after the hint)
+        was = self.__dict__.get("_hint_shown")
+        if was == shown:
+            return
+        self._hint_shown = shown
+        clock.stop((self, "search hint"))
+        far = self.theme.px(8)
+        try:
+            bg, keys_bg = str(hint.cget("bg")), str(keys.cget("bg")) if keys is not None else ""
+        except tk.TclError:
+            return
+        if not glide or was is None or not clock.enabled or not bg.startswith("#"):
+            hint.configure(fg=muted)
+            if keys is not None:
+                keys.configure(fg=muted if shown else keys_bg)
+            if shown:
+                hint.place(in_=self.search_entry, x=0, rely=0.5, anchor="w")
+            else:
+                hint.place_forget()
+            return
+        if shown:
+            hint.configure(fg=bg)
+            hint.place(in_=self.search_entry, x=far, rely=0.5, anchor="w")
 
-    def _build_sidebar(self, side):
+        def step(t: float) -> None:
+            k = t if shown else 1 - t  # (how much of it shows)
+            hint.place_configure(x=round(far * (1 - k)))
+            hint.configure(fg=fx.mix(bg, muted, k))
+            if keys is not None and keys_bg.startswith("#"):
+                keys.configure(fg=fx.mix(keys_bg, muted, k))
+
+        def done() -> None:
+            hint.configure(fg=muted)
+            if keys is not None:
+                keys.configure(fg=muted if shown else keys_bg)
+            if shown:
+                hint.place_configure(x=0)
+            else:
+                hint.place_forget()
+
+        clock.tween((self, "search hint"), motion.NORMAL if shown else motion.FAST, step, done, ease=motion.enter)
+
+    def _place_search_hint(self, glide: bool = False):
+        typed, focused = bool(self.search_var.get()), self.root.focus_get() is self.search_entry
+        if not hasattr(self, "_search_end"):
+            self._show_search_hint(not (typed or focused), glide and not typed)
+            return  # (the ends aren't made yet)
+        end = self.search_clear if typed else self.search_keys if self.search_keys.cget("text") else None
+        if end is not self._search_end:
+            if self._search_end is not None:
+                self._search_end.pack_forget()
+            if end is not None:
+                pad = self._clear_pad if end is self.search_clear else 0
+                end.pack(side="right", before=self.search_entry, padx=(0, self.theme.px(4) + pad))
+            self._search_end = end
+        self._show_search_hint(not (typed or focused), glide and not typed)
+
+    def _build_sidebar(self, side, folded: bool = False):
+        """The legacy look's. Folded: the icons alone, with a short line between the sections where their headings
+        were."""
         px = self.theme.px
         self.side_items: dict[str, SidebarItem] = {}
+        self._side_headings: list[tk.Label] = []
 
         def section(text):
-            label = self._tk(tk.Label(side, text=text, font=self.theme.fonts["small_bold"], anchor="w"), "surface")
+            font = self.theme.fonts["small_bold"]
+            if folded:  # (the same height as a heading, so the icons are where they were)
+                gap = self._tk(tk.Frame(side, height=font.metrics("linespace")), "surface")
+                if self.side_items:
+                    self._tk(tk.Frame(gap, height=1), "line").place(relx=0, rely=0.5, relwidth=1, anchor="w")
+                gap.pack(fill="x", padx=px(12), pady=(px(14), px(4)))
+                return
+            label = self._tk(tk.Label(side, text=text, font=font, anchor="w"), "surface")
             self._tk(label, "muted", "fg")
+            self._side_headings.append(label)
             label.pack(fill="x", padx=px(16), pady=(px(14), px(4)))
+
+        def add(key, glyph, text):
+            item = SidebarItem(side, self.theme, key, glyph, text, self.set_filter, folded=folded)
+            item.pack(fill="x")
+            self.side_items[key] = item
 
         section(tr("Downloads"))
         for key, glyph, text in FILTERS:
-            item = SidebarItem(side, self.theme, key, glyph, tr(text), self.set_filter)
-            item.pack(fill="x")
-            self.side_items[key] = item
+            add(key, glyph, tr(text))
         if self.settings.sidebar_categories:
             section(tr("Categories"))
             for cat in categories.names():
-                item = SidebarItem(side, self.theme, f"cat:{cat}", CATEGORY_GLYPHS.get(cat, "page"), tr(cat), self.set_filter)
-                item.pack(fill="x")
-                self.side_items[f"cat:{cat}"] = item
+                add(f"cat:{cat}", CATEGORY_GLYPHS.get(cat, "page"), tr(cat))
         if self.settings.queues:
             section(tr("Queues"))
             for qid, name in self._queue_list():
-                item = SidebarItem(side, self.theme, f"queue:{qid}", "queue", name, self.set_filter)
-                item.pack(fill="x")
-                self.side_items[f"queue:{qid}"] = item
+                add(f"queue:{qid}", "queue", name)
         if self._tags_shown:
             section(tr("Tags"))
             for tag in self._tags_shown:
-                item = SidebarItem(side, self.theme, f"tag:{tag}", "tag", tag, self.set_filter)
-                item.pack(fill="x")
-                self.side_items[f"tag:{tag}"] = item
+                add(f"tag:{tag}", "tag", tag)
         if self.filter_key in self.side_items:
             self.side_items[self.filter_key].set_selected(True)
+        side._ds_slider = side_slider(side, self.theme, self.side_items)
+        side._ds_slider.show(self.filter_key)
 
     def _queue_list(self) -> list[tuple[str, str]]:
         """Every queue, main first: [(id, name)]."""
@@ -687,7 +865,7 @@ class App:
         self.tree.heading("#0", text=tr("Name"), anchor="w", command=lambda: self.sort_by("name"))
         self.tree.column("#0", width=widths.get(prefix + "#0", px(300)), minwidth=px(160), stretch=True, anchor="w")
         for key, heading, width, anchor, stretch in COLUMNS:
-            if self.theme.modern:
+            if self.theme.modern_layout:
                 width = MODERN_WIDTHS[key]
             self.tree.heading(key, text=self._heading(key, heading), anchor=anchor, command=lambda k=key: self.sort_by(k))
             self.tree.column(key, width=widths.get(prefix + key, px(width)), minwidth=px(50), anchor=anchor,
@@ -707,8 +885,8 @@ class App:
         self.tree.bind("<Configure>", lambda e: self._fit_columns(e.width))
         self._configure_tags()
         self._marked: set[str] = set()
-        if self.theme.modern:
-            # Rows light up under the pointer, and selected ones are marked.
+        if self.theme.modern_layout:
+            # Rows light up under the pointer, and selected ones are marked (the modern look's).
             self.tree.bind("<<TreeviewSelect>>", lambda e: (self._set_hover_row(self._hover_row, force=True),
                                                             self._mark_selected(),
                                                             self.update_details(force=True)))
@@ -721,10 +899,10 @@ class App:
         self._bind_tree_keys()
         RowDrag(self.tree, self.theme, self._why_fixed_order, self._rows_dropped)
 
-        # An empty list says what's missing and what to do about it, with a button that does it. (In the modern look,
-        # under the logo, faded.)
+        # An empty list says what's missing and what to do about it, with a button that does it. (In the modern look and
+        # Modernized, under the logo, faded.)
         self.empty_box = self._tk(tk.Frame(frame), "surface")
-        if self.theme.modern:
+        if self.theme.modern_layout:
             self._empty_art = quiet_logo(self.root, self.theme, px(64))
             self._tk(tk.Label(self.empty_box, image=self._empty_art, bd=0), "surface").pack()
         self.empty_title = ttk.Label(self.empty_box, style="SurfaceTitle.TLabel")
@@ -763,7 +941,7 @@ class App:
     def _width_prefix(self) -> str:
         """Each look remembers its own column widths (their type differs): the legacy look's under plain names.
         They're kept as they'd be at the usual size of text."""
-        return "modern:" if self.theme.modern else ""
+        return "modern:" if self.theme.modern_layout else ""  # (Modernized has the modern look's)
 
     def _remember_widths(self) -> None:
         tree, prefix, zoom = self.tree, self._width_prefix, self.theme.access.zoom
@@ -779,7 +957,7 @@ class App:
         self.tree.tag_configure("paused", foreground=c["muted"])
         self.tree.tag_configure("completed", foreground=c["text"])
         self.tree.tag_configure("normal", foreground=c["text"])
-        if self.theme.modern:
+        if self.theme.modern_layout:
             self.tree.tag_configure("hover", background=c["hover"])
 
     def _tags(self, iid: str, tag: str) -> tuple:
@@ -810,7 +988,7 @@ class App:
     def _build_details(self, d):
         px, theme = self.theme.px, self.theme
         # Fixed height: the pane's content changes with the selection and must not resize the list.
-        d.configure(height=px(DETAILS_HEIGHT if theme.modern else 236))
+        d.configure(height=px(DETAILS_HEIGHT if theme.modern_layout else 236))
         d.grid_propagate(False)
         d.columnconfigure(1, weight=1)
         pad = px(18)
@@ -880,7 +1058,7 @@ class App:
                 self._tk(e, key, opt)
             e.grid(row=r, column=1, sticky="we", pady=px(1))
         self.d_empty = ttk.Label(d, text="", style="SurfaceMuted.TLabel", justify="center")
-        self._details_art = quiet_logo(self.root, theme, px(40)) if modern else None
+        self._details_art = quiet_logo(self.root, theme, px(40)) if theme.modern_layout else None
         self._d_buttons = btns
         self._d_status_full = ""
         Tooltip(self.d_status, lambda: self._d_status_full if self.d_status.cget("text") != self._d_status_full else "",
@@ -974,7 +1152,11 @@ class App:
         s = self.settings
         self._side_var, self._sbar_var = tk.BooleanVar(value=s.show_sidebar), tk.BooleanVar(value=s.show_statusbar)
         m.add_checkbutton(label=tr("Sidebar"), variable=self._side_var,
-                          command=lambda: self.set_layout(show_sidebar=self._side_var.get()))
+                          command=lambda: (self.set_layout(show_sidebar=self._side_var.get()), self._show_fold_state()))
+        self._fold_var = tk.BooleanVar(value=s.sidebar_folded)
+        m.add_checkbutton(label=tr("Collapse the sidebar"), variable=self._fold_var, accelerator=self.keys.get("sidebar", ""),
+                          command=lambda: self.fold_sidebar(self._fold_var.get()),
+                          state="normal" if s.show_sidebar else "disabled")
         m.add_checkbutton(label=tr("Status bar"), variable=self._sbar_var,
                           command=lambda: self.set_layout(show_statusbar=self._sbar_var.get()))
         m.add_cascade(label=tr("Columns"), menu=self._columns_menu(m), state="normal" if self.shelf is None else "disabled")
@@ -987,23 +1169,23 @@ class App:
         m.add_separator()
         theme = self.theme.make_menu(m)
         self._look_var = tk.StringVar(value=self.settings.look)
-        theme.add_radiobutton(label=tr("Modern"), value="modern", variable=self._look_var,
-                              command=lambda: self.set_look("modern"))
-        theme.add_radiobutton(label=tr("Legacy (the original look)"), value="legacy", variable=self._look_var,
-                              command=lambda: self.set_look("legacy"))
+        for look, name in ((k, LOOK_NAMES[k]) for k in config.looks()):  # (the modern look only while it isn't retired: see config.MODERN_LOOK)
+            theme.add_radiobutton(label=tr(name), value=look, variable=self._look_var,
+                                  command=lambda k=look: self.set_look(k))
         theme.add_separator()
         self._theme_var = tk.StringVar(value=self.settings.theme)
         for name, label in (("dark", N_("Dark")), ("light", N_("Light")), ("system", N_("Same as Windows"))):
             theme.add_radiobutton(label=tr(label), value=name, variable=self._theme_var,
                                   command=lambda n=name: self.set_theme(n))
-        theme.add_separator()
-        modern = "normal" if self.theme.modern and not access.still(self.settings) else "disabled"
-        self._anim_var = tk.BooleanVar(value=self.settings.animations)
-        theme.add_checkbutton(label=tr("Moving gradients and effects"), variable=self._anim_var, state=modern,
-                              command=lambda: self.set_animations(self._anim_var.get()))
-        self._splash_var = tk.BooleanVar(value=self.settings.startup_animation)
-        theme.add_checkbutton(label=tr("Startup animation"), variable=self._splash_var, state=modern,
-                              command=lambda: self.set_startup_animation(self._splash_var.get()))
+        if config.MODERN_LOOK:  # (the modern look's own)
+            theme.add_separator()
+            modern = "normal" if self.theme.modern and not access.still(self.settings) else "disabled"
+            self._anim_var = tk.BooleanVar(value=self.settings.animations)
+            theme.add_checkbutton(label=tr("Moving gradients and effects"), variable=self._anim_var, state=modern,
+                                  command=lambda: self.set_animations(self._anim_var.get()))
+            self._splash_var = tk.BooleanVar(value=self.settings.startup_animation)
+            theme.add_checkbutton(label=tr("Startup animation"), variable=self._splash_var, state=modern,
+                                  command=lambda: self.set_startup_animation(self._splash_var.get()))
         m.add_cascade(label=tr("Theme"), menu=theme)
         m.add_command(label=tr("Accessibility…"), command=lambda: self.settings_dialog("accessibility"))
         sort = self.theme.make_menu(m)
@@ -1255,6 +1437,7 @@ class App:
             "undo": lambda: show("undo", self.undo_remove), "select_all": self.select_all, "copy": self.copy_url,
             "hash": self.hashes_selected, "history": self.history_dialog, "paste": self.add_from_clipboard,
             "up": lambda: self.move_selected("up"), "down": lambda: self.move_selected("down"),
+            "sidebar": lambda: show("fold", self.fold_sidebar),
         }
         for sequence in self._bound:
             r.unbind(sequence)
@@ -1290,6 +1473,123 @@ class App:
         self._update_toolbar()  # (so it goes by the selection as it is this moment)
         if header.flash(key):
             self.root.after(ACT_AFTER_MS, action)
+
+    def _menu_tip(self) -> str:
+        return tr("Menu") + " (F10)"
+
+    def _menu_anchor(self) -> tuple[int, int, int]:
+        """Where the ☰ menu opens: under its button, lined up with its left edge."""
+        px, b = self.theme.px, self.menu_button
+        if self.header is not None and self.header.winfo_exists():
+            x0, y0, _, y1 = b.box
+            left, top = self.header.winfo_rootx() + x0, self.header.winfo_rooty()
+            return left, top + y1 + px(4), top + y0
+        return b.winfo_rootx(), b.winfo_rooty() + b.winfo_height() + px(2), b.winfo_rooty()
+
+    def open_main_menu(self):
+        self.main_menu.post()
+
+    def _fold_glyph(self) -> str:
+        return "unfold" if self.settings.sidebar_folded and self.settings.show_sidebar else "fold"
+
+    def _fold_tip(self) -> str:
+        key = self.keys.get("sidebar")
+        text = tr("Expand the sidebar") if self.settings.sidebar_folded or not self.settings.show_sidebar else \
+            tr("Collapse the sidebar")
+        return f"{text} ({key})" if key else text
+
+    def fold_sidebar(self, folded: bool | None = None):
+        """Collapse the sidebar to a narrow strip of its icons, or expand it again (its button, F9, the View menu). The
+        names fade out before it narrows, and fade in after it widens. (It isn't narrowed bit by bit: the page beside it
+        would be laid out again at every step, which is too slow to look smooth.)"""
+        s = self.settings
+        if not s.show_sidebar:  # hidden altogether: its button brings it back, expanded
+            s.sidebar_folded = False
+            self.set_layout(show_sidebar=True)
+            self._show_fold_state()
+            return
+        folded = not s.sidebar_folded if folded is None else bool(folded)
+        if folded == s.sidebar_folded:
+            return
+        s.sidebar_folded = folded
+        self._save_settings()
+        self._show_fold_state()
+        key = (self, "fold")
+
+        def shown(t):
+            if self._side.winfo_exists():
+                if isinstance(self._side, ModernSidebar):
+                    self._side.set_shown(t)
+                else:
+                    for item in self.side_items.values():
+                        item.set_shown(t)
+                    for label in self._side_headings:
+                        label.configure(fg=fx.mix(self.theme.c["surface"], self.theme.c["muted"], t))
+
+        def swap():
+            self._swap_side(folded)
+            if not folded and self.clock.enabled:  # (Keyrondo's panel: in from its edge, as its names fade in)
+                shown(0.0)
+                self.clock.tween(key, motion.NORMAL, lambda t: shown(motion.enter(t)), ease=fx.linear)
+                inner = getattr(self._side, "_ds_inner", None)
+                if inner is not None:
+                    edge = -self.theme.px(24)
+                    inner.place_configure(x=edge)
+                    self.clock.tween((self, "slide"), motion.NORMAL,
+                                     lambda t: inner.place_configure(x=round(edge * (1 - motion.enter(t)))),
+                                     lambda: inner.winfo_exists() and inner.place_configure(x=0), ease=fx.linear)
+
+        if folded and self.clock.enabled:
+            self.clock.tween(key, fx.FAST, lambda t: shown(1 - t), swap, ease=fx.linear)
+        else:
+            self.clock.stop(key)
+            swap()
+
+    def _side_kind(self, folded: bool) -> tuple:
+        """What a form of the sidebar was built for: when that's still so, it can be shown again as it is."""
+        return (folded, tuple(self._tags_shown), self.settings.sidebar_categories, tuple(self._queue_list()))
+
+    def _swap_side(self, folded: bool) -> None:
+        """The sidebar's other form (its names, or its icons alone). The one it had is kept, hidden, for going back: built
+        again each time, it took longer than the fold itself (Tk's windows are slow to make and to destroy)."""
+        body = self._side.master
+        if isinstance(self._side, ModernSidebar):  # (the retired look's own: made again)
+            self._side.destroy()
+            self._tk_widgets = [w for w in self._tk_widgets if w[0].winfo_exists()]
+            self._build_side(body)
+            self.set_filter(self.filter_key)
+            return
+        was = (self._side_kind(not folded), self._side, self.side_items, self._side_headings)
+        kept, self._side_kept = getattr(self, "_side_kept", None), None
+        self._side.grid_remove()
+        if kept is not None and kept[0] == self._side_kind(folded) and kept[1].winfo_exists():
+            _, self._side, self.side_items, self._side_headings = kept
+            self._side.grid()
+            slider = getattr(self._side, "_ds_slider", None)
+            if slider is not None:  # (where it was when this form was put away is no guide)
+                slider.show(self.filter_key, glide=False)
+            self._update_sidebar()
+        else:
+            if kept is not None:
+                self._drop_side(kept[1])
+            self._build_side(body)
+        self._side_kept = was
+        self.set_filter(self.filter_key)
+
+    def _drop_side(self, side) -> None:
+        """A form of the sidebar that won't be wanted again."""
+        if side is not None and side.winfo_exists():
+            side.destroy()
+        self._tk_widgets = [w for w in self._tk_widgets if w[0].winfo_exists()]
+
+    def _show_fold_state(self):
+        """The sidebar's button: what it does now."""
+        b = getattr(self, "fold_button", None)
+        if b is None:
+            return
+        b.set_glyph(self._fold_glyph())
+        if hasattr(b, "tip"):
+            b.tip = self._fold_tip()
 
     def _find(self):
         if self.header is not None and self.header.winfo_exists() and self.header._search is not None:
@@ -1678,6 +1978,8 @@ class App:
             self.header.active = c["active"] > 0  # its light flows faster while downloads run
         for card in self.cards:
             card.light(c["active"] > 0)  # and the cards' edges light up
+        if self.shelf is not None:
+            self.shelf.light(c["active"] > 0)  # (and the downloads page's panels')
         rule = self.manager.speed_rule
         limit = rule["limit"] if rule else self.settings.global_speed_limit
         text = (tr("Limit: {limit} (by time of day)", limit=speed_label(limit)) if rule else
@@ -2327,10 +2629,19 @@ class App:
     def set_filter(self, key: str):
         if key not in self.side_items and key not in [f[0] for f in FILTERS]:  # (a queue that's gone)
             key = "all"
+        changed = key != self.filter_key
         self.filter_key = key
         for k, item in self.side_items.items():
             item.set_selected(k == key)
+        slider = getattr(self._side, "_ds_slider", None)
+        if slider is not None:
+            slider.show(key)
         self.refresh()
+        if changed:  # (the list comes out of the background, as a page does in the EG apps)
+            area = self.shelf.canvas if self.shelf is not None else self.tree
+            colour = self.theme.c["bg"] if self.shelf is not None else str(
+                ttk.Style(self.root).lookup("Treeview", "fieldbackground") or self.theme.c["surface"])
+            motion.page_change(area, colour)
 
     def sort_by(self, key: str):
         if self.sort_key == key:
@@ -2410,7 +2721,8 @@ class App:
         """What the settings say the window should look like."""
         s = self.settings
         layout = (s.layout, s.accent, s.accent_icon, s.density, *map(tuple, (s.columns, s.toolbar, s.status_items)), s.toolbar_text, s.show_sidebar,
-                  s.sidebar_categories, s.sidebar_counts, s.show_statusbar, tuple(categories.names()), tuple(sorted(self.keys.items())))
+                  s.sidebar_categories, s.sidebar_counts, s.show_statusbar, tuple(categories.names()), tuple(sorted(self.keys.items())),
+                  s.page_light, s.dark_shade)
         return winapi.shown_theme(s.theme), s.look, access.moving(s), access.from_settings(s, self.theme.dpi_scale), layout
 
     def set_language(self):
@@ -2457,7 +2769,7 @@ class App:
             self.theme.switch(theme, look)  # the legacy widgets recolour themselves, as they always have
         else:
             s = self.settings
-            self._rebuild(lambda: self.theme.switch(theme, look, acc, s.accent, s.density, s.accent_icon))
+            self._rebuild(lambda: self.theme.switch(theme, look, acc, s.accent, s.density, s.accent_icon, s.dark_shade))
         self._fits.clear()
         style_window(self.root, self.theme)
         self._sync_icon()
@@ -2514,6 +2826,7 @@ class App:
         scale = self.theme.scale
         self._remember_widths()
         self._rebuilding = True
+        self.main_menu.destroy()  # (its keys are the window's: the new one binds them again)
         try:
             for widget in self.root.winfo_children():
                 if not isinstance(widget, tk.Toplevel):  # dialogs and notifications stay
@@ -2657,7 +2970,7 @@ class App:
         old_port, old_startup = current.server_port, current.launch_at_startup
         old_way, old_language = self.manager.way_out(), current.language
         for f in dataclasses.fields(Settings):
-            if f.name not in ("geometry", "column_widths", "show_details", "icon_file"):
+            if f.name not in ("geometry", "column_widths", "show_details", "icon_file", "sidebar_folded"):
                 setattr(current, f.name, getattr(new, f.name))
         self.manager.global_limiter.set_rate(current.global_speed_limit)
         categories.configure(current.categories)
@@ -2879,10 +3192,9 @@ class App:
     def _on_theme_change(self):
         if self._rebuilding:
             return  # the window is being built again in the new colours
-        c = self.theme.c
         for widget, key, option in list(self._tk_widgets):
             try:
-                widget.configure(**{option: c[key]})
+                widget.configure(**{option: self._colour(key)})
             except tk.TclError:
                 self._tk_widgets.remove((widget, key, option))
         self._make_dots()
