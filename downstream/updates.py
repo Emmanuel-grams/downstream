@@ -8,7 +8,9 @@ version passed off as new.
 
 Installing: the running exe is renamed to Downstream.exe.old (Windows allows that), the new one takes its
 place, and it's started with --after-update; it waits for this copy to quit, then carries on as usual and
-deletes the old file.
+deletes the old file. A copy that can't take the new version's place that way (the installed one, one running from
+the source code, a portable one in a folder it can't change) gets the release's Downstream-Setup.exe instead, signed
+the same way, which updates the installed copy (or installs one for this Windows account) and starts it.
 """
 
 from __future__ import annotations
@@ -150,9 +152,29 @@ def _fetch(url: str, opts: TransportOptions, limit: int, accept: str) -> bytes:
         stream.close()
 
 
+def replaces_itself() -> bool:
+    """This is the portable Downstream.exe, in a folder it can change: the new version takes its place."""
+    exe = running_exe()
+    return exe is not None and not installed.is_installed_copy() and os.access(exe.parent, os.W_OK)
+
+
 def wanted_file() -> str:
-    """Which of a release's files this copy updates from."""
-    return SETUP if installed.is_installed_copy() else EXE
+    """Which of a release's files this copy updates from: the portable exe, for a portable copy that can take its
+    place; otherwise Setup, which updates the installed copy, or installs one for this Windows account."""
+    return EXE if replaces_itself() else SETUP
+
+
+def download_folder() -> Path:
+    """Where the update goes while it's downloaded and checked: beside the portable exe, or in the installed copy's
+    folder (made, if Setup is to install one there)."""
+    if replaces_itself():
+        return running_exe().parent
+    folder = installed.root()
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise UpdateError(f"Couldn't make the folder to install it in: {e.strerror or e}") from None
+    return folder
 
 
 def latest(opts: TransportOptions, repo: str = "", api: str = "") -> Release:
@@ -189,6 +211,10 @@ def download(release: Release, folder: Path, opts: TransportOptions, progress=No
     """Fetch and check the release's file. Returns its path (Downstream.exe.new in folder, say)."""
     if not release.exe_url or not release.manifest_url:
         raise UpdateError(f"Version {release.version} has no signed {release.file} to install. Get it from the release page.")
+    if release.file == SETUP and not installed.is_installed_copy():  # (Setup would put it over the installed copy)
+        there = installed.installed_version()
+        if there and there >= (parse_version(release.version) or ()):
+            raise UpdateError(f"{APP_NAME} {installed.version_text(there)} is installed already: start that copy.")
     try:
         manifest = json.loads(_fetch(release.manifest_url, opts, 64 * 1024, "application/octet-stream"))
     except DownloadError as e:
@@ -251,13 +277,16 @@ def running_exe() -> Path | None:
 
 
 def can_install() -> bool:
-    exe = running_exe()
-    return exe is not None and os.access(exe.parent, os.W_OK)
+    """Whether this copy can get the new version itself (on Windows, any can: see wanted_file)."""
+    return winapi.IS_WINDOWS or replaces_itself()
 
 
 def install(new: Path, exe: Path | None = None, launch=True) -> None:
-    """Put the downloaded exe in place of this one and start it. The caller then quits."""
-    if exe is None and installed.is_installed_copy():
+    """Put the downloaded exe in place of this one and start it; or start the downloaded Setup, to update the
+    installed copy (or install one) once this one has quit, and start that. The caller then quits."""
+    if exe is None and not replaces_itself():
+        if not winapi.IS_WINDOWS:
+            raise UpdateError("Downstream is running from its source code: get the update with git pull.")
         try:
             installed.update_from(new)
         except installed.InstallError as e:

@@ -1933,10 +1933,18 @@ class WindowTests(unittest.TestCase):
             settle(d, lambda: d._update_state == "found")
         self.assertIn("99.0.0 is available, released November 26, 2026", d.update_status.cget("text"))
         self.assertEqual(d.update_notes.cget("text"), "New\n• Faster")
-        self.assertEqual(d.update_button.cget("text"), "Open the download page", "from the source code: no install")
-        with mock.patch.object(dialogs.webbrowser, "open") as opened:
+        self.assertEqual(d.update_button.cget("text"), "Update and restart", "from the source code too (through Setup)")
+        self.assertEqual(d.update_page.winfo_manager(), "pack", "and What's new, beside it")
+        with mock.patch.object(dialogs.webbrowser, "open") as opened, mock.patch.object(d, "_download_update") as get:
             d.update_button.invoke()
-        opened.assert_called_once_with(newer.page)
+        get.assert_called_once_with()
+        opened.assert_not_called()  # (it's fetched and installed, not left to the release page)
+        with mock.patch.object(updates, "can_install", return_value=False):  # (where it can't be: not on Windows)
+            d._set_update("found", "Downstream 99.0.0 is available.")
+            self.assertEqual(d.update_button.cget("text"), "Open the download page")
+            with mock.patch.object(dialogs.webbrowser, "open") as opened:
+                d.update_button.invoke()
+            opened.assert_called_once_with(newer.page)
         self.assertEqual(app.settings.update_seen, "99.0.0")
         self.assertGreater(app.settings.update_checked, 0)
         d.destroy()

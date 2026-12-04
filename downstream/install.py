@@ -584,12 +584,12 @@ def chosen() -> dict[str, bool]:
 
 
 def update_from(new: Path) -> None:
-    """The installed copy has a newer Setup (downloaded, signature checked): start it to lay itself out over this
-    one. The caller then quits."""
+    """A newer Setup has been downloaded (its signature checked): start it to lay itself out over the installed copy
+    once this one has quit, or to install one where none is (for a copy that isn't installed). The caller then quits."""
     folder = root() / UPDATE
     try:
         _clear(folder)
-        folder.mkdir()
+        folder.mkdir(parents=True)
         os.replace(new, folder / EXE)
     except OSError as e:
         raise InstallError(f"Couldn't get the update ready: {e.strerror or e}") from None
@@ -602,13 +602,17 @@ def finish_update() -> Path:
     source = carried()
     if source is None:
         raise InstallError("It isn't a Setup program.")
+    first = installed_version() is None  # (none was installed: the update of a copy that isn't, installed now)
     place(source, root())
     try:
+        if first:
+            apply(OPTIONS)
+            return program()
         register()
         for name, value in chosen().items():  # (what they say may have changed since)
             if value and name in ("menu", "links", "sftp"):
                 {"menu": set_menu, "links": set_links, "sftp": set_sftp}[name](True)
-    except OSError:
+    except (OSError, InstallError):
         log.exception("Updating what Windows knows")
     return program()
 

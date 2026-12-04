@@ -386,9 +386,15 @@ class UpdatingTests(Trial):
                 updates.check_manifest(manifest, "9.0.0", public, other)
             with self.assertRaises(updates.UpdateError):  # (renaming it doesn't make it the other)
                 updates.check_manifest({**manifest, "file": other}, "9.0.0", public, other)
-        self.assertEqual(updates.wanted_file(), updates.EXE)
-        with mock.patch.object(install, "is_installed_copy", return_value=True):
-            self.assertEqual(updates.wanted_file(), updates.SETUP)
+        portable = self.tmp / "portable" / "Downstream.exe"
+        portable.parent.mkdir()
+        with mock.patch.object(updates, "running_exe", return_value=portable):
+            self.assertEqual(updates.wanted_file(), updates.EXE, "the portable copy takes the new one's place")
+            with mock.patch.object(updates.os, "access", return_value=False):
+                self.assertEqual(updates.wanted_file(), updates.SETUP, "unless its folder can't be changed")
+            with mock.patch.object(install, "is_installed_copy", return_value=True):
+                self.assertEqual(updates.wanted_file(), updates.SETUP)
+        self.assertEqual(updates.wanted_file(), updates.SETUP, "(from the source code)")
 
     def test_an_installed_copy_hands_over_to_the_new_one(self):
         install.place(self.carried("1"), self.root, check=False)
@@ -405,6 +411,54 @@ class UpdatingTests(Trial):
         self.assertEqual(args, ("--install-update", "--at", str(self.root), "--after-update", str(os.getpid()),
                                 "--updated-from", updates.VERSION))
         self.assertEqual(self.there()["Downstream.exe"], "program 1", "not until the old one has quit")
+
+    @unittest.skipUnless(WINDOWS, "Windows")
+    def test_a_copy_that_cant_take_its_place_updates_through_setup(self):
+        """From the source code, say: Setup is started to update the installed copy, or to install one, once this one
+        has quit (and then starts that)."""
+        self.assertTrue(updates.can_install())
+        for there in (True, False):
+            with self.subTest(installed_before=there):
+                shutil.rmtree(self.root, ignore_errors=True)
+                if there:
+                    install.place(self.carried("1" if not (self.tmp / "unpacked-1").exists() else "1b"), self.root,
+                                  check=False)
+                folder = updates.download_folder()
+                self.assertEqual(folder, self.root)
+                self.assertTrue(folder.is_dir(), "(made, where none was installed)")
+                new = folder / "Downstream-Setup.exe.new"
+                new.write_text("the new Setup")
+                started = []
+                with mock.patch.object(install, "start", lambda exe, *args: started.append((exe, args))):
+                    updates.install(new)
+                ((exe, args),) = started
+                self.assertEqual(exe, self.root / "update" / "Downstream.exe")
+                self.assertEqual(exe.read_text(), "the new Setup")
+                self.assertEqual(args, ("--install-update", "--at", str(self.root), "--after-update", str(os.getpid()),
+                                        "--updated-from", updates.VERSION))
+        with mock.patch.object(updates.winapi, "IS_WINDOWS", False):
+            self.assertFalse(updates.can_install())
+            with self.assertRaisesRegex(updates.UpdateError, "git pull"):
+                updates.install(new)
+
+    def test_an_installed_copy_as_new_is_left_alone(self):
+        """From the source code, an update isn't put over an installed copy that's already that version, or newer."""
+        release = updates.Release("2.0.0", "", "", "", exe_url="https://example.invalid/Downstream-Setup.exe",
+                                  manifest_url="https://example.invalid/Downstream-Setup-update.json", file=updates.SETUP)
+        for there in ((2, 0, 0, 0), (2, 1, 0, 0)):
+            with mock.patch.object(install, "installed_version", return_value=there), \
+                    mock.patch.object(updates, "_fetch", side_effect=AssertionError("nothing is fetched")):
+                with self.assertRaisesRegex(updates.UpdateError, r"Downstream 2\.\d\.0 is installed already"):
+                    updates.download(release, self.tmp, updates.options())
+
+    @unittest.skipUnless(WINDOWS, "Windows")
+    def test_where_none_was_installed_the_update_installs_it(self):
+        install.use(self.root)  # (as it's told with --at)
+        with mock.patch.object(install, "carried", lambda: self.carried("2")), mock.patch.object(install, "_starts", return_value=True):
+            self.assertEqual(install.finish_update(), self.root / "Downstream.exe")
+        self.assertEqual(self.there()["Downstream.exe"], "program 2")
+        self.assertTrue(install.has_menu() and install.has_links(), "as a new install has it")
+        self.assertTrue(install.chosen()["startup"])
 
     @unittest.skipUnless(WINDOWS, "Windows")
     def test_the_new_one_takes_its_place(self):
@@ -731,14 +785,22 @@ class WindowTests(_WindowTests):
         d.destroy()
 
     def test_the_updates_page_and_the_help_menu(self):
+        exe = self.home / "portable" / "Downstream.exe"
         for state, text in (({}, "Get the installer…"), ({"there": (1, 25, 1, 0)}, None),
-                            ({"installed": True, "there": (1, 26, 0, 0)}, "Change or uninstall…")):
+                            ({"installed": True, "there": (1, 26, 0, 0)}, "Change or uninstall…"),
+                            ({"source": True}, None)):
             app = self.make()
             with mock.patch.object(install, "is_installed_copy", return_value=state.get("installed", False)), \
-                    mock.patch.object(install, "installed_version", return_value=state.get("there")):
+                    mock.patch.object(install, "installed_version", return_value=state.get("there")), \
+                    mock.patch.object(updates, "running_exe", return_value=None if state.get("source") else exe):
                 d = self.open_settings(app, "updates")
                 shown = str(d.install_button.cget("text")) if d.install_button.winfo_manager() else None
                 self.assertEqual(shown, text)
+                if state.get("source"):
+                    words = " ".join(str(w.cget("text")) for w in d.nametowidget(d.notebook.select()).winfo_children()
+                                     if w.winfo_class() == "TLabel")
+                    self.assertIn("installed for your Windows account", words, "an update from the source code")
+                    self.assertIn("This copy runs from its source code.", words)
                 page = d.nametowidget(d.notebook.select())
                 self.assertLessEqual(page.winfo_reqheight(), d.notebook.winfo_height())
                 d._show_notes(updates.notes_preview("\n".join(f"- Something new, number {i}, told at some length"

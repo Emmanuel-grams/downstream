@@ -368,9 +368,11 @@ switch between them.
 - Desktop and Start menu shortcuts, from Settings > General or the File menu.
 - **Updates:** Settings > Updates (or Help > Check for updates…) looks for a new release on GitHub.
   **Update and restart** downloads it, checks its signature, puts it in place of the running copy and
-  restarts. Downstream also looks once a day by itself and says
+  restarts: you never have to fetch it from the release page yourself. Downstream also looks once a day by itself and says
   when there's something new (once per version); untick "Check for updates once a day" to stop that.
-  Run from the source code, it shows what's new and you update with `git pull`.
+  A copy that can't take the new version's place (run from the source code, or a portable one in a folder it can't
+  change) gets the release's Setup instead, signed the same way: it updates the installed copy, or installs one for
+  your Windows account, and starts that.
 - **Other languages:** English and Spanish, as Windows is or as chosen in Settings > Appearance. The Spanish was made without a
   native speaker's check: corrections are welcome. A language is one file in `downstream/locales`; `python -m tools.strings` lists
   every text and checks a table, and `DOWNSTREAM_LANGUAGE=pseudo` shows the windows in a made-up language. (The log stays English.)

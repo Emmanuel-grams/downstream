@@ -2704,9 +2704,16 @@ class SettingsDialog(Dialog):
             row=5, column=0, columnspan=3, sticky="w")
         where = (f"Updates come from github.com/{updates.REPO}. Each one is checked against {APP_NAME}'s own "
                  "signature before it's installed; then Downstream restarts.")
-        if updates.running_exe() is None:
+        source = updates.running_exe() is None
+        if source and updates.can_install():
+            where += (" This copy runs from its source code, so the update is installed for your Windows account "
+                      "(over the installed copy, if there is one), and that copy starts.")
+        elif source:
             where += (" This copy runs from its source code, so it shows what's new but can't install it: "
                       "get the update with git pull.")
+        elif updates.wanted_file() == updates.SETUP and not install.is_installed_copy():
+            where += (" This copy's folder can't be changed, so the update is installed for your Windows account "
+                      "(over the installed copy, if there is one), and that copy starts.")
         ttk.Label(frame, text=where, style="Small.TLabel", wraplength=px(470), justify="left").grid(
             row=6, column=0, columnspan=3, sticky="w", pady=(px(8), 0))
         installed = install.is_installed_copy()
@@ -2714,6 +2721,9 @@ class SettingsDialog(Dialog):
         heading.grid(row=7, column=0, columnspan=3, sticky="w", pady=(px(18), px(4)))
         there = install.installed_version()
         text = (f"{APP_NAME} is installed for your Windows account." if installed else
+                f"This copy runs from its source code. {APP_NAME} {install.version_text(there)} is installed too."
+                if source and there else
+                "This copy runs from its source code." if source else
                 f"This is the portable copy. {APP_NAME} {install.version_text(there)} is installed too." if there else
                 "This is the portable copy, which needs no installing. An installed one starts faster and has its own "
                 "place in Windows: get Downstream-Setup.exe from the release page.")
@@ -2723,7 +2733,7 @@ class SettingsDialog(Dialog):
         self.install_button = make_button(
             frame, text="Change or uninstall…" if installed else "Get the installer…",
             command=(lambda: InstallDialog(self.app, self)) if installed else self._open_release_page)
-        if installed or not there:
+        if installed or not (there or source):
             self.install_button.grid(row=9, column=0, columnspan=3, sticky="w", pady=(px(8), 0))
 
     def _show_notes(self, text: str):
@@ -2773,7 +2783,7 @@ class SettingsDialog(Dialog):
         self._poll_updates()
 
     def _download_update(self):
-        release, exe = self._update_release, updates.running_exe()
+        release = self._update_release
         opts = updates.options(self.app.manager.transport_options())
         results, stop = self._update_results, self._update_stop
         stop.clear()
@@ -2781,7 +2791,7 @@ class SettingsDialog(Dialog):
 
         def work():
             try:
-                new = updates.download(release, exe.parent, opts, stop=stop,
+                new = updates.download(release, updates.download_folder(), opts, stop=stop,
                                        progress=lambda got, size: results.put(("progress", (got, size))))
                 results.put(("downloaded", new))
             except updates.UpdateError as e:

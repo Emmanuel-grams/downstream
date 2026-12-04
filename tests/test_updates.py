@@ -108,6 +108,9 @@ class GitHubTests(unittest.TestCase):
         self.folder = Path(self.dir.name)
         self.exe = b"MZ" + bytes(range(256)) * 400  # (a fake program: not a real one, so it has no version)
         self.publish("9.0.0", self.exe)
+        portable = mock.patch.object(updates, "wanted_file", return_value=updates.EXE)  # (as the portable copy)
+        portable.start()
+        self.addCleanup(portable.stop)
 
     def publish(self, version, exe, manifest=None, tag=None):
         blobs = self.server.httpd.blobs
@@ -260,10 +263,14 @@ class InstallTests(unittest.TestCase):
             child.wait()
 
     def test_from_the_source_code(self):
+        """(On Windows it updates through Setup: see test_install.)"""
         self.assertIsNone(updates.running_exe())
-        self.assertFalse(updates.can_install())
-        with self.assertRaisesRegex(updates.UpdateError, "git pull"):
-            updates.install(self.new)
+        self.assertFalse(updates.replaces_itself())
+        self.assertEqual(updates.wanted_file(), updates.SETUP)
+        with mock.patch.object(updates.winapi, "IS_WINDOWS", False):
+            self.assertFalse(updates.can_install())
+            with self.assertRaisesRegex(updates.UpdateError, "git pull"):
+                updates.install(self.new)
 
     def test_the_daily_check(self):
         s = Settings()
